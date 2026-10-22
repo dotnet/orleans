@@ -279,7 +279,7 @@ jobs:
         ORLEANSMYSQLCONNECTIONSTRING: "Server=127.0.0.1;Port=3306;UId=root;Pwd=mariadb;"
   test-mysql:
     name: MySQL 8.4 provider tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       # MySQL 8.4 is the current LTS release and differs from MariaDB in ways the provider scripts rely on.
       # Prefer Google's Docker Hub mirror, with Docker Hub as a fallback, and pin both references to the same digest.
@@ -290,7 +290,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        framework: ["net8.0", "net10.0"]
+        framework: ["net10.0", "net11.0"]
     steps:
     - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
     - name: Start MySQL
