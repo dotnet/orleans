@@ -33,6 +33,7 @@ public sealed class ReferencedSerializerContextTests
                 .Select(static source => source.SourceText.ToString())), StringComparison.Ordinal);
         var consumer = await TestCompilationHelper.CreateCompilation("""
             [Orleans.GeneratedContextType<DynamicPayload<System.Collections.Generic.List<int>>>]
+            [Orleans.GeneratedContextType<System.Collections.Generic.List<int>>]
             public partial class DemoContext : Orleans.Serialization.GeneratedContext { }
             public static class DynamicProducerProof
             {
@@ -124,6 +125,10 @@ public sealed class ReferencedSerializerContextTests
         var reference = EmitReference(producerOutput);
         var consumer = await TestCompilationHelper.CreateCompilation($$"""
             [Orleans.GeneratedContextType<{{closedType}}>]
+            [Orleans.GeneratedContextType<System.Collections.Generic.List<int>>]
+            [Orleans.GeneratedContextType<System.Collections.Generic.List<byte>>]
+            [Orleans.GeneratedContextType<byte[]>]
+            [Orleans.GeneratedContextType<byte[][]>]
             public partial class DemoContext : Orleans.Serialization.GeneratedContext { }
             """, $"ImplicitConsumer{Guid.NewGuid():N}", reference);
         consumer = consumer.WithOptions(consumer.Options.WithMetadataImportOptions(metadataImport));
