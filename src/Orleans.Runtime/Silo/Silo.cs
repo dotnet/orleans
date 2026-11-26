@@ -304,20 +304,29 @@ namespace Orleans.Runtime
 
         private async Task CreateGrainServices(CancellationToken cancellationToken)
         {
-            var grainServices = this.Services.GetServices<IGrainService>();
-            foreach (var grainService in grainServices)
-            {
-                await RegisterGrainService(grainService, cancellationToken);
-            }
+            cancellationToken.ThrowIfCancellationRequested();
 
-            // Parent and sibling interface addresses are published after Init, before the silo accepts calls.
-            RegisterGrainServiceAliases();
-        }
-
-        private void RegisterGrainServiceAliases()
-        {
+            // Enumeration constructs every service. The full set is required before any alias is published,
+            // and aliases must exist before Init so a later service can call an earlier one through a parent interface.
             var services = this.Services.GetServices<IGrainService>().ToList();
             var activationDirectory = this.Services.GetRequiredService<ActivationDirectory>();
+            foreach (var service in services)
+            {
+                var grainService = (GrainService)service;
+                activationDirectory.RecordNewTarget(grainService);
+                this.grainServices.Add(grainService);
+            }
+
+            RegisterGrainServiceAliases(services, activationDirectory);
+
+            foreach (var service in services)
+            {
+                await InitializeGrainService(service, cancellationToken);
+            }
+        }
+
+        private static void RegisterGrainServiceAliases(List<IGrainService> services, ActivationDirectory activationDirectory)
+        {
             var serviceTypes = new Type[services.Count];
             for (var i = 0; i < services.Count; i++)
             {
@@ -346,14 +355,11 @@ namespace Orleans.Runtime
             }
         }
 
-        private async Task RegisterGrainService(IGrainService service, CancellationToken cancellationToken)
+        private async Task InitializeGrainService(IGrainService service, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
             var grainService = (GrainService)service;
-            var activationDirectory = this.Services.GetRequiredService<ActivationDirectory>();
-            activationDirectory.RecordNewTarget(grainService);
-            grainServices.Add(grainService);
 
             // Kept so that a stop can signal cancellation and let an Init or Start whose wait timed out or was cancelled
             // settle before finalizing Stop; Init and Start run one at a time and never overlap.
