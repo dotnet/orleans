@@ -11,12 +11,12 @@ One important aspect of Orleans is its support for customization of serializatio
 
 ## Serialization providers
 
-Orleans provides two serializer implementations:
+Orleans provides integrations with these external serialization libraries:
 
-- [Microsoft.Orleans.Serialization.SystemTextJson](https://nuget.org/packages/Microsoft.Orleans.Serialization.SystemTextJson)
-- [Microsoft.Orleans.Serialization.NewtonsoftJson](https://nuget.org/packages/Microsoft.Orleans.Serialization.NewtonsoftJson)
-
-To configure either of these packages, see [Serialization configuration in Orleans](serialization-configuration.md).
+- [MessagePack](serialization-messagepack.md)
+- [Protocol Buffers](serialization-protobuf.md)
+- [System.Text.Json](serialization-system-text-json.md)
+- [Newtonsoft.Json](serialization-newtonsoft-json.md)
 
 ## Custom serializer implementation
 
