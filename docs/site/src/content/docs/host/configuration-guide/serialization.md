@@ -78,73 +78,25 @@ For `ORLEANS0106` reporting "no field ids were assigned to any candidate seriali
 
 Keep the existing parameter order and any parameter-level `[Id(n)]` annotations when adding this metadata. This preserves the primary-member section and its field IDs, matching serialization generated from the record's source. A property-level `[Id(n)]` selects the ordinary-member section; choosing that layout for a deployed primary-constructor member changes its wire identity even when the numeric ID is unchanged.
 
-## MessagePack serialization
+## External serializers
 
-You can use [MessagePack](https://github.com/neuecc/MessagePack-CSharp) as an external serializer for Orleans. MessagePack is a high-performance binary serialization format that produces smaller payloads than JSON while maintaining fast serialization and deserialization speeds.
+Orleans can delegate serialization and copying of selected types to external libraries. Use the provider-specific guides to install and configure each integration:
 
-### When to use MessagePack
+<a id="messagepack-serialization"></a>
+<a id="when-to-use-messagepack"></a>
+<a id="install-the-messagepack-serializer-package"></a>
+<a id="configure-messagepack-serialization"></a>
+<a id="messagepackcodecoptions"></a>
+<a id="example-configure-with-options"></a>
+<a id="define-messagepack-types"></a>
+<a id="serializer-comparison"></a>
 
-Consider using MessagePack when:
+- [MessagePack serialization](serialization-messagepack.md)
+- [Protocol Buffers serialization](serialization-protobuf.md)
+- [System.Text.Json serialization](serialization-system-text-json.md)
+- [Newtonsoft.Json serialization](serialization-newtonsoft-json.md)
 
-- You need interoperability with non-.NET systems that support MessagePack
-- You have types already annotated with MessagePack attributes (`[MessagePackObject]`, `[Key]`)
-- You want smaller payload sizes compared to JSON-based serializers
-- You need a standardized binary format
-
-For most Orleans applications, the default Orleans serializer is recommended because it provides higher fidelity (.NET type system support), object identity preservation, and automatic serializer generation.
-
-### Install the MessagePack serializer package
-
-Add the MessagePack serializer package to your project:
-
-```dotnetcli
-dotnet add package Microsoft.Orleans.Serialization.MessagePack
-```
-
-### Configure MessagePack serialization
-
-To configure MessagePack serialization, use the `AddMessagePackSerializer` extension method:
-
-:::code source="./snippets/serialization/MessagePackExamples.cs" id="messagepack_basic_config":::
-
-The `isSerializable` delegate controls which types are handled by the MessagePack serializer. Types not matching this predicate fall back to the default Orleans serializer.
-
-### MessagePackCodecOptions
-
-You can configure the MessagePack serializer using `MessagePackCodecOptions`:
-
-| Property | Type | Default | Description |
-|----------|------|---------|-------------|
-| `SerializerOptions` | `MessagePackSerializerOptions` | `MessagePackSerializerOptions.Standard` | The MessagePack serializer options to use for serialization. |
-| `AllowDataContractAttributes` | `bool` | `false` | When `true`, allows types marked with `[DataContract]` to be serialized using MessagePack. |
-| `IsSerializableType` | `Func<Type, bool?>` | `null` | A delegate to determine if a type should be serialized by MessagePack. |
-| `IsCopyableType` | `Func<Type, bool?>` | `null` | A delegate to determine if a type should be copied by MessagePack. |
-
-### Example: Configure with options
-
-:::code source="./snippets/serialization/MessagePackExamples.cs" id="messagepack_with_options":::
-
-### Define MessagePack types
-
-Types serialized by MessagePack should use MessagePack attributes:
-
-:::code source="./snippets/serialization/MessagePackExamples.cs" id="messagepack_type_definition":::
-
-You can then use these types in grain interfaces:
-
-:::code source="./snippets/serialization/MessagePackExamples.cs" id="messagepack_grain_interface":::
-
-### Serializer comparison
-
-| Feature | Orleans Native | MessagePack | System.Text.Json |
-|---------|----------------|-------------|------------------|
-| Format | Binary | Binary | Text (JSON) |
-| .NET type fidelity | Excellent | Good | Limited |
-| Object identity | Yes | No | No |
-| Payload size | Small | Smallest | Largest |
-| Cross-platform | .NET only | Any MessagePack client | Any JSON client |
-| Version tolerance | Yes | Yes | Yes |
-| Setup required | None | Explicit attributes | Explicit attributes |
+For shared type-name authorization settings, see [Configure serialization](serialization-configuration.md#authorize-type-name-resolution). For grain storage, use the [grain storage serializer](#grain-storage-serializers) configuration.
 
 ## Surrogates for serializing foreign types
 
