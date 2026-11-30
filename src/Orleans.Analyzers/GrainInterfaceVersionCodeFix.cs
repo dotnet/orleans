@@ -605,6 +605,11 @@ public class GrainInterfaceVersionCodeFix : CodeFixProvider
                 lines.Add($"  {GrainInterfaceFileParser.FormatSerializableBaseType(baseType)}");
             }
 
+            if (schema.IsRecord)
+            {
+                lines.Add($"  {GrainInterfaceFileParser.FormatSerializableRecordKind()}");
+            }
+
             if (schema.HasPrimaryConstructorLayout)
             {
                 lines.Add($"  {GrainInterfaceFileParser.FormatSerializablePrimaryConstructorLayout()}");
@@ -644,6 +649,11 @@ public class GrainInterfaceVersionCodeFix : CodeFixProvider
             if (declared.BaseType is { } baseType)
             {
                 lines.Add($"  {GrainInterfaceFileParser.FormatSerializableBaseType(baseType)}");
+            }
+
+            if (declared.IsRecord)
+            {
+                lines.Add($"  {GrainInterfaceFileParser.FormatSerializableRecordKind()}");
             }
 
             if (declared.HasPrimaryConstructorLayout)

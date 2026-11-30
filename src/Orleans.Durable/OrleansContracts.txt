@@ -94,11 +94,13 @@ serializable [Alias("Orleans.Durable.Journaling.JournaledStatePreCommitException
   base System.Exception
 
 serializable [Alias("Orleans.Durable.Journaling.LogDraftId")] Orleans.Durable.Journaling.LogDraftId
+  kind record
   layout primary-constructor
   0: InstanceId System.Guid
   1: Number long
 
 serializable [Alias("Orleans.Durable.Journaling.LogEvent`1")] Orleans.Durable.Journaling.LogEvent<T>
+  kind record
   layout primary-constructor
   0: Kind Orleans.Durable.Journaling.LogEventKind
   1: Sequence long
@@ -110,6 +112,7 @@ serializable [Alias("Orleans.Durable.Journaling.LogEvent`1")] Orleans.Durable.Jo
   7: Epoch long
 
 serializable [Alias("Orleans.Durable.Journaling.ValueChange`1")] Orleans.Durable.Journaling.ValueChange<T>
+  kind record
   layout primary-constructor
   0: Value T
   1: Version long
@@ -253,6 +256,7 @@ serializable [Alias("Orleans.Durable.Messaging.OutboxMessageState")] Orleans.Dur
   3: SentAt System.DateTimeOffset?
 
 serializable [Alias("Orleans.Durable.Tasks.DurableTaskAddress")] Orleans.Durable.Tasks.DurableTaskAddress
+  kind record
   layout primary-constructor
   0: Target Orleans.Runtime.GrainId
   1: Id Orleans.Durable.Tasks.TaskId
@@ -301,6 +305,7 @@ serializable [Alias("DurableTaskRequestContext")] Orleans.Durable.Tasks.Protocol
   3: SupportsDurableCompletion bool
 
 serializable [Alias("Orleans.Durable.Tasks.Protocol.DurableTaskSubscriber")] Orleans.Durable.Tasks.Protocol.DurableTaskSubscriber
+  kind record
   layout primary-constructor
   0: GrainId Orleans.Runtime.GrainId
   1: TaskId Orleans.Durable.Tasks.TaskId
@@ -374,6 +379,7 @@ serializable [Alias("Orleans.Durable.Tasks.Runtime.DurableTaskState")] Orleans.D
   24: Method string
 
 serializable [Alias("Orleans.Durable.Tasks.Runtime.PendingInvocation")] Orleans.Durable.Tasks.Runtime.PendingInvocation
+  kind record
   layout primary-constructor
   0: Target Orleans.Runtime.GrainId
   1: Payload byte[]

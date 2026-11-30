@@ -705,8 +705,8 @@ public sealed partial class GrainInterfaceVersionAnalyzer : DiagnosticAnalyzer
                     SerializableLayoutChangedRule,
                     typeLocations,
                     schema.Name,
-                    FormatLayout(declaredType.HasPrimaryConstructorLayout),
-                    FormatLayout(schema.HasPrimaryConstructorLayout));
+                    FormatLayout(declaredType.IsRecord, declaredType.HasPrimaryConstructorLayout),
+                    FormatLayout(schema.IsRecord, schema.HasPrimaryConstructorLayout));
             }
 
             foreach (var (member, recorded) in comparison.FieldTypeChanges)
@@ -739,8 +739,9 @@ public sealed partial class GrainInterfaceVersionAnalyzer : DiagnosticAnalyzer
                 ReportAll(context, SerializableTypeNotRecordedRule, typeLocations, schema.Name);
             }
 
-            static string FormatLayout(bool hasPrimaryConstructorLayout)
-                => hasPrimaryConstructorLayout ? "primary-constructor and body sections" : "body section only";
+            static string FormatLayout(bool isRecord, bool hasPrimaryConstructorLayout)
+                => (isRecord ? "a record" : "a non-record type")
+                    + (hasPrimaryConstructorLayout ? " with primary-constructor and body sections" : " with a body section only");
 
             static string FormatFieldSlot(bool isPrimary, uint id)
                 => isPrimary ? $"primary-constructor ID {id}" : $"ID {id}";
@@ -1337,6 +1338,7 @@ public sealed partial class GrainInterfaceVersionAnalyzer : DiagnosticAnalyzer
             GetStringAttributeValue(type, Constants.AliasAttributeFullyQualifiedName),
             layout.ComplexBaseType is { } baseType ? GetContractTypeName(baseType, stripNullableReferenceAnnotations: true) : null,
             layout.IncludesPrimaryConstructorParameters,
+            type.IsRecord,
             fields);
     }
 
@@ -1355,7 +1357,10 @@ public sealed partial class GrainInterfaceVersionAnalyzer : DiagnosticAnalyzer
         if (!declared.IsRetired)
         {
             comparison.BaseTypeChanged = !string.Equals(declared.BaseType, schema.BaseType, StringComparison.Ordinal);
-            comparison.LayoutChanged = declared.HasPrimaryConstructorLayout != schema.HasPrimaryConstructorLayout;
+            // The documented versioning rules forbid converting between record and non-record types,
+            // including conversions which hold IncludePrimaryConstructorParameters constant.
+            comparison.LayoutChanged = declared.HasPrimaryConstructorLayout != schema.HasPrimaryConstructorLayout
+                || declared.IsRecord != schema.IsRecord;
         }
 
         var activeFields = declared.IsRetired
@@ -1499,6 +1504,7 @@ internal sealed record SerializableTypeSchema(
     string? Alias,
     string? BaseType,
     bool HasPrimaryConstructorLayout,
+    bool IsRecord,
     ImmutableArray<SerializableFieldSchema> Fields)
 {
     /// <summary>
@@ -1557,6 +1563,8 @@ internal sealed class DeclaredSerializableType
     public string? BaseType { get; set; }
 
     public bool HasPrimaryConstructorLayout { get; set; }
+
+    public bool IsRecord { get; set; }
 
     public List<DeclaredSerializableField> Fields { get; } = new();
 
@@ -1720,6 +1728,7 @@ internal static class GrainInterfaceFileParser
 
     private const string SerializableBaseTypePrefix = "base ";
     private const string SerializablePrimaryConstructorLayoutLine = "layout primary-constructor";
+    private const string SerializableRecordKindLine = "kind record";
 
     internal static bool IsSerializableDeclaration(string line) => SerializablePattern.IsMatch(StripClrComment(line));
 
@@ -1732,6 +1741,8 @@ internal static class GrainInterfaceFileParser
     internal static string FormatSerializableBaseType(string baseType) => SerializableBaseTypePrefix + baseType;
 
     internal static string FormatSerializablePrimaryConstructorLayout() => SerializablePrimaryConstructorLayoutLine;
+
+    internal static string FormatSerializableRecordKind() => SerializableRecordKindLine;
 
     internal static string FormatSerializableField(bool isPrimary, uint id, string name, string typeName, bool isRetired)
         => (isRetired ? $"{GrainInterfaceVersionAnalyzer.RetiredPrefix} " : string.Empty)
@@ -2070,6 +2081,12 @@ internal static class GrainInterfaceFileParser
                 if (string.Equals(lineText, SerializablePrimaryConstructorLayoutLine, StringComparison.Ordinal))
                 {
                     currentSerializable.HasPrimaryConstructorLayout = true;
+                    continue;
+                }
+
+                if (string.Equals(lineText, SerializableRecordKindLine, StringComparison.Ordinal))
+                {
+                    currentSerializable.IsRecord = true;
                     continue;
                 }
 

@@ -151,6 +151,7 @@ The manifest records the serialization schema of every class and struct in the p
 ```text
 serializable [Alias("order")] Contoso.Orders.Order
   base Contoso.Orders.Document
+  kind record
   layout primary-constructor
   primary 0: Customer string
   primary 1: Total decimal
@@ -160,6 +161,7 @@ serializable [Alias("order")] Contoso.Orders.Order
 
 - The declaration line contains the type's <xref:Orleans.AliasAttribute> value, when present, followed by the CLR type name. The alias is the type's identity, so renaming an aliased type preserves its entry.
 - `base` records the serialized base type. The generated serializer writes base-type fields before the type's own fields.
+- `kind record` records that the type is a `record class` or `record struct`.
 - `layout primary-constructor` records that the generated serializer writes a primary-constructor section. Records include this section by default, and `[GenerateSerializer(IncludePrimaryConstructorParameters = ...)]` selects it explicitly for records, classes, and structs.
 - `primary` lines are members in the primary-constructor section. Other field lines are members of the body section. Each section has its own field ID space.
 - Each field line contains the field ID, member name, and field type. Nullable reference annotations are omitted because they don't affect the wire format.
@@ -172,7 +174,7 @@ The analyzer applies the [serialization versioning rules](../../host/configurati
 | --- | --- |
 | A serializable type, field, or compatible field type change isn't recorded. | [`ORLEANS0031`](../../diagnostics/orleans0031.md) |
 | The serialized base type is added, removed, or changed. | [`ORLEANS0032`](../../diagnostics/orleans0032.md) |
-| The primary-constructor section is added or removed. | [`ORLEANS0033`](../../diagnostics/orleans0033.md) |
+| The type changes between a record and a non-record type, or its primary-constructor section is added or removed. | [`ORLEANS0033`](../../diagnostics/orleans0033.md) |
 | A recorded field ID, including a retired field ID, holds a type outside the recorded type's numeric family. | [`ORLEANS0034`](../../diagnostics/orleans0034.md) |
 | A recorded member moves to another field ID or section. | [`ORLEANS0035`](../../diagnostics/orleans0035.md) |
 | A recorded serializable type is no longer defined. | [`ORLEANS0036`](../../diagnostics/orleans0036.md) |
@@ -185,7 +187,6 @@ Serializable type analysis has these constraints:
 
 - The analyzer compares schemas statically. A narrowing numeric change can still throw <xref:System.OverflowException> at runtime when a value is out of range.
 - Fields are matched by section, field ID, and member name. Renaming a field with an unchanged ID requires only regeneration, and removing a field and adding another field with the same name at a different ID is reported as a moved field.
-- Changing a record to a class, or a class to a record, which preserves the effective primary-constructor layout preserves the wire format and isn't reported.
 - The analyzer tracks types declared in the project's source. Types from referenced assemblies, F# types, and types serialized by custom serializers, copiers, or surrogates require separate review.
 
 ## Refactor-safe identities
@@ -218,7 +219,7 @@ Without an explicit stable identity, Orleans derives the identity from the CLR t
 | [`ORLEANS0027`](../../diagnostics/orleans0027.md) | Warning | An RPC method remains in the manifest after it is removed from source. |
 | [`ORLEANS0031`](../../diagnostics/orleans0031.md) | Warning | A serializable type schema isn't recorded or is out of date. |
 | [`ORLEANS0032`](../../diagnostics/orleans0032.md) | Warning | A serialized base type differs from the manifest. |
-| [`ORLEANS0033`](../../diagnostics/orleans0033.md) | Warning | The primary-constructor serialization layout differs from the manifest. |
+| [`ORLEANS0033`](../../diagnostics/orleans0033.md) | Warning | The record kind or primary-constructor serialization layout differs from the manifest. |
 | [`ORLEANS0034`](../../diagnostics/orleans0034.md) | Warning | A serialized field type changed incompatibly. |
 | [`ORLEANS0035`](../../diagnostics/orleans0035.md) | Warning | A serialized member moved to another field ID or section. |
 | [`ORLEANS0036`](../../diagnostics/orleans0036.md) | Warning | A removed serializable type isn't marked `*RETIRED*`. |

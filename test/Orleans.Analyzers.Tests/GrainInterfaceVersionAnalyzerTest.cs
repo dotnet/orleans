@@ -2140,6 +2140,7 @@ public interface IMyGrain : IGrain
 
     private const string RecordedPoint =
         "serializable MyNs.Point\n" +
+        "  kind record\n" +
         "  layout primary-constructor\n" +
         "  primary 0: X int\n" +
         "  primary 1: Y int\n";
@@ -2200,6 +2201,7 @@ public interface IMyGrain : IGrain
             "  0: Name string\n" +
             "\n" +
             "serializable [Alias(\"point\")] MyNs.Point\n" +
+            "  kind record\n" +
             "  layout primary-constructor\n" +
             "  primary 0: X int\n" +
             "  primary 1: Y int\n" +
@@ -2290,16 +2292,17 @@ public interface IMyGrain : IGrain
     }
 
     [Theory]
-    // A record which excludes its primary-constructor parameters has the same layout as a class.
-    [InlineData(RecordedPerson, "[GenerateSerializer(IncludePrimaryConstructorParameters = false)]\n    public record Person([property: Id(0)] string Name, [property: Id(1)] int Age)", new string[0])]
-    // A class which includes its constructor parameters has the same layout as a record.
-    [InlineData(RecordedPoint, "[GenerateSerializer(IncludePrimaryConstructorParameters = true)]\n    public class Point", new string[0])]
+    // The versioning rules forbid record and non-record conversions even when the effective layout is unchanged.
+    [InlineData(RecordedPerson, "[GenerateSerializer(IncludePrimaryConstructorParameters = false)]\n    public record Person([property: Id(0)] string Name, [property: Id(1)] int Age)", new[] { GrainInterfaceVersionAnalyzer.RuleId0033 })]
+    [InlineData(RecordedPoint, "[GenerateSerializer(IncludePrimaryConstructorParameters = true)]\n    public class Point", new[] { GrainInterfaceVersionAnalyzer.RuleId0033 })]
+    [InlineData(RecordedPoint, "[GenerateSerializer(IncludePrimaryConstructorParameters = true)]\n    public struct Point", new[] { GrainInterfaceVersionAnalyzer.RuleId0033 })]
+    [InlineData(RecordedPoint, "[GenerateSerializer]\n    public record struct Point(int X, int Y)", new string[0])]
     [InlineData(RecordedPoint, "[GenerateSerializer]\n    public record Point(int Y, int X)", new[] { GrainInterfaceVersionAnalyzer.RuleId0035, GrainInterfaceVersionAnalyzer.RuleId0035 })]
     [InlineData(RecordedPerson, "[GenerateSerializer]\n    public record Person(string Name, int Age)", new[] { GrainInterfaceVersionAnalyzer.RuleId0033, GrainInterfaceVersionAnalyzer.RuleId0035, GrainInterfaceVersionAnalyzer.RuleId0035 })]
     [InlineData(RecordedPoint, "[GenerateSerializer(IncludePrimaryConstructorParameters = false)]\n    public record Point([property: Id(0)] int X, [property: Id(1)] int Y)", new[] { GrainInterfaceVersionAnalyzer.RuleId0033, GrainInterfaceVersionAnalyzer.RuleId0035, GrainInterfaceVersionAnalyzer.RuleId0035 })]
-    public async Task Serializable_PrimaryConstructorLayout_IsComparedByEffectiveLayout(string contracts, string declaration, string[] expected)
+    public async Task Serializable_RecordKindAndPrimaryConstructorLayout_AreCompared(string contracts, string declaration, string[] expected)
     {
-        var members = declaration.EndsWith("class Point", StringComparison.Ordinal)
+        var members = declaration.EndsWith(" Point", StringComparison.Ordinal)
             ? "[OrleansConstructor] public Point(int x, int y) { X = x; Y = y; } public int X { get; } public int Y { get; }"
             : "";
         var source = declaration.Contains("record", StringComparison.Ordinal)

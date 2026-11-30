@@ -176,10 +176,12 @@ serializable Orleans.Runtime.MembershipService.OrleansMissingMembershipEntryExce
   base Orleans.Runtime.OrleansException
 
 serializable [Alias("Orleans.Runtime.MembershipService.SiloMetadata.SiloMetadata")] Orleans.Runtime.MembershipService.SiloMetadata.SiloMetadata
+  kind record
   layout primary-constructor
   0: Metadata System.Collections.Immutable.ImmutableDictionary<string, string>
 
 serializable Orleans.Runtime.MigratedRequestRoute
+  kind record
   layout primary-constructor
   0: SendingGrain Orleans.Runtime.GrainId
   1: Id Orleans.Runtime.CorrelationId
@@ -187,6 +189,7 @@ serializable Orleans.Runtime.MigratedRequestRoute
   3: ForwardCount int
 
 serializable [Alias("RebalancerState")] Orleans.Runtime.Placement.Rebalancing.ActivationRebalancerWorker.RebalancerState
+  kind record
   layout primary-constructor
   primary 0: StagnantCycles int
   primary 1: FailedSessions int

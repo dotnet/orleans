@@ -356,13 +356,13 @@
     <value>Serialized data includes the fields of each base type in a type&apos;s hierarchy. Keep the base type of a serialized type unchanged, or use an [Alias] for a new type.</value>
   </data>
   <data name="SerializableLayoutChangedTitle" xml:space="preserve">
-    <value>Primary constructor serialization layout changed</value>
+    <value>Record kind or primary constructor serialization layout changed</value>
   </data>
   <data name="SerializableLayoutChangedMessageFormat" xml:space="preserve">
     <value>The serialization layout of &apos;{0}&apos; changed from {1} to {2}. Converting between a record and a non-record type, or changing IncludePrimaryConstructorParameters, breaks compatibility with previously serialized data.</value>
   </data>
   <data name="SerializableLayoutChangedDescription" xml:space="preserve">
-    <value>When primary constructor parameters are serialized, they are written in their own section, before and independent of the members declared in the type body. Keep the serialization layout of a serialized type unchanged.</value>
+    <value>When primary constructor parameters are serialized, they are written in their own section, before and independent of the members declared in the type body. Keep a serialized type a record or a non-record type, and keep its serialization layout unchanged.</value>
   </data>
   <data name="SerializableFieldTypeChangedTitle" xml:space="preserve">
     <value>Serialized field type changed</value>
