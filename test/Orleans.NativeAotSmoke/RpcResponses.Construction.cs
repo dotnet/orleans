@@ -21,7 +21,7 @@ internal static class RpcConstructionContracts
     {
         var calls = 0;
         var collection = new ServiceCollection().AddSingleton<RpcConstructorDependency>();
-        collection.AddSerializerContext(new global::OrleansCodeGen.OrleansNativeAotSmoke.RpcResponseFactories());
+        collection.AddGeneratedContext(new global::OrleansCodeGen.OrleansNativeAotSmoke.RpcResponseFactories());
         collection.Configure<TypeManifestOptions>(options =>
         {
             options.AddFieldCodec(typeof(global::OrleansCodeGen.Orleans.NativeAotSmoke.Codec_RpcActivatedValue), typeof(RpcActivatedValue));

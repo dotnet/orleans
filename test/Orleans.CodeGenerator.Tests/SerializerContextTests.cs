@@ -385,14 +385,14 @@ public sealed class SerializerContextTests(ITestOutputHelper output)
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void PartialContextsPreserveTheClosedTypeGraphLimit(bool exceedsLimit)
+    public void PartialContextsRegisterLargeDeclaredGraphs(bool additionalRoot)
     {
         var models = string.Join(Environment.NewLine, Enumerable.Range(0, 9)
             .Select(static index => $"[Orleans.GenerateSerializer] public sealed class Payload{index} {{ }}"));
         // Eight disjoint chains of 127 arrays plus their element types contribute exactly 1024 registrations and metadata types.
         var arrays = string.Concat(Enumerable.Repeat("[]", 127));
         var roots = Enumerable.Range(0, 8).Select(index => $"Payload{index}{arrays}").ToList();
-        if (exceedsLimit) roots.Add("Payload8");
+        if (additionalRoot) roots.Add("Payload8");
         var attributes = roots.Select(static root => $"[Orleans.GeneratedContextType<{root}>]").ToArray();
         var (_, result) = Generate(CreateCompilation([
             models,
@@ -400,25 +400,14 @@ public sealed class SerializerContextTests(ITestOutputHelper output)
             $"{string.Join(Environment.NewLine, attributes.Skip(4))} public partial class DemoContext {{ }}"
         ]));
         Assert.Single(GetContextResults(result));
-        if (exceedsLimit)
-        {
-            var diagnostic = Assert.Single(result.Diagnostics);
-            Assert.Equal("ORLEANS0115", diagnostic.Id);
-            Assert.Contains("dependency graph exceeds 1024 closed types", diagnostic.GetMessage(), StringComparison.Ordinal);
-            Assert.DoesNotContain(GetContextSources(result),
-                static source => source.Key.Contains(".context.", StringComparison.Ordinal));
-        }
-        else
-        {
-            Assert.Empty(result.Diagnostics);
-            var implementation = Assert.Single(GetContextSources(result),
-                static source => source.Key.Contains(".context.", StringComparison.Ordinal)).Value;
-            var registrations = SyntaxFactory.ParseCompilationUnit(implementation)
-                .DescendantNodes().OfType<InvocationExpressionSyntax>()
-                .Where(static invocation => invocation.Expression is MemberAccessExpressionSyntax
-                { Name: GenericNameSyntax { Identifier.ValueText: "AddSerializer" } });
-            Assert.Equal(1024, registrations.Count());
-        }
+        Assert.Empty(result.Diagnostics);
+        var implementation = Assert.Single(GetContextSources(result),
+            static source => source.Key.Contains(".context.", StringComparison.Ordinal)).Value;
+        var registrations = SyntaxFactory.ParseCompilationUnit(implementation)
+            .DescendantNodes().OfType<InvocationExpressionSyntax>()
+            .Where(static invocation => invocation.Expression is MemberAccessExpressionSyntax
+            { Name: GenericNameSyntax { Identifier.ValueText: "AddSerializer" } });
+        Assert.Equal(additionalRoot ? 1025 : 1024, registrations.Count());
     }
 
     [Fact]
@@ -570,6 +559,9 @@ public sealed class SerializerContextTests(ITestOutputHelper output)
                 public sealed class Item<T> { [Orleans.Id(0)] public T Value { get; set; } }
             }
             [Orleans.GeneratedContextType<Box<byte>>]
+            [Orleans.GeneratedContextType<System.Collections.Generic.List<byte>[]>]
+            [Orleans.GeneratedContextType<byte?[]>]
+            [Orleans.GeneratedContextType<Nested.Item<byte>[]>]
             public partial class DemoContext : Orleans.Serialization.GeneratedContext { }
             """);
         Assert.Empty(result.Diagnostics);
@@ -896,7 +888,7 @@ public sealed class SerializerContextTests(ITestOutputHelper output)
 
     [Theory]
     [InlineData("")]
-    [InlineData("[Orleans.GenerateSerializerContext<Node<System.Collections.Generic.List<int>>>]")]
+    [InlineData("[Orleans.GeneratedContextType<Node<System.Collections.Generic.List<int>>>]")]
     public void UndeclaredGenericDependenciesProduceGeneratorErrors(string declaration)
     {
         var (_, result) = Generate($$"""
@@ -905,10 +897,10 @@ public sealed class SerializerContextTests(ITestOutputHelper output)
             {
                 [Orleans.Id(0)] public Node<System.Collections.Generic.List<T>> Next { get; set; }
             }
-            [Orleans.GenerateSerializerContext<Node<int>>]
+            [Orleans.GeneratedContextType<Node<int>>]
             {{declaration}}
-            {{(declaration.Length > 0 ? "[Orleans.GenerateSerializerContext<System.Collections.Generic.List<int>>]" : "")}}
-            public partial class DemoContext : Orleans.Serialization.SerializerContext { }
+            {{(declaration.Length > 0 ? "[Orleans.GeneratedContextType<System.Collections.Generic.List<int>>]" : "")}}
+            public partial class DemoContext : Orleans.Serialization.GeneratedContext { }
             """);
         var diagnostic = Assert.Single(result.Diagnostics, static diagnostic => diagnostic.Id == "ORLEANS0115");
         Assert.Contains("declare it as a serializer context root", diagnostic.GetMessage(), StringComparison.Ordinal);
@@ -928,9 +920,9 @@ public sealed class SerializerContextTests(ITestOutputHelper output)
                 [Orleans.Id(0)] public T Value { get; set; }
                 [Orleans.Id(1)] public Wrapper<System.Collections.Generic.List<int>> Other { get; set; }
             }
-            [Orleans.GenerateSerializerContext<Wrapper<int>>]
-            {{(declared ? "[Orleans.GenerateSerializerContext<Wrapper<System.Collections.Generic.List<int>>>][Orleans.GenerateSerializerContext<System.Collections.Generic.List<int>>]" : "")}}
-            public partial class DemoContext : Orleans.Serialization.SerializerContext { }
+            [Orleans.GeneratedContextType<Wrapper<int>>]
+            {{(declared ? "[Orleans.GeneratedContextType<Wrapper<System.Collections.Generic.List<int>>>][Orleans.GeneratedContextType<System.Collections.Generic.List<int>>]" : "")}}
+            public partial class DemoContext : Orleans.Serialization.GeneratedContext { }
             """);
         var contexts = result.Results.SelectMany(static result => result.GeneratedSources)
             .Where(static source => source.HintName.Contains(".context.", StringComparison.Ordinal)).ToArray();
@@ -960,8 +952,8 @@ public sealed class SerializerContextTests(ITestOutputHelper output)
             {
                 [Orleans.Id(0)] public Either<T2, T1> Swapped { get; set; }
             }
-            [Orleans.GenerateSerializerContext<Either<int, string>>]
-            public partial class DemoContext : Orleans.Serialization.SerializerContext { }
+            [Orleans.GeneratedContextType<Either<int, string>>]
+            public partial class DemoContext : Orleans.Serialization.GeneratedContext { }
             """);
 
         var diagnostic = Assert.Single(result.Diagnostics, static diagnostic => diagnostic.Id == "ORLEANS0115");
@@ -981,9 +973,9 @@ public sealed class SerializerContextTests(ITestOutputHelper output)
             {
                 [Orleans.Id(0)] public Either<T2, T1> Swapped { get; set; }
             }
-            [Orleans.GenerateSerializerContext<Either<int, string>>]
-            [Orleans.GenerateSerializerContext<Either<string, int>>]
-            public partial class DemoContext : Orleans.Serialization.SerializerContext { }
+            [Orleans.GeneratedContextType<Either<int, string>>]
+            [Orleans.GeneratedContextType<Either<string, int>>]
+            public partial class DemoContext : Orleans.Serialization.GeneratedContext { }
             """);
 
         Assert.Empty(result.Diagnostics);
@@ -1004,9 +996,9 @@ public sealed class SerializerContextTests(ITestOutputHelper output)
             {
                 [Orleans.Id(0)] public Node<System.Collections.Generic.List<T>> Next { get; set; }
             }
-            [Orleans.GenerateSerializerContext<Node<int>>]
-            [Orleans.GenerateSerializerContext<Node<System.Collections.Generic.List<int>>>]
-            public partial class DemoContext : Orleans.Serialization.SerializerContext { }
+            [Orleans.GeneratedContextType<Node<int>>]
+            [Orleans.GeneratedContextType<Node<System.Collections.Generic.List<int>>>]
+            public partial class DemoContext : Orleans.Serialization.GeneratedContext { }
             """);
 
         var diagnostic = Assert.Single(result.Diagnostics, static diagnostic => diagnostic.Id == "ORLEANS0115");
@@ -1028,17 +1020,17 @@ public sealed class SerializerContextTests(ITestOutputHelper output)
             "swapped-types" => (
                 "public sealed class Either<T1, T2> { [Orleans.Id(0)] public Either<T2, T1> Swapped { get; set; } }",
                 "Either<int, string>",
-                "[Orleans.GenerateSerializerContext<Either<string, int>>]",
+                "[Orleans.GeneratedContextType<Either<string, int>>]",
                 "global::Either<string, int>"),
             "self-cycle" => (
                 "public sealed class Tree<T> { [Orleans.Id(0)] public System.Collections.Generic.List<Tree<T>> Children { get; set; } }",
                 "Tree<int>",
-                "[Orleans.GenerateSerializerContext<System.Collections.Generic.List<Tree<int>>>]",
+                "[Orleans.GeneratedContextType<System.Collections.Generic.List<Tree<int>>>]",
                 "global::Tree<int>"),
             "nested-generic" => (
                 "public sealed class Box<T> { [Orleans.Id(0)] public T Value { get; set; } }",
                 "Box<Box<System.Collections.Generic.List<int>>>",
-                "[Orleans.GenerateSerializerContext<Box<System.Collections.Generic.List<int>>>]\n[Orleans.GenerateSerializerContext<System.Collections.Generic.List<int>>]",
+                "[Orleans.GeneratedContextType<Box<System.Collections.Generic.List<int>>>]\n[Orleans.GeneratedContextType<System.Collections.Generic.List<int>>]",
                 "global::Box<global::System.Collections.Generic.List<int>>"),
             _ => throw new ArgumentOutOfRangeException(nameof(caseId), caseId, "Unknown finite generic dependency case")
         };
@@ -1046,9 +1038,9 @@ public sealed class SerializerContextTests(ITestOutputHelper output)
         var (compilation, result) = Generate($$"""
             [Orleans.GenerateSerializer]
             {{declaration}}
-            [Orleans.GenerateSerializerContext<{{root}}>]
+            [Orleans.GeneratedContextType<{{root}}>]
             {{dependency}}
-            public partial class DemoContext : Orleans.Serialization.SerializerContext { }
+            public partial class DemoContext : Orleans.Serialization.GeneratedContext { }
             """);
         Assert.Empty(result.Diagnostics);
         Assert.Empty(compilation.GetDiagnostics(TestContext.Current.CancellationToken)

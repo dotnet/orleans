@@ -374,12 +374,12 @@ namespace Orleans.Serialization.Invocation
     /// <summary>
     /// Copies a <see cref="Response"/> using the copier for its runtime type.
     /// </summary>
-    /// <remarks><see cref="CompletedResponse"/> and <see cref="ExceptionResponse"/> are immutable and keep their identity.</remarks>
+    /// <remarks>Default subtype copiers preserve completion and exception response identity; registered copiers control custom copy behavior.</remarks>
     internal sealed class ResponseFieldCopier : IDeepCopier<Response>
     {
         [return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull(nameof(input))]
         public Response? DeepCopy(Response? input, CopyContext context)
-            => input is null or CompletedResponse or ExceptionResponse ? input : (Response)ObjectCopier.DeepCopy(input, context)!;
+            => input is null ? null : (Response)ObjectCopier.DeepCopy(input, context)!;
     }
 
     /// <summary>

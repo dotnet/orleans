@@ -1,6 +1,7 @@
 using System.Threading.Tasks;
 using Orleans;
 using Orleans.Runtime;
+using Orleans.Serialization;
 using Orleans.Serialization.Cloning;
 using Orleans.Serialization.Invocation;
 using Orleans.Serialization.Serializers;
@@ -30,6 +31,21 @@ public struct RpcGeneratedValue<T>
 {
     [Id(0)]
     public T Value { get; set; }
+}
+
+[GeneratedContextType<RpcGeneratedValue<int[]>>]
+internal partial class RpcLegacyArraySurrogateContext : GeneratedContext;
+
+public sealed class RpcLegacyArrayBox<T>
+{
+    public T[] Value { get; set; } = null!;
+}
+
+public sealed class RpcLegacyArrayConverter<T> : IConverter<RpcLegacyArrayBox<T>, RpcGeneratedValue<T[]>>
+{
+    public RpcLegacyArrayBox<T> ConvertFromSurrogate(in RpcGeneratedValue<T[]> surrogate) => new() { Value = surrogate.Value };
+
+    public RpcGeneratedValue<T[]> ConvertToSurrogate(in RpcLegacyArrayBox<T> value) => new() { Value = value.Value };
 }
 
 [GenerateSerializer]

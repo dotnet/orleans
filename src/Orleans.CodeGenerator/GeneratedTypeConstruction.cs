@@ -47,10 +47,10 @@ internal sealed class GeneratedTypeConstruction
     public bool HasBaseContract { get; }
 
     public IEnumerable<TypeSyntax> RequiredServices => _fields
-        .Where(static field => field.IsInjected
-            || field is CodecFieldDescription or BaseCodecFieldDescription
+        .Where(static description => description.IsInjected
+            || description is CodecFieldDescription or BaseCodecFieldDescription
                 or CopierGenerator.CopierFieldDescription or CopierGenerator.BaseCopierFieldDescription)
-        .Select(static field => field.FieldType);
+        .Select(static description => description.FieldType);
 
     public IEnumerable<IArrayTypeSymbol> CanonicalArrays
     {

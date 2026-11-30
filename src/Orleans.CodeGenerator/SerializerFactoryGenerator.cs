@@ -163,7 +163,7 @@ internal static class SerializerFactoryGenerator
         // Expanding models therefore end the fallback graph.
         if (!scope.Types.Add(type) || ContainsTypeParameter(type) || type.ContainingType is { IsGenericType: true }
             || FindExpansion(type, scope.Models) is not null
-            || type.IsAbstract || type.TypeKind == TypeKind.Interface
+            || type.IsAbstract || type.TypeKind == TypeKind.Interface || LanguageFeatureSymbols.IsUnion(type)
             || !type.HasAttribute(services.LibraryTypes.GenerateSerializerAttribute))
         {
             return null;
@@ -735,9 +735,12 @@ internal static class SerializerFactoryGenerator
             $"global::Orleans.Serialization.{(codec ? "Codecs.IFieldCodec" : "Cloning.IDeepCopier")}<{Name(dependency)}>"));
 
     private static string DefaultServiceDependencies(IEnumerable<string> dependencies)
-        => "new global::System.Type[] { " + string.Join(", ", dependencies
+    {
+        var types = string.Join(", ", dependencies
             .Where(static type => type != "global::Orleans.Serialization.Serializers.ICodecProvider")
-            .Distinct(StringComparer.Ordinal).Select(static type => $"typeof({type})")) + " }";
+            .Distinct(StringComparer.Ordinal).Select(static type => $"typeof({type})"));
+        return types.Length == 0 ? "new global::System.Type[] { }" : $"new global::System.Type[] {{ {types} }}";
+    }
 
     private static IEnumerable<string> ConstructorDependencies(INamedTypeSymbol implementation, bool preferCompleteConstructor = false)
         => GetReferencedConstructor(implementation, preferCompleteConstructor).Parameters.Select(static parameter => Name(parameter.Type));

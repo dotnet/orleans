@@ -91,7 +91,7 @@ public sealed class OrleansSerializationSourceGenerator : IIncrementalGenerator
         // Serializer context roots declare closed instantiations which RPC response graphs accept without inference.
         var serializerContextRoots = context.SyntaxProvider
             .ForAttributeWithMetadataName(
-                "Orleans.GenerateSerializerContextAttribute`1",
+                "Orleans.GeneratedContextTypeAttribute`1",
                 predicate: static (node, _) => node is ClassDeclarationSyntax,
                 transform: static (ctx, _) => ctx.Attributes
                     .Select(static attribute => attribute.AttributeClass!.TypeArguments[0].ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat))

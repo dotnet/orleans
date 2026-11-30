@@ -653,6 +653,7 @@ public static partial class ContextContracts
 [GeneratedContextType<AliasedContainer.Payload>]
 [GeneratedContextType<IncidentalPrivateInterfacePayload>]
 [GeneratedContextType<ContextContracts.DocumentationEnvelope>]
+[GeneratedContextType<List<DocumentationPayload<int>>>]
 [GeneratedContextImport<ApplicationSerializerContext>]
 internal partial class SmokeContext : GeneratedContext;
 

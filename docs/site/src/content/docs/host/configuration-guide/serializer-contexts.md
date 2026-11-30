@@ -44,7 +44,7 @@ The supported graph includes primitive leaf codecs with parameterless constructi
 
 ### Declare closed dependencies
 
-The generator checks each declared type's immediate codec and copier dependencies. A missing dependency produces `ORLEANS0115`, which identifies the closed type to add with another <xref:Orleans.GenerateSerializerContextAttribute`1> declaration. Declaring `Wrapper<int>` does not infer a member type such as `Wrapper<List<int>>`; declare both types when both are supported. This rule also supports finite cycles: declare each closed type in the cycle, and the generated factories connect them without discovering additional member types.
+The generator checks each declared type's immediate codec and copier dependencies. A missing dependency produces `ORLEANS0115`, which identifies the closed type to add with another <xref:Orleans.GeneratedContextTypeAttribute`1> declaration. Declaring `Wrapper<int>` does not infer a member type such as `Wrapper<List<int>>`; declare both types when both are supported. This rule also supports finite cycles: declare each closed type in the cycle, and the generated factories connect them without discovering additional member types.
 
 An unbounded definition such as `Node<T>` with a `Node<List<T>>` member has no finite closed graph. Declare only the concrete instantiations the application supports, and ensure their immediate dependencies are also declared. For example, declaring `Node<int>` and `Node<List<int>>` still requires `Node<List<List<int>>>` if the latter's member graph is needed; an unbounded chain cannot be fully registered by a finite context.
 

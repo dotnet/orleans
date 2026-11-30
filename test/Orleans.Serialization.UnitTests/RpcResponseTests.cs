@@ -127,6 +127,65 @@ public sealed class RpcResponseTests : IDisposable
         NativeAotSmoke.RpcResponseContracts.CompletedAndExceptionResponses();
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ResponseCopyHonorsRegisteredCompletedResponseCopier(bool useStaticFactory)
+    {
+        using var services = new ServiceCollection().AddSerializer(builder => builder.Configure(options =>
+        {
+            if (useStaticFactory)
+                options.AddSerializerService<IDeepCopier<CompletedResponse>>(static _ => new CountingCompletedResponseCopier());
+            else
+                options.AddCopier(typeof(CountingCompletedResponseCopier), typeof(CompletedResponse));
+        })).BuildServiceProvider();
+        var provider = services.GetRequiredService<CodecProvider>();
+
+        using var copy = new DeepCopier<Response>(provider.GetDeepCopier<Response>(),
+            services.GetRequiredService<CopyContextPool>()).Copy(Response.Completed);
+
+        var selected = Assert.IsType<CountingCompletedResponseCopier>(provider.GetDeepCopier<CompletedResponse>());
+        Assert.Equal(1, selected.Copies);
+        Assert.Same(Response.Completed, copy);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ResponseCopyHonorsRegisteredExceptionResponseCopier(bool useStaticFactory)
+    {
+        using var services = new ServiceCollection().AddSerializer(builder => builder.Configure(options =>
+        {
+            if (useStaticFactory)
+                options.AddSerializerService<IDeepCopier<ExceptionResponse>>(static _ => new ExceptionResponseDataCopier());
+            else
+                options.AddCopier(typeof(ExceptionResponseDataCopier), typeof(ExceptionResponse));
+        })).BuildServiceProvider();
+        var provider = services.GetRequiredService<CodecProvider>();
+        var payload = new List<int> { 17, 23 };
+        var cause = new InvalidOperationException("custom response failure");
+        cause.Data["payload"] = payload;
+        using var response = Response.FromException(cause);
+
+        using var copy = new DeepCopier<Response>(provider.GetDeepCopier<Response>(),
+            services.GetRequiredService<CopyContextPool>()).Copy(response);
+
+        var selected = Assert.IsType<ExceptionResponseDataCopier>(provider.GetDeepCopier<ExceptionResponse>());
+        Assert.Equal(1, selected.Copies);
+        Assert.NotSame(response, Assert.IsType<ExceptionResponse>(copy));
+        var copiedCause = Assert.IsType<InvalidOperationException>(copy.Exception);
+        Assert.NotSame(cause, copiedCause);
+        Assert.Equal("custom response failure", copiedCause.Message);
+        Assert.NotSame(cause.Data, copiedCause.Data);
+        var copiedPayload = Assert.IsType<List<int>>(copiedCause.Data["payload"]);
+        Assert.NotSame(payload, copiedPayload);
+        Assert.Equal(new[] { 17, 23 }, copiedPayload);
+        copiedPayload[0] = 59;
+        copiedCause.Data["copy-only"] = true;
+        Assert.Equal(new[] { 17, 23 }, payload);
+        Assert.False(cause.Data.Contains("copy-only"));
+    }
+
     [Fact]
     public void GeneratedCompletedResponsesPreserveTransportIdentity()
         => NativeAotSmoke.RpcResponseContracts.CompletedResponseRoundTrip();
@@ -187,17 +246,35 @@ public sealed class RpcResponseTests : IDisposable
         => NativeAotSmoke.RpcResponseContracts.CanonicalValueAndArrayServices();
 
     [Fact]
+    public void LegacyOpenConverterArraySurrogatesRoundTripAndCopy()
+        => NativeAotSmoke.RpcResponseContracts.LegacyOpenConverterArraySurrogate();
+
+    [Fact]
+    public void LegacyConverterSelectsTheSurrogateForEachImplementedTarget()
+    {
+        using var services = new ServiceCollection().AddSerializer(builder => builder.Configure(options =>
+            options.AddConverter(typeof(MultiTargetLegacyArrayConverter)))).BuildServiceProvider();
+        var provider = services.GetRequiredService<CodecProvider>();
+
+        // Check both targets so selecting the first converter interface fails regardless of reflection order.
+        Assert.IsType<SurrogateCodec<NativeAotSmoke.RpcLegacyArrayBox<int>, NativeAotSmoke.RpcGeneratedValue<int[]>, MultiTargetLegacyArrayConverter>>(
+            provider.GetCodec<NativeAotSmoke.RpcLegacyArrayBox<int>>());
+        Assert.IsType<SurrogateCodec<NativeAotSmoke.RpcLegacyArrayBox<string>, NativeAotSmoke.RpcGeneratedValue<string[]>, MultiTargetLegacyArrayConverter>>(
+            provider.GetCodec<NativeAotSmoke.RpcLegacyArrayBox<string>>());
+    }
+
+    [Fact]
     public void CanonicalTupleArgumentConstructionPreservesIdentity()
         => NativeAotSmoke.RpcResponseContracts.ConstructTupleArgumentProxyBeforeInvocation();
 
     [Fact]
     public void ContextRegistrationPreservesExistingExceptionMetadata()
     {
-        using var services = new ServiceCollection().AddSerializer().AddSerializerContext(new EmptyContext()).BuildServiceProvider();
+        using var services = new ServiceCollection().AddSerializer().AddGeneratedContext(new EmptyContext()).BuildServiceProvider();
         Assert.NotNull(services.GetRequiredService<CodecProvider>().GetCodec<ExceptionResponse>());
     }
 
-    private sealed class EmptyContext : SerializerContext
+    private sealed class EmptyContext : GeneratedContext
     {
         protected override void ConfigureInner(TypeManifestOptions options) { }
     }
@@ -772,6 +849,56 @@ public sealed class RpcResponseTests : IDisposable
     private sealed class CustomResponseCopier : IDeepCopier<Response>
     {
         public Response? DeepCopy(Response? input, CopyContext context) => input;
+    }
+
+    private sealed class MultiTargetLegacyArrayConverter :
+        IConverter<NativeAotSmoke.RpcLegacyArrayBox<int>, NativeAotSmoke.RpcGeneratedValue<int[]>>,
+        IConverter<NativeAotSmoke.RpcLegacyArrayBox<string>, NativeAotSmoke.RpcGeneratedValue<string[]>>
+    {
+        public NativeAotSmoke.RpcLegacyArrayBox<int> ConvertFromSurrogate(in NativeAotSmoke.RpcGeneratedValue<int[]> surrogate)
+            => new() { Value = surrogate.Value };
+
+        public NativeAotSmoke.RpcGeneratedValue<int[]> ConvertToSurrogate(in NativeAotSmoke.RpcLegacyArrayBox<int> value)
+            => new() { Value = value.Value };
+
+        public NativeAotSmoke.RpcLegacyArrayBox<string> ConvertFromSurrogate(in NativeAotSmoke.RpcGeneratedValue<string[]> surrogate)
+            => new() { Value = surrogate.Value };
+
+        public NativeAotSmoke.RpcGeneratedValue<string[]> ConvertToSurrogate(in NativeAotSmoke.RpcLegacyArrayBox<string> value)
+            => new() { Value = value.Value };
+    }
+
+    private sealed class CountingCompletedResponseCopier : IDeepCopier<CompletedResponse>
+    {
+        public int Copies { get; private set; }
+
+        [return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull(nameof(input))]
+        public CompletedResponse? DeepCopy(CompletedResponse? input, CopyContext context)
+        {
+            Copies++;
+            return input;
+        }
+    }
+
+    private sealed class ExceptionResponseDataCopier : IDeepCopier<ExceptionResponse>
+    {
+        public int Copies { get; private set; }
+
+        [return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull(nameof(input))]
+        public ExceptionResponse? DeepCopy(ExceptionResponse? input, CopyContext context)
+        {
+            if (context.TryGetCopy<ExceptionResponse>(input, out var copy))
+                return copy!;
+
+            Copies++;
+            var cause = input.Exception!;
+            var copiedCause = new InvalidOperationException(cause.Message);
+            copy = new ExceptionResponse { Exception = copiedCause };
+            context.RecordCopy(input, copy);
+            foreach (System.Collections.DictionaryEntry entry in cause.Data)
+                copiedCause.Data.Add(context.DeepCopy(entry.Key), context.DeepCopy(entry.Value));
+            return copy;
+        }
     }
 
     private sealed class CustomCompletedResponseCodec : IFieldCodec<CompletedResponse>

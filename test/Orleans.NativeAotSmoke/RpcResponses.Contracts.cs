@@ -190,6 +190,43 @@ public static class RpcResponseContracts
             "Auxiliary generic array services preserve optimized direct byte-array dispatch.");
     }
 
+    public static void LegacyOpenConverterArraySurrogate()
+    {
+        using var services = new ServiceCollection().AddGeneratedContext(new RpcLegacyArraySurrogateContext())
+            .Configure<TypeManifestOptions>(static options =>
+            {
+                options.AddConverter(typeof(RpcLegacyArrayConverter<>));
+                options.AddSerializerService<RpcLegacyArrayConverter<int>>(static _ => new());
+                // Root only the implementation; a field-codec factory for the box would bypass legacy converter discovery.
+                options.AddSerializerService<SurrogateCodec<RpcLegacyArrayBox<int>, RpcGeneratedValue<int[]>, RpcLegacyArrayConverter<int>>>(
+                    static provider => new(
+                        provider.GetValueSerializer<RpcGeneratedValue<int[]>>(),
+                        provider.GetDeepCopier<RpcGeneratedValue<int[]>>(),
+                        OrleansGeneratedCodeHelper.GetService<RpcLegacyArrayConverter<int>>(null!, provider)));
+            }).BuildServiceProvider();
+        var provider = services.GetRequiredService<CodecProvider>();
+        Ensure(provider.GetCodec<RpcLegacyArrayBox<int>>()
+            is SurrogateCodec<RpcLegacyArrayBox<int>, RpcGeneratedValue<int[]>, RpcLegacyArrayConverter<int>>,
+            "Legacy open converter discovery selects the rooted closed array-surrogate codec.");
+        var copier = provider.GetDeepCopier<RpcLegacyArrayBox<int>>();
+        var source = new RpcLegacyArrayBox<int> { Value = [47, 0, -17] };
+        var copy = new DeepCopier<RpcLegacyArrayBox<int>>(copier, services.GetRequiredService<CopyContextPool>()).Copy(source);
+        var serializer = services.GetRequiredService<Serializer>();
+        var result = serializer.Deserialize<RpcLegacyArrayBox<int>>(serializer.SerializeToArray(source));
+        var expected = new[] { 47, 0, -17 };
+
+        Ensure(result is not null && !ReferenceEquals(source, result), "Array-surrogate transport creates an independent box.");
+        Ensure(!ReferenceEquals(source, copy), "Array-surrogate copying creates an independent box.");
+        Ensure(result.Value.AsSpan().SequenceEqual(expected), "Array-surrogate transport preserves every value.");
+        Ensure(copy.Value.AsSpan().SequenceEqual(expected), "Array-surrogate copying preserves every value.");
+        Ensure(!ReferenceEquals(source.Value, copy.Value), "Array-surrogate copying isolates the mutable array.");
+        Ensure(!ReferenceEquals(source.Value, result.Value), "Array-surrogate transport isolates the mutable array.");
+        copy.Value[0] = 59;
+        Ensure(source.Value[0] == 47 && result.Value[0] == 47, "Mutating the copy leaves the source and transported arrays unchanged.");
+        source.Value[1] = 71;
+        Ensure(copy.Value[1] == 0 && result.Value[1] == 0, "Mutating the source leaves both independent arrays unchanged.");
+    }
+
     public static void PrimitiveResponses()
     {
         using var services = CreateServices();
@@ -297,7 +334,7 @@ public static class RpcResponseContracts
 
     public static void ExceptionResponsesRoundTrip()
     {
-        using var services = new ServiceCollection().AddSerializerContext(new ResponseOnlyContext()).BuildServiceProvider();
+        using var services = new ServiceCollection().AddGeneratedContext(new ResponseOnlyContext()).BuildServiceProvider();
         using var response = Response.FromException(new InvalidOperationException("response failure", new Exception("inner failure")));
         using var result = RoundTrip(services, response);
         Ensure(result.Exception is InvalidOperationException { Message: "response failure", InnerException.Message: "inner failure" },
@@ -335,7 +372,7 @@ public static class RpcResponseContracts
 
     public static void UnregisteredExceptionResponseRoundTrip()
     {
-        using var services = new ServiceCollection().AddSerializerContext(new ResponseOnlyContext()).BuildServiceProvider();
+        using var services = new ServiceCollection().AddGeneratedContext(new ResponseOnlyContext()).BuildServiceProvider();
         using var response = Response.FromException(new ArgumentException("unregistered failure", new Exception("inner failure")));
         using var result = RoundTrip(services, response);
 #if NATIVE_AOT_SMOKE
@@ -355,7 +392,7 @@ public static class RpcResponseContracts
 #endif
     }
 
-    private sealed class ResponseOnlyContext : SerializerContext
+    private sealed class ResponseOnlyContext : GeneratedContext
     {
         protected override void ConfigureInner(TypeManifestOptions options)
         {
@@ -393,8 +430,8 @@ public static class RpcResponseContracts
     private static ServiceProvider CreateServices(Action<TypeManifestOptions>? configure = null)
     {
 #if NATIVE_AOT_SMOKE
-        var collection = new ServiceCollection().AddSerializerContext(new global::OrleansCodeGen.OrleansNativeAotSmoke.RpcResponseFactories());
-        collection.AddSerializerContext(new ResponseOnlyContext());
+        var collection = new ServiceCollection().AddGeneratedContext(new global::OrleansCodeGen.OrleansNativeAotSmoke.RpcResponseFactories());
+        collection.AddGeneratedContext(new ResponseOnlyContext());
 #else
         var collection = new ServiceCollection().AddSerializer(builder => builder.AddAssembly(typeof(IRpcResponses).Assembly));
 #endif

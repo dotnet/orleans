@@ -1266,9 +1266,11 @@ namespace Orleans.Serialization.Serializers
             if (TrySelectImplementation(typeof(IConverter<,>), fieldType, searchType, out var converterType, out var registration))
             {
                 var arguments = converterType.IsGenericType ? converterType.GetGenericArguments() : Array.Empty<Type>();
-                var surrogate = registration.SurrogateDescription is { } description
-                    ? ResolveSerializationTypeCore(description, arguments, allowArrayShapes: registration.RegistrationOrder is null)
-                    : registration.SurrogateType!;
+                var surrogate = registration.RegistrationOrder is null
+                    ? GetLegacySurrogateType(converterType, fieldType, registration.SurrogateDescription!, arguments)
+                    : registration.SurrogateDescription is { } description
+                        ? ResolveSerializationType(description, arguments)
+                        : registration.SurrogateType!;
                 if (surrogate.IsGenericTypeDefinition)
                 {
                     surrogate = ConstructGenericImplementation(surrogate, arguments);
@@ -1285,6 +1287,30 @@ namespace Orleans.Serialization.Serializers
             surrogateCodecType = null;
             constructorArguments = null;
             return false;
+        }
+
+#if NET5_0_OR_GREATER
+        [UnconditionalSuppressMessage("Trimming", "IL2070",
+            Justification = "Legacy AddConverter registrations preserve implemented interfaces. The selected closed converter is materialized from that registration, but manifest dictionary lookup loses the Type annotations.")]
+#endif
+        private static Type GetLegacySurrogateType(Type converterType, Type fieldType, SerializationType surrogateDescription, Type[] arguments)
+        {
+            // The closed interface already supplies array instantiations rooted with the converter.
+            foreach (var contract in converterType.GetInterfaces())
+            {
+                if (!contract.IsGenericType || contract.GetGenericTypeDefinition() != typeof(IConverter<,>))
+                {
+                    continue;
+                }
+
+                var contractArguments = contract.GetGenericArguments();
+                if (contractArguments[0] == fieldType && BindTypeArguments(surrogateDescription, contractArguments[1], arguments))
+                {
+                    return contractArguments[1];
+                }
+            }
+
+            throw new InvalidOperationException($"Legacy converter {converterType} does not expose the selected surrogate contract for {fieldType}.");
         }
 
         private bool TrySelectImplementation(
@@ -1467,9 +1493,6 @@ namespace Orleans.Serialization.Serializers
         }
 
         private Type ResolveSerializationType(SerializationType description, Type[] parameters)
-            => ResolveSerializationTypeCore(description, parameters, allowArrayShapes: false);
-
-        private Type ResolveSerializationTypeCore(SerializationType description, Type[] parameters, bool allowArrayShapes)
         {
             if (description.ParameterIndex >= 0)
             {
@@ -1483,16 +1506,6 @@ namespace Orleans.Serialization.Serializers
 
             if (description.ArrayRank > 0)
             {
-                if (allowArrayShapes
-#if NET7_0_OR_GREATER
-                    && RuntimeFeature.IsDynamicCodeSupported
-#endif
-                    )
-                {
-                    var element = ResolveSerializationTypeCore(description.Arguments[0], parameters, allowArrayShapes);
-                    return description.ArrayRank == 1 ? element.MakeArrayType() : element.MakeArrayType(description.ArrayRank);
-                }
-
                 throw new NotSupportedException(
                     "Supply a source-known closed array type using SerializationType.Create(typeof(ClosedArray)) or an explicit closed converter registration when resolving executable serialization metadata. Array descriptions are structural matching patterns.");
             }
@@ -1506,7 +1519,7 @@ namespace Orleans.Serialization.Serializers
             var arguments = new Type[description.Arguments.Length];
             for (var i = 0; i < arguments.Length; i++)
             {
-                arguments[i] = ResolveSerializationTypeCore(description.Arguments[i], parameters, allowArrayShapes);
+                arguments[i] = ResolveSerializationType(description.Arguments[i], parameters);
             }
 
             return ConstructGenericImplementation(type, arguments);

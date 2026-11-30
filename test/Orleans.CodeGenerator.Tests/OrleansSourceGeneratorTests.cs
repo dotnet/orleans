@@ -2263,8 +2263,8 @@ public class DemoClass
                 [Id(0)] public int Value { get; set; }
                 [Id(1)] public Payload Next { get; set; }
             }
-            [GenerateSerializerContext<Payload>]
-            public partial class Context : Orleans.Serialization.SerializerContext { }
+            [GeneratedContextType<Payload>]
+            public partial class Context : Orleans.Serialization.GeneratedContext { }
             """);
         var managed = RunSourceGenerator(compilation, new Dictionary<string, string> { ["build_property.publishaot"] = "false" });
         var native = RunSourceGenerator(compilation, new Dictionary<string, string> { ["build_property.publishaot"] = "true" });
@@ -2428,7 +2428,7 @@ public class DemoClass
             """);
         var result = RunSourceGenerator(compilation, new Dictionary<string, string> { ["build_property.publishaot"] = "true" });
         var diagnostic = Assert.Single(result.Diagnostics);
-        Assert.Equal("ORLEANS0116", diagnostic.Id);
+        Assert.Equal("ORLEANS0118", diagnostic.Id);
         Assert.Equal(DiagnosticSeverity.Error, diagnostic.Severity);
         Assert.Contains("serializer context", diagnostic.GetMessage());
         Assert.NotEqual(Location.None, diagnostic.Location);
@@ -2453,7 +2453,7 @@ public class DemoClass
         var result = RunSourceGenerator(compilation, new Dictionary<string, string> { ["build_property.publishaot"] = "true" });
         var diagnostic = Assert.Single(result.Diagnostics);
 
-        Assert.Equal("ORLEANS0116", diagnostic.Id);
+        Assert.Equal("ORLEANS0118", diagnostic.Id);
         Assert.Equal(DiagnosticSeverity.Error, diagnostic.Severity);
         Assert.Contains("argument type", diagnostic.GetMessage());
         Assert.Contains(argumentType, diagnostic.GetMessage());
@@ -2476,7 +2476,7 @@ public class DemoClass
             """);
         var native = RunSourceGenerator(compilation, new Dictionary<string, string> { ["build_property.publishaot"] = "true" });
         var diagnostic = Assert.Single(native.Diagnostics);
-        Assert.Equal("ORLEANS0116", diagnostic.Id);
+        Assert.Equal("ORLEANS0118", diagnostic.Id);
         Assert.Contains("comparer contract", diagnostic.GetMessage());
         Assert.Contains("Dictionary", diagnostic.GetMessage());
         var shared = Assert.Single(native.GeneratedSources, static source => source.HintName.EndsWith(".orleans.rpcresponses.g.cs", StringComparison.Ordinal)).SourceText.ToString();
@@ -2619,7 +2619,7 @@ public class DemoClass
                 options: new CSharpParseOptions().WithPreprocessorSymbols("NET5_0_OR_GREATER"), path: item.HintName)));
         Assert.Empty(output.GetDiagnostics(TestContext.Current.CancellationToken).Where(static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error));
         var strict = RunSourceGenerator(compilation, new Dictionary<string, string> { ["build_property.publishaot"] = "true" });
-        Assert.Contains(strict.Diagnostics, static diagnostic => diagnostic.Id == "ORLEANS0116");
+        Assert.Contains(strict.Diagnostics, static diagnostic => diagnostic.Id == "ORLEANS0118");
     }
 
     [Theory]
@@ -2653,14 +2653,14 @@ public class DemoClass
         foreach (var name in new[] { "First", "Second" })
         {
             for (var index = 0; index < membersPerResult; index++)
-                source.AppendLine($"[GenerateSerializerContext<Tag<{name}Marker{index}>>]");
+                source.AppendLine($"[GeneratedContextType<Tag<{name}Marker{index}>>]");
         }
-        source.AppendLine("public partial class DeclaredContext : SerializerContext { }");
+        source.AppendLine("public partial class DeclaredContext : GeneratedContext { }");
         var compilation = await CreateCompilation(source.ToString());
         var services = new GeneratorServices(compilation, new CodeGeneratorOptions());
         var response = compilation.GetTypeByMetadataName("Orleans.Serialization.Invocation.Response`1")!;
         var context = compilation.GetTypeByMetadataName("CombinedGraph.DeclaredContext")!;
-        var contextAttribute = compilation.GetTypeByMetadataName("Orleans.GenerateSerializerContextAttribute`1")!;
+        var contextAttribute = compilation.GetTypeByMetadataName("Orleans.GeneratedContextTypeAttribute`1")!;
         var declaredRoots = new HashSet<Microsoft.CodeAnalysis.ITypeSymbol>(context.GetAttributes()
             .Where(attribute => Microsoft.CodeAnalysis.SymbolEqualityComparer.Default.Equals(
                 attribute.AttributeClass?.OriginalDefinition, contextAttribute))
@@ -2711,13 +2711,13 @@ public class DemoClass
                 [Id(0)] public T Value { get; set; }
                 [Id(1)] public Wrapper<List<int>> Other { get; set; }
             }
-            {{(declared ? "[GenerateSerializerContext<Wrapper<List<int>>>][GenerateSerializerContext<List<int>>] public partial class DeclaredContext : SerializerContext { }" : "")}}
+            {{(declared ? "[GeneratedContextType<Wrapper<List<int>>>][GeneratedContextType<List<int>>] public partial class DeclaredContext : GeneratedContext { }" : "")}}
             """);
         var result = RunSourceGenerator(compilation, new Dictionary<string, string> { ["build_property.publishaot"] = "true" });
         if (!declared)
         {
             var diagnostic = Assert.Single(result.Diagnostics);
-            Assert.Equal("ORLEANS0116", diagnostic.Id);
+            Assert.Equal("ORLEANS0118", diagnostic.Id);
             Assert.Contains("'TestProject.Wrapper<System.Collections.Generic.List<int>>'", diagnostic.GetMessage());
             Assert.Contains("declare it as a serializer context root", diagnostic.GetMessage());
             return;
@@ -2760,7 +2760,7 @@ public class DemoClass
         if (validateFactories)
         {
             var diagnostic = Assert.Single(result.Diagnostics);
-            Assert.Equal("ORLEANS0116", diagnostic.Id);
+            Assert.Equal("ORLEANS0118", diagnostic.Id);
             Assert.Contains("'TestProject.Node<System.Collections.Generic.List<int>>': it is a dependency of 'TestProject.Node<int>'; declare it as a serializer context root", diagnostic.GetMessage());
             return;
         }
@@ -2805,7 +2805,7 @@ public class DemoClass
         var generated = RunSourceGenerator(compilation);
         Assert.Empty(generated.Diagnostics);
         var exercise = $$"""
-            public sealed class GenericConstructionContext : Orleans.Serialization.SerializerContext
+            public sealed class GenericConstructionContext : Orleans.Serialization.GeneratedContext
             {
                 protected override void ConfigureInner(Orleans.Serialization.Configuration.TypeManifestOptions options)
                 {
@@ -3151,7 +3151,7 @@ public class DemoClass
         Assert.Null(SerializerFactoryGenerator.CreateRpcModelRoot(new GeneratorServices(consumer, new CodeGeneratorOptions()),
             type, TestContext.Current.CancellationToken));
         var strict = RunSourceGenerator(consumer, new Dictionary<string, string> { ["build_property.publishaot"] = "true" });
-        Assert.Contains(strict.Diagnostics, static diagnostic => diagnostic.Id == "ORLEANS0116");
+        Assert.Contains(strict.Diagnostics, static diagnostic => diagnostic.Id == "ORLEANS0118");
     }
 
     [Theory]
@@ -3217,7 +3217,7 @@ public class DemoClass
         Assert.Contains("new global::OrleansCodeGen.ReferencedResults.Codec_Payload(provider)", graph.ConfigurationStatements);
 
         var contextSource = $$"""
-            public sealed class ConsumerContext : Orleans.Serialization.SerializerContext
+            public sealed class ConsumerContext : Orleans.Serialization.GeneratedContext
             {
                 protected override void ConfigureInner(Orleans.Serialization.Configuration.TypeManifestOptions options)
                 {
@@ -3313,7 +3313,7 @@ public class DemoClass
         Assert.Equal(1, CountOccurrences(graph.ConfigurationStatements, "options.CompoundTypeAliases.Add(\"rpc.marker\""));
 
         var contextSource = $$"""
-            public sealed class AliasContext : Orleans.Serialization.SerializerContext
+            public sealed class AliasContext : Orleans.Serialization.GeneratedContext
             {
                 protected override void ConfigureInner(Orleans.Serialization.Configuration.TypeManifestOptions options)
                 {
@@ -3416,7 +3416,7 @@ public class DemoClass
             using Orleans.Serialization.Configuration;
             using Orleans.Serialization.Serializers;
             using Orleans.Serialization.Session;
-            public sealed class ClosedContext : SerializerContext
+            public sealed class ClosedContext : GeneratedContext
             {
                 protected override void ConfigureInner(TypeManifestOptions options)
                 {
@@ -3427,7 +3427,7 @@ public class DemoClass
             {
                 public static bool Run()
                 {
-                    using var services = new ServiceCollection().AddSerializerContext(new ClosedContext()).BuildServiceProvider();
+                    using var services = new ServiceCollection().AddGeneratedContext(new ClosedContext()).BuildServiceProvider();
                     var sessions = services.GetRequiredService<SerializerSessionPool>();
                     {{exercise}}
                 }
@@ -3471,7 +3471,7 @@ public class DemoClass
             using Orleans.Serialization;
             using Orleans.Serialization.Configuration;
             using Orleans.Serialization.Serializers;
-            public sealed class CycleContext : SerializerContext
+            public sealed class CycleContext : GeneratedContext
             {
                 protected override void ConfigureInner(TypeManifestOptions options)
                 {
@@ -3482,7 +3482,7 @@ public class DemoClass
             {
                 public static bool Run()
                 {
-                    using var services = new ServiceCollection().AddSerializerContext(new CycleContext()).BuildServiceProvider();
+                    using var services = new ServiceCollection().AddGeneratedContext(new CycleContext()).BuildServiceProvider();
                     var provider = services.GetRequiredService<CodecProvider>();
                     var serializer = new Serializer<TestProject.Node>(provider.GetCodec<TestProject.Node>(),
                         services.GetRequiredService<Orleans.Serialization.Session.SerializerSessionPool>());
@@ -3542,7 +3542,7 @@ public class DemoClass
             using Orleans.Serialization;
             using Orleans.Serialization.Configuration;
             using Orleans.Serialization.Serializers;
-            public sealed class TupleContext : SerializerContext
+            public sealed class TupleContext : GeneratedContext
             {
                 protected override void ConfigureInner(TypeManifestOptions options)
                 {
@@ -3553,7 +3553,7 @@ public class DemoClass
             {
                 public static bool Run()
                 {
-                    using var services = new ServiceCollection().AddSerializerContext(new TupleContext()).BuildServiceProvider();
+                    using var services = new ServiceCollection().AddGeneratedContext(new TupleContext()).BuildServiceProvider();
                     var provider = services.GetRequiredService<CodecProvider>();
                     var serializer = new Serializer<{{tupleName}}>(provider.GetCodec<{{tupleName}}>(),
                         services.GetRequiredService<Orleans.Serialization.Session.SerializerSessionPool>());
@@ -3781,7 +3781,7 @@ public class DemoClass
 
             foreach (var member in root.Members)
             {
-                if (member is NamespaceDeclarationSyntax namespaceDeclaration)
+                if (member is BaseNamespaceDeclarationSyntax namespaceDeclaration)
                 {
                     var namespaceName = namespaceDeclaration.Name.ToString();
                     if (!namespaces.TryGetValue(namespaceName, out var namespaceMembers))
