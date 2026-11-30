@@ -85,9 +85,9 @@ serializable [Alias("Orleans.Durable.Jobs.JobRunContext")] Orleans.Durable.Jobs.
   1: RunId string
   2: DequeueCount int
 
-serializable [Alias("Orleans.Durable.Journaling.DurableTaskCompletionSourceState`1")] Orleans.Durable.Journaling.DurableTaskCompletionSourceState<T>
+serializable [Alias("Orleans.Durable.Journaling.DurableTaskCompletionSourceState`1")] Orleans.Durable.Journaling.DurableTaskCompletionSourceState`1
   0: Status Orleans.Durable.Journaling.DurableTaskCompletionSourceStatus
-  1: Value T
+  1: Value [!0:0]
   2: Exception System.Exception
 
 serializable [Alias("Orleans.Durable.Journaling.JournaledStatePreCommitException")] Orleans.Durable.Journaling.JournaledStatePreCommitException
@@ -99,37 +99,37 @@ serializable [Alias("Orleans.Durable.Journaling.LogDraftId")] Orleans.Durable.Jo
   0: InstanceId System.Guid
   1: Number long
 
-serializable [Alias("Orleans.Durable.Journaling.LogEvent`1")] Orleans.Durable.Journaling.LogEvent<T>
+serializable [Alias("Orleans.Durable.Journaling.LogEvent`1")] Orleans.Durable.Journaling.LogEvent`1
   kind record
   layout primary-constructor
   0: Kind Orleans.Durable.Journaling.LogEventKind
   1: Sequence long
-  2: Item T
+  2: Item [!0:0]
   3: DraftId Orleans.Durable.Journaling.LogDraftId?
   4: Message string
   5: Count int
   6: AbandonReason Orleans.Durable.Journaling.LogDraftAbandonReason
   7: Epoch long
 
-serializable [Alias("Orleans.Durable.Journaling.ValueChange`1")] Orleans.Durable.Journaling.ValueChange<T>
+serializable [Alias("Orleans.Durable.Journaling.ValueChange`1")] Orleans.Durable.Journaling.ValueChange`1
   kind record
   layout primary-constructor
-  0: Value T
+  0: Value [!0:0]
   1: Version long
 
-serializable [Alias("Orleans.Durable.Messaging.DeliveryResult.Accepted")] Orleans.Durable.Messaging.DeliveryResult.Accepted
+serializable [Alias("Orleans.Durable.Messaging.DeliveryResult.Accepted")] Orleans.Durable.Messaging.DeliveryResult+Accepted
 
-serializable [Alias("Orleans.Durable.Messaging.DeliveryResult.Backpressured")] Orleans.Durable.Messaging.DeliveryResult.Backpressured
+serializable [Alias("Orleans.Durable.Messaging.DeliveryResult.Backpressured")] Orleans.Durable.Messaging.DeliveryResult+Backpressured
 
-serializable [Alias("Orleans.Durable.Messaging.DeliveryResult.DeadLettered")] Orleans.Durable.Messaging.DeliveryResult.DeadLettered
+serializable [Alias("Orleans.Durable.Messaging.DeliveryResult.DeadLettered")] Orleans.Durable.Messaging.DeliveryResult+DeadLettered
   0: Reason string
   1: Code string
 
-serializable [Alias("Orleans.Durable.Messaging.DeliveryResult.Duplicate")] Orleans.Durable.Messaging.DeliveryResult.Duplicate
+serializable [Alias("Orleans.Durable.Messaging.DeliveryResult.Duplicate")] Orleans.Durable.Messaging.DeliveryResult+Duplicate
 
-serializable [Alias("Orleans.Durable.Messaging.DeliveryResult.Expired")] Orleans.Durable.Messaging.DeliveryResult.Expired
+serializable [Alias("Orleans.Durable.Messaging.DeliveryResult.Expired")] Orleans.Durable.Messaging.DeliveryResult+Expired
 
-serializable [Alias("Orleans.Durable.Messaging.DeliveryResult.HandlerNotFound")] Orleans.Durable.Messaging.DeliveryResult.HandlerNotFound
+serializable [Alias("Orleans.Durable.Messaging.DeliveryResult.HandlerNotFound")] Orleans.Durable.Messaging.DeliveryResult+HandlerNotFound
 
 serializable [Alias("Orleans.Durable.Messaging.Envelope")] Orleans.Durable.Messaging.Envelope
   0: MessageId Orleans.Durable.Messaging.MessageId
@@ -138,30 +138,30 @@ serializable [Alias("Orleans.Durable.Messaging.Envelope")] Orleans.Durable.Messa
   3: Headers System.Collections.Generic.Dictionary<string, byte[]>
   4: DeliverAt System.DateTimeOffset?
 
-serializable [Alias("Orleans.Durable.Messaging.InboxCommand.Accept")] Orleans.Durable.Messaging.InboxCommand.Accept
+serializable [Alias("Orleans.Durable.Messaging.InboxCommand.Accept")] Orleans.Durable.Messaging.InboxCommand+Accept
   0: Message Orleans.Durable.Messaging.InboxMessage
 
-serializable [Alias("Orleans.Durable.Messaging.InboxCommand.AdvanceAdmissionFloor")] Orleans.Durable.Messaging.InboxCommand.AdvanceAdmissionFloor
+serializable [Alias("Orleans.Durable.Messaging.InboxCommand.AdvanceAdmissionFloor")] Orleans.Durable.Messaging.InboxCommand+AdvanceAdmissionFloor
   0: Floor System.DateTimeOffset
 
-serializable [Alias("Orleans.Durable.Messaging.InboxCommand.CleanStop")] Orleans.Durable.Messaging.InboxCommand.CleanStop
+serializable [Alias("Orleans.Durable.Messaging.InboxCommand.CleanStop")] Orleans.Durable.Messaging.InboxCommand+CleanStop
 
-serializable [Alias("Orleans.Durable.Messaging.InboxCommand.Complete")] Orleans.Durable.Messaging.InboxCommand.Complete
+serializable [Alias("Orleans.Durable.Messaging.InboxCommand.Complete")] Orleans.Durable.Messaging.InboxCommand+Complete
   0: MessageId Orleans.Durable.Messaging.MessageId
   1: SentAt System.DateTimeOffset
   2: DeadLetter Orleans.Durable.Messaging.InboxDeadLetterRecord
   3: Rejection Orleans.Durable.Messaging.InboxRejection
 
-serializable [Alias("Orleans.Durable.Messaging.InboxCommand.RemoveDeadLetters")] Orleans.Durable.Messaging.InboxCommand.RemoveDeadLetters
+serializable [Alias("Orleans.Durable.Messaging.InboxCommand.RemoveDeadLetters")] Orleans.Durable.Messaging.InboxCommand+RemoveDeadLetters
   0: Keys Orleans.Durable.Messaging.MessageId[]
 
-serializable [Alias("Orleans.Durable.Messaging.InboxCommand.Resume")] Orleans.Durable.Messaging.InboxCommand.Resume
+serializable [Alias("Orleans.Durable.Messaging.InboxCommand.Resume")] Orleans.Durable.Messaging.InboxCommand+Resume
 
-serializable [Alias("Orleans.Durable.Messaging.InboxCommand.Retry")] Orleans.Durable.Messaging.InboxCommand.Retry
+serializable [Alias("Orleans.Durable.Messaging.InboxCommand.Retry")] Orleans.Durable.Messaging.InboxCommand+Retry
   0: MessageId Orleans.Durable.Messaging.MessageId
   1: State Orleans.Durable.Messaging.InboxMessageState
 
-serializable [Alias("Orleans.Durable.Messaging.InboxCommand.Snapshot")] Orleans.Durable.Messaging.InboxCommand.Snapshot
+serializable [Alias("Orleans.Durable.Messaging.InboxCommand.Snapshot")] Orleans.Durable.Messaging.InboxCommand+Snapshot
   0: Messages Orleans.Durable.Messaging.InboxEntry[]
   1: Processed Orleans.Durable.Messaging.InboxProcessedEntry[]
   2: DeadLetters Orleans.Durable.Messaging.InboxDeadLetterRecord[]
@@ -202,26 +202,26 @@ serializable [Alias("Orleans.Durable.Messaging.InboxRejection")] Orleans.Durable
   0: Reason string
   1: Code string
 
-serializable [Alias("Orleans.Durable.Messaging.OutboxCommand.Enqueue")] Orleans.Durable.Messaging.OutboxCommand.Enqueue
+serializable [Alias("Orleans.Durable.Messaging.OutboxCommand.Enqueue")] Orleans.Durable.Messaging.OutboxCommand+Enqueue
   0: Message Orleans.Durable.Messaging.OutboxMessage
   1: State Orleans.Durable.Messaging.OutboxMessageState
 
-serializable [Alias("Orleans.Durable.Messaging.OutboxCommand.EnqueueReference")] Orleans.Durable.Messaging.OutboxCommand.EnqueueReference
+serializable [Alias("Orleans.Durable.Messaging.OutboxCommand.EnqueueReference")] Orleans.Durable.Messaging.OutboxCommand+EnqueueReference
   0: Reference Orleans.Durable.Messaging.OutboxMessageReference
   1: State Orleans.Durable.Messaging.OutboxMessageState
 
-serializable [Alias("Orleans.Durable.Messaging.OutboxCommand.RemoveDeadLetters")] Orleans.Durable.Messaging.OutboxCommand.RemoveDeadLetters
+serializable [Alias("Orleans.Durable.Messaging.OutboxCommand.RemoveDeadLetters")] Orleans.Durable.Messaging.OutboxCommand+RemoveDeadLetters
   0: Keys Orleans.Durable.Messaging.MessageId[]
 
-serializable [Alias("Orleans.Durable.Messaging.OutboxCommand.Retire")] Orleans.Durable.Messaging.OutboxCommand.Retire
+serializable [Alias("Orleans.Durable.Messaging.OutboxCommand.Retire")] Orleans.Durable.Messaging.OutboxCommand+Retire
   0: MessageId Orleans.Durable.Messaging.MessageId
   1: DeadLetter Orleans.Durable.Messaging.OutboxDeadLetterRecord
 
-serializable [Alias("Orleans.Durable.Messaging.OutboxCommand.Retry")] Orleans.Durable.Messaging.OutboxCommand.Retry
+serializable [Alias("Orleans.Durable.Messaging.OutboxCommand.Retry")] Orleans.Durable.Messaging.OutboxCommand+Retry
   0: MessageId Orleans.Durable.Messaging.MessageId
   1: State Orleans.Durable.Messaging.OutboxMessageState
 
-serializable [Alias("Orleans.Durable.Messaging.OutboxCommand.Snapshot")] Orleans.Durable.Messaging.OutboxCommand.Snapshot
+serializable [Alias("Orleans.Durable.Messaging.OutboxCommand.Snapshot")] Orleans.Durable.Messaging.OutboxCommand+Snapshot
   0: Messages Orleans.Durable.Messaging.OutboxEntry[]
   1: DeadLetters Orleans.Durable.Messaging.OutboxDeadLetterRecord[]
 
@@ -294,15 +294,15 @@ serializable [Alias("DurableTaskRequest")] Orleans.Durable.Tasks.Protocol.Durabl
   base Orleans.Durable.Tasks.DurableTask
   0: Context DurableTaskRequestContext
 
-serializable [Alias("DurableTaskRequest`1")] Orleans.Durable.Tasks.Protocol.DurableTaskRequest<TResult>
-  base Orleans.Durable.Tasks.DurableTask`1<TResult>
-  0: Context DurableTaskRequestContext
-
 serializable [Alias("DurableTaskRequestContext")] Orleans.Durable.Tasks.Protocol.DurableTaskRequestContext
   0: CallerId Orleans.Runtime.GrainId
   1: TargetId Orleans.Runtime.GrainId
   2: Values System.Collections.Generic.Dictionary<string, byte[]>
   3: SupportsDurableCompletion bool
+
+serializable [Alias("DurableTaskRequest`1")] Orleans.Durable.Tasks.Protocol.DurableTaskRequest`1
+  base Orleans.Durable.Tasks.DurableTask`1<[!0:0]>
+  0: Context DurableTaskRequestContext
 
 serializable [Alias("Orleans.Durable.Tasks.Protocol.DurableTaskSubscriber")] Orleans.Durable.Tasks.Protocol.DurableTaskSubscriber
   kind record

@@ -135,8 +135,8 @@ serializable Orleans.Runtime.ClusterMembershipUpdate
   0: Changes System.Collections.Immutable.ImmutableArray<Orleans.Runtime.ClusterMember>
   1: Snapshot Orleans.Runtime.ClusterMembershipSnapshot
 
-serializable [Alias("DirectoryResult`1")] Orleans.Runtime.DirectoryResult<T>
-  0: _result T
+serializable [Alias("DirectoryResult`1")] Orleans.Runtime.DirectoryResult`1
+  0: _result [!0:0]
   1: Version Orleans.Runtime.MembershipVersion
   2: RetryAfterDelay System.TimeSpan
 
@@ -188,7 +188,7 @@ serializable Orleans.Runtime.MigratedRequestRoute
   2: TargetSilo Orleans.Runtime.SiloAddress
   3: ForwardCount int
 
-serializable [Alias("RebalancerState")] Orleans.Runtime.Placement.Rebalancing.ActivationRebalancerWorker.RebalancerState
+serializable [Alias("RebalancerState")] Orleans.Runtime.Placement.Rebalancing.ActivationRebalancerWorker+RebalancerState
   kind record
   layout primary-constructor
   primary 0: StagnantCycles int

@@ -1231,15 +1231,30 @@ public sealed partial class GrainInterfaceVersionAnalyzer : DiagnosticAnalyzer
         return parameterListStart < 0 ? signature : signature.Substring(parameterListStart);
     }
 
-    private static string GetContractTypeName(ITypeSymbol type, bool stripNullableReferenceAnnotations = false)
+    private static string GetContractTypeName(
+        ITypeSymbol type,
+        bool stripNullableReferenceAnnotations = false,
+        bool canonicalizeTypeParameters = false)
     {
         if (type is IArrayTypeSymbol array)
         {
-            return $"{GetContractTypeName(array.ElementType, stripNullableReferenceAnnotations)}[{new string(',', array.Rank - 1)}]";
+            return $"{GetContractTypeName(array.ElementType, stripNullableReferenceAnnotations, canonicalizeTypeParameters)}[{new string(',', array.Rank - 1)}]";
         }
 
         if (type is ITypeParameterSymbol typeParameter)
         {
+            if (canonicalizeTypeParameters)
+            {
+                var depth = 0;
+                for (var containing = typeParameter.ContainingType?.ContainingType; containing is not null; containing = containing.ContainingType)
+                {
+                    depth++;
+                }
+
+                // Brackets cannot occur in a type alias, so a parameter cannot collide with an aliased type.
+                return $"[!{depth}:{typeParameter.Ordinal}]";
+            }
+
             return typeParameter.Name;
         }
 
@@ -1255,10 +1270,10 @@ public sealed partial class GrainInterfaceVersionAnalyzer : DiagnosticAnalyzer
 
         if (namedType.IsTupleType)
         {
-            return $"({string.Join(", ", namedType.TupleElements.Select(element => GetContractTypeName(element.Type, stripNullableReferenceAnnotations)))})";
+            return $"({string.Join(", ", namedType.TupleElements.Select(element => GetContractTypeName(element.Type, stripNullableReferenceAnnotations, canonicalizeTypeParameters)))})";
         }
 
-        var typeArguments = string.Join(", ", namedType.TypeArguments.Select(argument => GetContractTypeName(argument, stripNullableReferenceAnnotations)));
+        var typeArguments = string.Join(", ", namedType.TypeArguments.Select(argument => GetContractTypeName(argument, stripNullableReferenceAnnotations, canonicalizeTypeParameters)));
         var alias = GetStringAttributeValue(namedType.OriginalDefinition, Constants.AliasAttributeFullyQualifiedName);
         if (alias is not null)
         {
@@ -1284,7 +1299,13 @@ public sealed partial class GrainInterfaceVersionAnalyzer : DiagnosticAnalyzer
 
         if (namedType.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T)
         {
-            return $"{GetContractTypeName(namedType.TypeArguments[0], stripNullableReferenceAnnotations)}?";
+            return $"{GetContractTypeName(namedType.TypeArguments[0], stripNullableReferenceAnnotations, canonicalizeTypeParameters)}?";
+        }
+
+        if (canonicalizeTypeParameters && namedType.ContainingType is { } containingType)
+        {
+            var name = $"{GetContractTypeName(containingType, stripNullableReferenceAnnotations, canonicalizeTypeParameters)}.{namedType.Name}";
+            return namedType.TypeArguments.IsEmpty ? name : $"{name}<{typeArguments}>";
         }
 
         if (namedType.TypeArguments.IsEmpty)
@@ -1330,13 +1351,13 @@ public sealed partial class GrainInterfaceVersionAnalyzer : DiagnosticAnalyzer
                 member.IsPrimaryConstructorMember,
                 member.Id,
                 member.Name,
-                GetContractTypeName(member.Type, stripNullableReferenceAnnotations: true),
+                GetContractTypeName(member.Type, stripNullableReferenceAnnotations: true, canonicalizeTypeParameters: true),
                 member.Symbol))
             .ToImmutableArray();
         return new SerializableTypeSchema(
-            type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat).Replace("global::", ""),
+            GetDefaultGrainInterfaceType(type),
             GetStringAttributeValue(type, Constants.AliasAttributeFullyQualifiedName),
-            layout.ComplexBaseType is { } baseType ? GetContractTypeName(baseType, stripNullableReferenceAnnotations: true) : null,
+            layout.ComplexBaseType is { } baseType ? GetContractTypeName(baseType, stripNullableReferenceAnnotations: true, canonicalizeTypeParameters: true) : null,
             layout.IncludesPrimaryConstructorParameters,
             type.IsRecord,
             fields);
@@ -1353,15 +1374,10 @@ public sealed partial class GrainInterfaceVersionAnalyzer : DiagnosticAnalyzer
     {
         var comparison = new SerializableSchemaComparison();
 
-        // A retired type has no live layout, so only its field history constrains a type which reuses its identity.
-        if (!declared.IsRetired)
-        {
-            comparison.BaseTypeChanged = !string.Equals(declared.BaseType, schema.BaseType, StringComparison.Ordinal);
-            // The documented versioning rules forbid converting between record and non-record types,
-            // including conversions which hold IncludePrimaryConstructorParameters constant.
-            comparison.LayoutChanged = declared.HasPrimaryConstructorLayout != schema.HasPrimaryConstructorLayout
-                || declared.IsRecord != schema.IsRecord;
-        }
+        // Retired types can still exist in persisted data and constrain reintroductions.
+        comparison.BaseTypeChanged = !string.Equals(declared.BaseType, schema.BaseType, StringComparison.Ordinal);
+        comparison.LayoutChanged = declared.HasPrimaryConstructorLayout != schema.HasPrimaryConstructorLayout
+            || declared.IsRecord != schema.IsRecord;
 
         var activeFields = declared.IsRetired
             ? new List<DeclaredSerializableField>()
@@ -1397,7 +1413,12 @@ public sealed partial class GrainInterfaceVersionAnalyzer : DiagnosticAnalyzer
     /// </summary>
     internal static bool IsCompatibleFieldType(string recorded, string current)
     {
-        // A nullable value type is serialized with its underlying type's codec.
+        // Nullable value types can encode null, which the underlying type's codec cannot read.
+        if (recorded.EndsWith("?", StringComparison.Ordinal) != current.EndsWith("?", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
         recorded = recorded.TrimEnd('?');
         current = current.TrimEnd('?');
         if (string.Equals(recorded, current, StringComparison.Ordinal))
@@ -1731,6 +1752,12 @@ internal static class GrainInterfaceFileParser
     private const string SerializableRecordKindLine = "kind record";
 
     internal static bool IsSerializableDeclaration(string line) => SerializablePattern.IsMatch(StripClrComment(line));
+
+    internal static bool IsContractDeclaration(string line)
+    {
+        line = StripClrComment(line);
+        return SerializablePattern.IsMatch(line) || GrainClassPattern.IsMatch(line) || InterfacePattern.IsMatch(line);
+    }
 
     internal static string FormatSerializableDeclaration(string name, string? alias, bool isRetired)
         => (isRetired ? $"{GrainInterfaceVersionAnalyzer.RetiredPrefix} " : string.Empty)

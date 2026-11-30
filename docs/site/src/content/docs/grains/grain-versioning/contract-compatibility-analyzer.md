@@ -159,12 +159,13 @@ serializable [Alias("order")] Contoso.Orders.Order
   *RETIRED* 1: Discount int
 ```
 
-- The declaration line contains the type's <xref:Orleans.AliasAttribute> value, when present, followed by the CLR type name. The alias is the type's identity, so renaming an aliased type preserves its entry.
+- The declaration line contains the type's <xref:Orleans.AliasAttribute> value, when present, followed by its CLR metadata name. The alias is the type's identity, so renaming an aliased type preserves its entry. Metadata names include generic arity and use `+` for nested types.
 - `base` records the serialized base type. The generated serializer writes base-type fields before the type's own fields.
 - `kind record` records that the type is a `record class` or `record struct`.
 - `layout primary-constructor` records that the generated serializer writes a primary-constructor section. Records include this section by default, and `[GenerateSerializer(IncludePrimaryConstructorParameters = ...)]` selects it explicitly for records, classes, and structs.
 - `primary` lines are members in the primary-constructor section. Other field lines are members of the body section. Each section has its own field ID space.
 - Each field line contains the field ID, member name, and field type. Nullable reference annotations are omitted because they don't affect the wire format.
+- Generic type parameters in field and base types are recorded by declaring-type depth and ordinal, so renaming a parameter preserves its identity.
 - `*RETIRED*` field lines record field IDs which source no longer uses. A retired field ID can be reused only with a compatible type.
 - `*RETIRED* serializable` marks a serializable type which source no longer defines.
 
@@ -179,7 +180,7 @@ The analyzer applies the [serialization versioning rules](../../host/configurati
 | A recorded member moves to another field ID or section. | [`ORLEANS0035`](../../diagnostics/orleans0035.md) |
 | A recorded serializable type is no longer defined. | [`ORLEANS0036`](../../diagnostics/orleans0036.md) |
 
-Adding a field, removing a field, and changing a field between numeric types of the same family (`byte`, `ushort`, `uint`, `ulong`, `UInt128`; `sbyte`, `short`, `int`, `long`, `Int128`; or `Half`, `float`, `double`, `decimal`) report only `ORLEANS0031`, which regeneration resolves. Regeneration keeps the recorded entry of a type with a breaking change, so accepting an intentional break requires editing or deleting that entry explicitly after reviewing the mixed-version deployment impact.
+Adding a field, removing a field, and changing a field between numeric types of the same family (`byte`, `ushort`, `uint`, `ulong`, `UInt128`; `sbyte`, `short`, `int`, `long`, `Int128`; or `Half`, `float`, `double`, `decimal`) with the same value-type nullability report only `ORLEANS0031`, which regeneration resolves. Regeneration keeps the recorded entry of a type with a breaking change, so accepting an intentional break requires editing or deleting that entry explicitly after reviewing the mixed-version deployment impact.
 
 After enabling the analyzer for a project whose manifest has no serializable type entries, `ORLEANS0031` reports each `[GenerateSerializer]` type until the manifest is regenerated.
 

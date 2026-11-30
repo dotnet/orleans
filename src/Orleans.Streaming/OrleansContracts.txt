@@ -80,7 +80,7 @@ serializable Orleans.Hosting.SimpleGeneratorOptions
 
 serializable Orleans.Providers.DefaultMemoryMessageBodySerializer
 
-serializable Orleans.Providers.MemoryBatchContainer<TSerializer>
+serializable Orleans.Providers.MemoryBatchContainer`1
   0: realToken Orleans.Providers.Streams.Common.EventSequenceToken
   1: MessageData Orleans.Providers.MemoryMessageData
 
@@ -180,8 +180,8 @@ serializable Orleans.Streams.QueueId
   1: queueId uint
   2: uniformHashCache uint
 
-serializable Orleans.Streams.SequentialItem<T>
-  0: Item T
+serializable Orleans.Streams.SequentialItem`1
+  0: Item [!0:0]
   1: Token Orleans.Streams.StreamSequenceToken
 
 serializable Orleans.Streams.StartPositionToken
@@ -223,17 +223,17 @@ serializable Orleans.Streams.StreamIdentity
   0: Guid System.Guid
   1: Namespace string
 
-serializable Orleans.Streams.StreamImpl<T>
+serializable Orleans.Streams.StreamImpl`1
   0: streamId Orleans.Runtime.QualifiedStreamId
   1: isRewindable bool
 
 serializable Orleans.Streams.StreamSequenceToken
 
-serializable Orleans.Streams.StreamSubscriptionHandle<T>
-
-serializable Orleans.Streams.StreamSubscriptionHandleImpl<T>
-  base Orleans.Streams.StreamSubscriptionHandle<T>
-  0: streamImpl Orleans.Streams.StreamImpl<T>
+serializable Orleans.Streams.StreamSubscriptionHandleImpl`1
+  base Orleans.Streams.StreamSubscriptionHandle<[!0:0]>
+  0: streamImpl Orleans.Streams.StreamImpl<[!0:0]>
   1: filterData string
   2: subscriptionId Orleans.Runtime.GuidId
   3: isRewindable bool
+
+serializable Orleans.Streams.StreamSubscriptionHandle`1

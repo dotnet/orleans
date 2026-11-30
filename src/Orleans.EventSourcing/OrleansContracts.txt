@@ -39,65 +39,65 @@ serializable Orleans.EventSourcing.ConnectionIssue
   2: NumberOfConsecutiveFailures int
   3: RetryDelay System.TimeSpan
 
-serializable Orleans.EventSourcing.CustomStorage.CustomStorageAdaptor<TLogView, TLogEntry>.ReadFromPrimaryFailed
+serializable Orleans.EventSourcing.CustomStorage.CustomStorageAdaptor`2+ReadFromPrimaryFailed
   base Orleans.EventSourcing.Common.PrimaryOperationFailed
 
-serializable Orleans.EventSourcing.CustomStorage.CustomStorageAdaptor<TLogView, TLogEntry>.ReadRequest
+serializable Orleans.EventSourcing.CustomStorage.CustomStorageAdaptor`2+ReadRequest
   0: KnownVersion int
 
-serializable Orleans.EventSourcing.CustomStorage.CustomStorageAdaptor<TLogView, TLogEntry>.ReadResponse<ViewType>
+serializable Orleans.EventSourcing.CustomStorage.CustomStorageAdaptor`2+ReadResponse`1
   0: Version int
-  1: Value ViewType
+  1: Value [!1:0]
 
-serializable Orleans.EventSourcing.CustomStorage.CustomStorageAdaptor<TLogView, TLogEntry>.UpdateNotificationMessage
+serializable Orleans.EventSourcing.CustomStorage.CustomStorageAdaptor`2+UpdateNotificationMessage
   0: Version int
-  1: Updates System.Collections.Generic.List<TLogEntry>
+  1: Updates System.Collections.Generic.List<[!0:1]>
 
-serializable Orleans.EventSourcing.CustomStorage.CustomStorageAdaptor<TLogView, TLogEntry>.UpdatePrimaryFailed
+serializable Orleans.EventSourcing.CustomStorage.CustomStorageAdaptor`2+UpdatePrimaryFailed
   base Orleans.EventSourcing.Common.PrimaryOperationFailed
 
-serializable Orleans.EventSourcing.LogStorage.LogStateWithMetaData<TEntry>
-  0: Log System.Collections.Generic.List<TEntry>
-  1: WriteVector string
-
-serializable Orleans.EventSourcing.LogStorage.LogStateWithMetaDataAndETag<TEntry>
-  0: StateAndMetaData Orleans.EventSourcing.LogStorage.LogStateWithMetaData<TEntry>
+serializable Orleans.EventSourcing.LogStorage.LogStateWithMetaDataAndETag`1
+  0: StateAndMetaData Orleans.EventSourcing.LogStorage.LogStateWithMetaData<[!0:0]>
   1: ETag string
   2: RecordExists bool
 
-serializable Orleans.EventSourcing.LogStorage.LogViewAdaptor<TLogView, TLogEntry>.ReadFromLogStorageFailed
+serializable Orleans.EventSourcing.LogStorage.LogStateWithMetaData`1
+  0: Log System.Collections.Generic.List<[!0:0]>
+  1: WriteVector string
+
+serializable Orleans.EventSourcing.LogStorage.LogViewAdaptor`2+ReadFromLogStorageFailed
   base Orleans.EventSourcing.Common.PrimaryOperationFailed
 
-serializable Orleans.EventSourcing.LogStorage.LogViewAdaptor<TLogView, TLogEntry>.UpdateLogStorageFailed
+serializable Orleans.EventSourcing.LogStorage.LogViewAdaptor`2+UpdateLogStorageFailed
   base Orleans.EventSourcing.Common.PrimaryOperationFailed
 
-serializable Orleans.EventSourcing.LogStorage.LogViewAdaptor<TLogView, TLogEntry>.UpdateNotificationMessage
+serializable Orleans.EventSourcing.LogStorage.LogViewAdaptor`2+UpdateNotificationMessage
   0: Version int
   1: Origin string
-  2: Updates System.Collections.Generic.List<TLogEntry>
+  2: Updates System.Collections.Generic.List<[!0:1]>
   3: ETag string
 
 serializable Orleans.EventSourcing.ProtocolTransportException
   base Orleans.Runtime.OrleansException
 
-serializable Orleans.EventSourcing.StateStorage.GrainStateWithMetaData<TView>
-  0: State TView
-  1: GlobalVersion int
-  2: WriteVector string
-
-serializable Orleans.EventSourcing.StateStorage.GrainStateWithMetaDataAndETag<TView>
-  0: StateAndMetaData Orleans.EventSourcing.StateStorage.GrainStateWithMetaData<TView>
+serializable Orleans.EventSourcing.StateStorage.GrainStateWithMetaDataAndETag`1
+  0: StateAndMetaData Orleans.EventSourcing.StateStorage.GrainStateWithMetaData<[!0:0]>
   1: ETag string
   2: RecordExists bool
 
-serializable Orleans.EventSourcing.StateStorage.LogViewAdaptor<TLogView, TLogEntry>.ReadFromStateStorageFailed
+serializable Orleans.EventSourcing.StateStorage.GrainStateWithMetaData`1
+  0: State [!0:0]
+  1: GlobalVersion int
+  2: WriteVector string
+
+serializable Orleans.EventSourcing.StateStorage.LogViewAdaptor`2+ReadFromStateStorageFailed
   base Orleans.EventSourcing.Common.PrimaryOperationFailed
 
-serializable Orleans.EventSourcing.StateStorage.LogViewAdaptor<TLogView, TLogEntry>.UpdateNotificationMessage
+serializable Orleans.EventSourcing.StateStorage.LogViewAdaptor`2+UpdateNotificationMessage
   0: Version int
   1: Origin string
-  2: Updates System.Collections.Generic.List<TLogEntry>
+  2: Updates System.Collections.Generic.List<[!0:1]>
   3: ETag string
 
-serializable Orleans.EventSourcing.StateStorage.LogViewAdaptor<TLogView, TLogEntry>.UpdateStateStorageFailed
+serializable Orleans.EventSourcing.StateStorage.LogViewAdaptor`2+UpdateStateStorageFailed
   base Orleans.EventSourcing.Common.PrimaryOperationFailed

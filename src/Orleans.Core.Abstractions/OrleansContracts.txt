@@ -49,8 +49,8 @@ interface [GrainInterfaceType("Orleans.Runtime.IGrainExtension")] Orleans.Runtim
 
 interface [GrainInterfaceType("Orleans.Services.IGrainService")] Orleans.Services.IGrainService [Version(0)]
 
-serializable Orleans.Concurrency.Immutable<T>
-  0: Value T
+serializable Orleans.Concurrency.Immutable`1
+  0: Value [!0:0]
 
 serializable Orleans.Metadata.ClusterManifest
   0: Version Orleans.Metadata.MajorMinorVersion
@@ -76,7 +76,7 @@ serializable Orleans.Runtime.ActivationCountBasedPlacement
 serializable Orleans.Runtime.ActivationId
   0: Key System.Guid
 
-serializable Orleans.Runtime.AsyncEnumerableRequest<T>
+serializable Orleans.Runtime.AsyncEnumerableRequest`1
   0: MaxBatchSize int
 
 serializable Orleans.Runtime.ClientNotAvailableException

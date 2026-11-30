@@ -2268,6 +2268,161 @@ public interface IMyGrain : IGrain
         AssertDiagnosticIds(await GetDiagnosticsAsync(PersonSource(members), RecordedPerson), expected);
     }
 
+    [Theory]
+    [InlineData("int", "int?")]
+    [InlineData("int?", "int")]
+    [InlineData("int?", "long")]
+    public async Task Serializable_ValueNullabilityChange_IsIncompatible(string previous, string current)
+    {
+        var source = PersonSource($"[Id(0)] public {current} Value {{ get; set; }}");
+        var contracts = $"serializable MyNs.Person\n  0: Value {previous}\n";
+        AssertDiagnosticIds(await GetDiagnosticsAsync(source, contracts), GrainInterfaceVersionAnalyzer.RuleId0034);
+    }
+
+    [Fact]
+    public async Task Serializable_NullableNumericWidening_RequiresRegeneration()
+    {
+        var source = PersonSource("[Id(0)] public long? Value { get; set; }");
+        const string contracts = "serializable MyNs.Person\n  0: Value int?\n";
+        AssertDiagnosticIds(await GetDiagnosticsAsync(source, contracts), GrainInterfaceVersionAnalyzer.RuleId0031);
+        var updated = await RegenerateContractsAsync(source, contracts, GrainInterfaceVersionAnalyzer.RuleId0031);
+        Assert.Empty(await GetDiagnosticsAsync(source, updated));
+    }
+
+    [Theory]
+    [InlineData("*RETIRED* serializable MyNs.Person\n  base MyNs.Entity\n", "[GenerateSerializer] public class Person {}", GrainInterfaceVersionAnalyzer.RuleId0032)]
+    [InlineData("*RETIRED* serializable MyNs.Person\n  kind record\n", "[GenerateSerializer(IncludePrimaryConstructorParameters = false)] public class Person {}", GrainInterfaceVersionAnalyzer.RuleId0033)]
+    [InlineData("*RETIRED* serializable MyNs.Person\n  layout primary-constructor\n", "[GenerateSerializer] public class Person {}", GrainInterfaceVersionAnalyzer.RuleId0033)]
+    public async Task Serializable_RetiredTypeRetainsLayoutConstraints(string contracts, string declaration, string expected)
+    {
+        var source = $"namespace MyNs {{ {declaration} [GenerateSerializer] public class Other {{}} }}";
+        AssertDiagnosticIds(await GetDiagnosticsAsync(source, contracts), expected, GrainInterfaceVersionAnalyzer.RuleId0031);
+        var updated = await RegenerateContractsAsync(source, contracts, GrainInterfaceVersionAnalyzer.RuleId0031);
+        Assert.Contains(contracts, updated);
+        AssertDiagnosticIds(await GetDiagnosticsAsync(source, updated), expected);
+    }
+
+    [Fact]
+    public async Task Serializable_RegenerationPreservesFieldHistoryAfterComment()
+    {
+        const string contracts = "serializable MyNs.Person\n# history\n  *RETIRED* 1: Age int\n";
+        var source = PersonSource("[Id(1)] public string Name { get; set; }")
+            + "\nnamespace MyNs { [GenerateSerializer] public class Other {} }";
+        AssertDiagnosticIds(await GetDiagnosticsAsync(source, contracts),
+            GrainInterfaceVersionAnalyzer.RuleId0031, GrainInterfaceVersionAnalyzer.RuleId0034);
+        var updated = await RegenerateContractsAsync(source, contracts, GrainInterfaceVersionAnalyzer.RuleId0031);
+        Assert.Contains("*RETIRED* 1: Age int", updated);
+        AssertDiagnosticIds(await GetDiagnosticsAsync(source, updated), GrainInterfaceVersionAnalyzer.RuleId0034);
+    }
+
+    [Theory]
+    [InlineData("Pair<TValue, U>", "TValue", "")]
+    [InlineData("Pair<U, T>", "T", GrainInterfaceVersionAnalyzer.RuleId0034)]
+    public async Task Serializable_GenericParametersUsePosition(string declaration, string fieldType, string expected)
+    {
+        const string original = """
+            namespace MyNs
+            {
+                [GenerateSerializer, Alias("pair")]
+                public class Pair<T, U> { [Id(0)] public T Value; }
+            }
+            """;
+        var contracts = await RegenerateContractsAsync(original, "# OrleansContracts.txt\n", GrainInterfaceVersionAnalyzer.RuleId0031);
+        var current = $"namespace MyNs {{ [GenerateSerializer, Alias(\"pair\")] public class {declaration} {{ [Id(0)] public {fieldType} Value; }} }}";
+        AssertDiagnosticIds(await GetDiagnosticsAsync(current, contracts), expected == "" ? [] : [expected]);
+    }
+
+    [Fact]
+    public async Task Serializable_NestedGenericTypesKeepContainingTypeAndName()
+    {
+        const string original = """
+            namespace MyNs
+            {
+                public class Outer<T> { public class First<U> {} public class Second<U> {} }
+                [GenerateSerializer]
+                public class Person { [Id(0)] public Outer<int>.First<string> Value; }
+            }
+            """;
+        var contracts = await RegenerateContractsAsync(original, "# OrleansContracts.txt\n", GrainInterfaceVersionAnalyzer.RuleId0031);
+        var current = original.Replace("Outer<int>.First<string> Value", "Outer<int>.Second<string> Value");
+        AssertDiagnosticIds(await GetDiagnosticsAsync(current, contracts), GrainInterfaceVersionAnalyzer.RuleId0034);
+        current = original.Replace("Outer<int>.First<string> Value", "Outer<long>.First<string> Value");
+        AssertDiagnosticIds(await GetDiagnosticsAsync(current, contracts), GrainInterfaceVersionAnalyzer.RuleId0034);
+    }
+
+    [Fact]
+    public async Task Serializable_GenericTypeIdentitySurvivesParameterAndAliasRenames()
+    {
+        const string original = """
+            namespace MyNs { [GenerateSerializer] public class Box<T> { [Id(0)] public int Value; } }
+            """;
+        var contracts = await RegenerateContractsAsync(original, "# OrleansContracts.txt\n", GrainInterfaceVersionAnalyzer.RuleId0031);
+        var renamedParameter = original.Replace("Box<T>", "Box<TValue>").Replace("public int Value", "public string Value");
+        AssertDiagnosticIds(await GetDiagnosticsAsync(renamedParameter, contracts), GrainInterfaceVersionAnalyzer.RuleId0034);
+        const string aliased = """
+            namespace MyNs { [GenerateSerializer, Alias("MyNs.Box`1")] public class Renamed<T> { [Id(0)] public string Value; } }
+            """;
+        AssertDiagnosticIds(await GetDiagnosticsAsync(aliased, contracts), GrainInterfaceVersionAnalyzer.RuleId0034);
+    }
+
+    [Fact]
+    public async Task Serializable_NestedGenericParametersKeepTheirDeclaringScope()
+    {
+        const string original = """
+            namespace MyNs
+            {
+                public class Outer<T>
+                {
+                    [GenerateSerializer]
+                    public class Inner<U> { [Id(0)] public T Value; }
+                }
+            }
+            """;
+        var contracts = await RegenerateContractsAsync(original, "# OrleansContracts.txt\n", GrainInterfaceVersionAnalyzer.RuleId0031);
+        var renamed = original.Replace("Outer<T>", "Outer<TValue>").Replace("public T Value", "public TValue Value");
+        Assert.Empty(await GetDiagnosticsAsync(renamed, contracts));
+        var changed = original.Replace("public T Value", "public U Value");
+        AssertDiagnosticIds(await GetDiagnosticsAsync(changed, contracts), GrainInterfaceVersionAnalyzer.RuleId0034);
+        const string aliased = """
+            namespace MyNs
+            {
+                [GenerateSerializer, Alias("MyNs.Outer`1+Inner`1")]
+                public class Renamed<T, U> { [Id(0)] public string Value; }
+            }
+            """;
+        AssertDiagnosticIds(await GetDiagnosticsAsync(aliased, contracts), GrainInterfaceVersionAnalyzer.RuleId0034);
+    }
+
+    [Fact]
+    public async Task Serializable_GenericParameterDoesNotCollideWithTypeAlias()
+    {
+        const string original = """
+            namespace MyNs
+            {
+                [Alias("!0:0")] public class Named {}
+                [GenerateSerializer] public class Box<T> { [Id(0)] public T Value; }
+            }
+            """;
+        var contracts = await RegenerateContractsAsync(original, "# OrleansContracts.txt\n", GrainInterfaceVersionAnalyzer.RuleId0031);
+        var changed = original.Replace("public T Value", "public Named Value");
+        AssertDiagnosticIds(await GetDiagnosticsAsync(changed, contracts), GrainInterfaceVersionAnalyzer.RuleId0034);
+    }
+
+    [Fact]
+    public async Task Serializable_NestedGenericBaseTypeChange_IsReported()
+    {
+        const string original = """
+            namespace MyNs
+            {
+                public class Outer<T> { public class First<U> {} public class Second<U> {} }
+                [GenerateSerializer] public class Person : Outer<int>.First<string> {}
+            }
+            """;
+        var contracts = await RegenerateContractsAsync(original, "# OrleansContracts.txt\n", GrainInterfaceVersionAnalyzer.RuleId0031);
+        var changed = original.Replace("Person : Outer<int>.First<string>", "Person : Outer<int>.Second<string>");
+        AssertDiagnosticIds(await GetDiagnosticsAsync(changed, contracts), GrainInterfaceVersionAnalyzer.RuleId0032);
+    }
+
     [Fact]
     public async Task Serializable_BaseTypeChange_IsReported()
     {

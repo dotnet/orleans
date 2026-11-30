@@ -139,7 +139,7 @@ class [GrainType("transactioncoordinator")] Orleans.Transactions.TestKit.Transac
 serializable Orleans.Transactions.TestKit.AddAndThrowException
   base System.Exception
 
-serializable Orleans.Transactions.TestKit.Consistency.ConsistencyTestGrain.State
+serializable Orleans.Transactions.TestKit.Consistency.ConsistencyTestGrain+State
   0: WriterTx string
   1: SeqNo int
 
@@ -177,10 +177,10 @@ serializable Orleans.Transactions.TestKit.GrainData
 serializable Orleans.Transactions.TestKit.PassOperation
   0: Data string
 
-serializable Orleans.Transactions.TestKit.RandomErrorInjector.RandomlyInjectedInconsistentStateException
+serializable Orleans.Transactions.TestKit.RandomErrorInjector+RandomlyInjectedInconsistentStateException
   base Orleans.Storage.InconsistentStateException
 
-serializable Orleans.Transactions.TestKit.RandomErrorInjector.RandomlyInjectedStorageException
+serializable Orleans.Transactions.TestKit.RandomErrorInjector+RandomlyInjectedStorageException
   base System.Exception
 
 serializable Orleans.Transactions.TestKit.SimpleAzureStorageException
@@ -189,23 +189,23 @@ serializable Orleans.Transactions.TestKit.SimpleAzureStorageException
 serializable Orleans.Transactions.TestKit.ThrowOperation
   0: Data string
 
-serializable Orleans.Transactions.TestKit.TransactionAttributionGrainExtensions.CreateAttributionGrain
+serializable Orleans.Transactions.TestKit.TransactionAttributionGrainExtensions+CreateAttributionGrain
   0: grain Orleans.Transactions.TestKit.ICreateAttributionGrain
 
-serializable Orleans.Transactions.TestKit.TransactionAttributionGrainExtensions.CreateOrJoinAttributionGrain
+serializable Orleans.Transactions.TestKit.TransactionAttributionGrainExtensions+CreateOrJoinAttributionGrain
   0: grain Orleans.Transactions.TestKit.ICreateOrJoinAttributionGrain
 
-serializable Orleans.Transactions.TestKit.TransactionAttributionGrainExtensions.JoinAttributionGrain
+serializable Orleans.Transactions.TestKit.TransactionAttributionGrainExtensions+JoinAttributionGrain
   0: grain Orleans.Transactions.TestKit.IJoinAttributionGrain
 
-serializable Orleans.Transactions.TestKit.TransactionAttributionGrainExtensions.NoAttributionGrain
+serializable Orleans.Transactions.TestKit.TransactionAttributionGrainExtensions+NoAttributionGrain
   0: grain Orleans.Transactions.TestKit.INoAttributionGrain
 
-serializable Orleans.Transactions.TestKit.TransactionAttributionGrainExtensions.NotAllowedAttributionGrain
+serializable Orleans.Transactions.TestKit.TransactionAttributionGrainExtensions+NotAllowedAttributionGrain
   0: grain Orleans.Transactions.TestKit.INotAllowedAttributionGrain
 
-serializable Orleans.Transactions.TestKit.TransactionAttributionGrainExtensions.SupportedAttributionGrain
+serializable Orleans.Transactions.TestKit.TransactionAttributionGrainExtensions+SupportedAttributionGrain
   0: grain Orleans.Transactions.TestKit.ISupportedAttributionGrain
 
-serializable Orleans.Transactions.TestKit.TransactionAttributionGrainExtensions.SuppressAttributionGrain
+serializable Orleans.Transactions.TestKit.TransactionAttributionGrainExtensions+SuppressAttributionGrain
   0: grain Orleans.Transactions.TestKit.ISuppressAttributionGrain

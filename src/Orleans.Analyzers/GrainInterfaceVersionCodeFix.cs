@@ -532,10 +532,10 @@ public class GrainInterfaceVersionCodeFix : CodeFixProvider
                 continue;
             }
 
-            // A block continues through indented and blank lines, matching the parser, which reads entries until the next declaration.
+            // The parser keeps reading the current type until another contract declaration.
             var blockEnd = index + 1;
             while (blockEnd < lines.Length
-                && (string.IsNullOrWhiteSpace(lines[blockEnd]) || char.IsWhiteSpace(lines[blockEnd][0])))
+                && !GrainInterfaceFileParser.IsContractDeclaration(lines[blockEnd]))
             {
                 blockEnd++;
             }

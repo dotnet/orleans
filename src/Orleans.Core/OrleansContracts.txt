@@ -117,8 +117,8 @@ serializable Orleans.GrainDirectory.AddressAndTag
   0: Address Orleans.Runtime.GrainAddress
   1: VersionTag int
 
-serializable Orleans.GrainState<T>
-  0: State T
+serializable Orleans.GrainState`1
+  0: State [!0:0]
   1: ETag string
   2: RecordExists bool
 
