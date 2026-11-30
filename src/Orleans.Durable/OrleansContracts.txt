@@ -43,7 +43,7 @@ serializable [Alias("Orleans.Durable.Jobs.DurableJob")] Orleans.Durable.Jobs.Dur
   2: DueTime System.DateTimeOffset
   3: TargetGrainId Orleans.Runtime.GrainId
   4: ShardId string
-  5: Metadata System.Collections.Generic.IReadOnlyDictionary<string, string>
+  5: Metadata System.Collections.Generic.IReadOnlyDictionary`2<string, string>
   6: TraceParent string
   7: TraceState string
   8: ExecutionGeneration long
@@ -74,7 +74,7 @@ serializable [Alias("Orleans.Durable.Jobs.DurableJobShardScheduleOperation")] Or
   0: Job Orleans.Durable.Jobs.DurableJob
 
 serializable [Alias("Orleans.Durable.Jobs.DurableJobShardSnapshot")] Orleans.Durable.Jobs.DurableJobShardSnapshot
-  0: Jobs System.Collections.Generic.List<Orleans.Durable.Jobs.DurableJobShardSnapshotEntry>
+  0: Jobs System.Collections.Generic.List`1<Orleans.Durable.Jobs.DurableJobShardSnapshotEntry>
 
 serializable [Alias("Orleans.Durable.Jobs.DurableJobShardSnapshotEntry")] Orleans.Durable.Jobs.DurableJobShardSnapshotEntry
   0: Job Orleans.Durable.Jobs.DurableJob
@@ -135,7 +135,7 @@ serializable [Alias("Orleans.Durable.Messaging.Envelope")] Orleans.Durable.Messa
   0: MessageId Orleans.Durable.Messaging.MessageId
   1: Payload byte[]
   2: Subject string
-  3: Headers System.Collections.Generic.Dictionary<string, byte[]>
+  3: Headers System.Collections.Generic.Dictionary`2<string, byte[]>
   4: DeliverAt System.DateTimeOffset?
 
 serializable [Alias("Orleans.Durable.Messaging.InboxCommand.Accept")] Orleans.Durable.Messaging.InboxCommand+Accept
@@ -286,7 +286,7 @@ serializable [Alias("DurableTaskDiagnosticState")] Orleans.Durable.Tasks.Protoco
   2: Status string
   3: Request string
   4: Response string
-  5: Waiters System.Collections.Generic.List<string>
+  5: Waiters System.Collections.Generic.List`1<string>
   6: DueTime System.DateTimeOffset?
   7: RemoteTarget string
 
@@ -297,7 +297,7 @@ serializable [Alias("DurableTaskRequest")] Orleans.Durable.Tasks.Protocol.Durabl
 serializable [Alias("DurableTaskRequestContext")] Orleans.Durable.Tasks.Protocol.DurableTaskRequestContext
   0: CallerId Orleans.Runtime.GrainId
   1: TargetId Orleans.Runtime.GrainId
-  2: Values System.Collections.Generic.Dictionary<string, byte[]>
+  2: Values System.Collections.Generic.Dictionary`2<string, byte[]>
   3: SupportsDurableCompletion bool
 
 serializable [Alias("DurableTaskRequest`1")] Orleans.Durable.Tasks.Protocol.DurableTaskRequest`1
@@ -362,7 +362,7 @@ serializable [Alias("Orleans.Durable.Tasks.Runtime.DurableTaskState")] Orleans.D
   3: CompletedAt System.DateTimeOffset?
   4: CreatedAt System.DateTimeOffset
   5: CancellationRequestedAt System.DateTimeOffset?
-  6: CompletionDestinations System.Collections.Generic.HashSet<Orleans.Durable.Tasks.Protocol.DurableTaskSubscriber>
+  6: CompletionDestinations System.Collections.Generic.HashSet`1<Orleans.Durable.Tasks.Protocol.DurableTaskSubscriber>
   7: DueTime System.DateTimeOffset?
   8: ResumeGeneration long
   9: RequestFingerprint string

@@ -24,7 +24,7 @@ interface [GrainInterfaceType("Orleans.SystemTargetInterfaces.ILogConsistencyPro
   C86A1066: RelayMessage(Orleans.Runtime.GrainId, Orleans.EventSourcing.ILogConsistencyProtocolMessage, System.Threading.CancellationToken) -> Task<Orleans.EventSourcing.ILogConsistencyProtocolMessage?>
 
 serializable Orleans.EventSourcing.Common.BatchedNotificationMessage
-  0: Notifications System.Collections.Generic.List<Orleans.EventSourcing.Common.INotificationMessage>
+  0: Notifications System.Collections.Generic.List`1<Orleans.EventSourcing.Common.INotificationMessage>
 
 serializable Orleans.EventSourcing.Common.PrimaryOperationFailed
   base Orleans.EventSourcing.ConnectionIssue
@@ -51,18 +51,18 @@ serializable Orleans.EventSourcing.CustomStorage.CustomStorageAdaptor`2+ReadResp
 
 serializable Orleans.EventSourcing.CustomStorage.CustomStorageAdaptor`2+UpdateNotificationMessage
   0: Version int
-  1: Updates System.Collections.Generic.List<[!0:1]>
+  1: Updates System.Collections.Generic.List`1<[!0:1]>
 
 serializable Orleans.EventSourcing.CustomStorage.CustomStorageAdaptor`2+UpdatePrimaryFailed
   base Orleans.EventSourcing.Common.PrimaryOperationFailed
 
 serializable Orleans.EventSourcing.LogStorage.LogStateWithMetaDataAndETag`1
-  0: StateAndMetaData Orleans.EventSourcing.LogStorage.LogStateWithMetaData<[!0:0]>
+  0: StateAndMetaData Orleans.EventSourcing.LogStorage.LogStateWithMetaData`1<[!0:0]>
   1: ETag string
   2: RecordExists bool
 
 serializable Orleans.EventSourcing.LogStorage.LogStateWithMetaData`1
-  0: Log System.Collections.Generic.List<[!0:0]>
+  0: Log System.Collections.Generic.List`1<[!0:0]>
   1: WriteVector string
 
 serializable Orleans.EventSourcing.LogStorage.LogViewAdaptor`2+ReadFromLogStorageFailed
@@ -74,14 +74,14 @@ serializable Orleans.EventSourcing.LogStorage.LogViewAdaptor`2+UpdateLogStorageF
 serializable Orleans.EventSourcing.LogStorage.LogViewAdaptor`2+UpdateNotificationMessage
   0: Version int
   1: Origin string
-  2: Updates System.Collections.Generic.List<[!0:1]>
+  2: Updates System.Collections.Generic.List`1<[!0:1]>
   3: ETag string
 
 serializable Orleans.EventSourcing.ProtocolTransportException
   base Orleans.Runtime.OrleansException
 
 serializable Orleans.EventSourcing.StateStorage.GrainStateWithMetaDataAndETag`1
-  0: StateAndMetaData Orleans.EventSourcing.StateStorage.GrainStateWithMetaData<[!0:0]>
+  0: StateAndMetaData Orleans.EventSourcing.StateStorage.GrainStateWithMetaData`1<[!0:0]>
   1: ETag string
   2: RecordExists bool
 
@@ -96,7 +96,7 @@ serializable Orleans.EventSourcing.StateStorage.LogViewAdaptor`2+ReadFromStateSt
 serializable Orleans.EventSourcing.StateStorage.LogViewAdaptor`2+UpdateNotificationMessage
   0: Version int
   1: Origin string
-  2: Updates System.Collections.Generic.List<[!0:1]>
+  2: Updates System.Collections.Generic.List`1<[!0:1]>
   3: ETag string
 
 serializable Orleans.EventSourcing.StateStorage.LogViewAdaptor`2+UpdateStateStorageFailed

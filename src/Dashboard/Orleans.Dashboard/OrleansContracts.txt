@@ -50,9 +50,9 @@ serializable [Alias("Orleans.Dashboard.Model.DashboardCounters")] Orleans.Dashbo
   0: Hosts Orleans.Dashboard.Model.SiloDetails[]
   1: SimpleGrainStats Orleans.Dashboard.Model.SimpleGrainStatisticCounter[]
   2: TotalActiveHostCount int
-  3: TotalActiveHostCountHistory System.Collections.Immutable.ImmutableQueue<int>
+  3: TotalActiveHostCountHistory System.Collections.Immutable.ImmutableQueue`1<int>
   4: TotalActivationCount int
-  5: TotalActivationCountHistory System.Collections.Immutable.ImmutableQueue<int>
+  5: TotalActivationCountHistory System.Collections.Immutable.ImmutableQueue`1<int>
 
 serializable [Alias("Orleans.Dashboard.Model.GrainTraceEntry")] Orleans.Dashboard.Model.GrainTraceEntry
   0: PeriodKey string

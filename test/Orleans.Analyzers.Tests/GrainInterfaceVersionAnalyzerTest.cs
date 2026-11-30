@@ -2424,6 +2424,60 @@ public interface IMyGrain : IGrain
     }
 
     [Fact]
+    public async Task Serializable_GenericFieldAndBaseRenameWithDefaultAlias_IsCompatible()
+    {
+        const string original = """
+            namespace MyNs
+            {
+                public class Box<T> {}
+                [GenerateSerializer] public class Holder : Box<int> { [Id(0)] public Box<int> Value; }
+            }
+            """;
+        var contracts = await RegenerateContractsAsync(original, "# OrleansContracts.txt\n", GrainInterfaceVersionAnalyzer.RuleId0031);
+        var renamed = original
+            .Replace("public class Box<T>", "[Alias(\"MyNs.Box`1\")] public class Renamed<T>")
+            .Replace("Box<int>", "Renamed<int>");
+        Assert.Empty(await GetDiagnosticsAsync(renamed, contracts));
+    }
+
+    [Fact]
+    public async Task Serializable_NestedGenericFieldAndBaseRenameWithDefaultAlias_IsCompatible()
+    {
+        const string original = """
+            namespace MyNs
+            {
+                public class Outer<T> { public class Inner<U> {} }
+                [GenerateSerializer] public class Holder : Outer<int>.Inner<string>
+                {
+                    [Id(0)] public Outer<int>.Inner<string> Value;
+                }
+            }
+            """;
+        var contracts = await RegenerateContractsAsync(original, "# OrleansContracts.txt\n", GrainInterfaceVersionAnalyzer.RuleId0031);
+        var renamed = original
+            .Replace("public class Inner<U>", "[Alias(\"MyNs.Outer`1+Inner`1\")] public class Renamed<U>")
+            .Replace(".Inner<string>", ".Renamed<string>");
+        Assert.Empty(await GetDiagnosticsAsync(renamed, contracts));
+    }
+
+    [Fact]
+    public async Task Serializable_NestedFieldAndBaseRenameWithDefaultAlias_IsCompatible()
+    {
+        const string original = """
+            namespace MyNs
+            {
+                public class Outer { public class Inner {} }
+                [GenerateSerializer] public class Holder : Outer.Inner { [Id(0)] public Outer.Inner Value; }
+            }
+            """;
+        var contracts = await RegenerateContractsAsync(original, "# OrleansContracts.txt\n", GrainInterfaceVersionAnalyzer.RuleId0031);
+        var renamed = original
+            .Replace("public class Inner", "[Alias(\"MyNs.Outer+Inner\")] public class Renamed")
+            .Replace("Outer.Inner", "Outer.Renamed");
+        Assert.Empty(await GetDiagnosticsAsync(renamed, contracts));
+    }
+
+    [Fact]
     public async Task Serializable_BaseTypeChange_IsReported()
     {
         var source = """

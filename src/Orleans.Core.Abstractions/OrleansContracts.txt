@@ -54,18 +54,18 @@ serializable Orleans.Concurrency.Immutable`1
 
 serializable Orleans.Metadata.ClusterManifest
   0: Version Orleans.Metadata.MajorMinorVersion
-  1: Silos System.Collections.Immutable.ImmutableDictionary<Orleans.Runtime.SiloAddress, Orleans.Metadata.GrainManifest>
-  2: AllGrainManifests System.Collections.Immutable.ImmutableArray<Orleans.Metadata.GrainManifest>
+  1: Silos System.Collections.Immutable.ImmutableDictionary`2<Orleans.Runtime.SiloAddress, Orleans.Metadata.GrainManifest>
+  2: AllGrainManifests System.Collections.Immutable.ImmutableArray`1<Orleans.Metadata.GrainManifest>
 
 serializable Orleans.Metadata.GrainInterfaceProperties
-  0: Properties System.Collections.Immutable.ImmutableDictionary<string, string>
+  0: Properties System.Collections.Immutable.ImmutableDictionary`2<string, string>
 
 serializable Orleans.Metadata.GrainManifest
-  0: Interfaces System.Collections.Immutable.ImmutableDictionary<Orleans.Runtime.GrainInterfaceType, Orleans.Metadata.GrainInterfaceProperties>
-  1: Grains System.Collections.Immutable.ImmutableDictionary<Orleans.Runtime.GrainType, Orleans.Metadata.GrainProperties>
+  0: Interfaces System.Collections.Immutable.ImmutableDictionary`2<Orleans.Runtime.GrainInterfaceType, Orleans.Metadata.GrainInterfaceProperties>
+  1: Grains System.Collections.Immutable.ImmutableDictionary`2<Orleans.Runtime.GrainType, Orleans.Metadata.GrainProperties>
 
 serializable Orleans.Metadata.GrainProperties
-  0: Properties System.Collections.Immutable.ImmutableDictionary<string, string>
+  0: Properties System.Collections.Immutable.ImmutableDictionary`2<string, string>
 
 serializable Orleans.Metadata.MajorMinorVersion
   0: Major long

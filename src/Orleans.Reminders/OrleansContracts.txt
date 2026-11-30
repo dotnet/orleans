@@ -55,7 +55,7 @@ serializable Orleans.ReminderEntry
   4: ETag string
 
 serializable Orleans.ReminderTableData
-  0: Reminders System.Collections.Generic.IList<Orleans.ReminderEntry>
+  0: Reminders System.Collections.Generic.IList`1<Orleans.ReminderEntry>
 
 serializable Orleans.Runtime.ReminderException
   base Orleans.Runtime.OrleansException

@@ -140,7 +140,7 @@ serializable Orleans.LeaseProviders.LeaseRequest
 serializable Orleans.MembershipEntry
   0: SiloAddress Orleans.Runtime.SiloAddress
   1: Status Orleans.Runtime.SiloStatus
-  2: SuspectTimes System.Collections.Generic.List<System.Tuple<Orleans.Runtime.SiloAddress, System.DateTime>>
+  2: SuspectTimes System.Collections.Generic.List`1<System.Tuple`2<Orleans.Runtime.SiloAddress, System.DateTime>>
   3: ProxyPort int
   4: HostName string
   5: SiloName string
@@ -151,7 +151,7 @@ serializable Orleans.MembershipEntry
   10: IAmAliveTime System.DateTime
 
 serializable Orleans.MembershipTableData
-  0: Members System.Collections.Generic.IReadOnlyList<System.Tuple<Orleans.MembershipEntry, string>>
+  0: Members System.Collections.Generic.IReadOnlyList`1<System.Tuple`2<Orleans.MembershipEntry, string>>
   1: Version Orleans.TableVersion
 
 serializable [Alias("RebalancingReport")] Orleans.Placement.Rebalancing.RebalancingReport
@@ -159,7 +159,7 @@ serializable [Alias("RebalancingReport")] Orleans.Placement.Rebalancing.Rebalanc
   1: Status Orleans.Placement.Rebalancing.RebalancerStatus
   2: SuspensionDuration System.TimeSpan?
   3: ClusterImbalance double
-  4: Statistics System.Collections.Immutable.ImmutableArray<RebalancingStatistics>
+  4: Statistics System.Collections.Immutable.ImmutableArray`1<RebalancingStatistics>
 
 serializable [Alias("RebalancingStatistics")] Orleans.Placement.Rebalancing.RebalancingStatistics
   0: TimeStamp System.DateTime
@@ -169,13 +169,13 @@ serializable [Alias("RebalancingStatistics")] Orleans.Placement.Rebalancing.Reba
 
 serializable Orleans.Placement.Repartitioning.AcceptExchangeRequest
   0: SendingSilo Orleans.Runtime.SiloAddress
-  1: ExchangeSet System.Collections.Immutable.ImmutableArray<Orleans.Placement.Repartitioning.CandidateVertex>
+  1: ExchangeSet System.Collections.Immutable.ImmutableArray`1<Orleans.Placement.Repartitioning.CandidateVertex>
   2: ActivationCountSnapshot int
 
 serializable Orleans.Placement.Repartitioning.AcceptExchangeResponse
-  0: Type Orleans.Placement.Repartitioning.AcceptExchangeResponse.ResponseType
-  1: AcceptedGrainIds System.Collections.Immutable.ImmutableArray<Orleans.Runtime.GrainId>
-  2: GivenGrainIds System.Collections.Immutable.ImmutableArray<Orleans.Runtime.GrainId>
+  0: Type Orleans.Placement.Repartitioning.AcceptExchangeResponse+ResponseType
+  1: AcceptedGrainIds System.Collections.Immutable.ImmutableArray`1<Orleans.Runtime.GrainId>
+  2: GivenGrainIds System.Collections.Immutable.ImmutableArray`1<Orleans.Runtime.GrainId>
 
 serializable Orleans.Placement.Repartitioning.CandidateConnectedVertex
   0: Id Orleans.Runtime.GrainId
@@ -184,7 +184,7 @@ serializable Orleans.Placement.Repartitioning.CandidateConnectedVertex
 serializable Orleans.Placement.Repartitioning.CandidateVertex
   0: Id Orleans.Runtime.GrainId
   1: AccumulatedTransferScore long
-  2: ConnectedVertices System.Collections.Immutable.ImmutableArray<Orleans.Placement.Repartitioning.CandidateConnectedVertex>
+  2: ConnectedVertices System.Collections.Immutable.ImmutableArray`1<Orleans.Placement.Repartitioning.CandidateConnectedVertex>
 
 serializable Orleans.Placement.Repartitioning.Edge
   0: Source Orleans.Placement.Repartitioning.EdgeVertex
@@ -203,11 +203,11 @@ serializable Orleans.Providers.ProviderStateException
 
 serializable Orleans.Runtime.ClusterManifestHashSummary
   0: Version Orleans.Metadata.MajorMinorVersion
-  1: SiloManifestHashes System.Collections.Immutable.ImmutableDictionary<Orleans.Runtime.SiloAddress, Orleans.Runtime.ManifestHash>
+  1: SiloManifestHashes System.Collections.Immutable.ImmutableDictionary`2<Orleans.Runtime.SiloAddress, Orleans.Runtime.ManifestHash>
 
 serializable Orleans.Runtime.ClusterManifestUpdate
   0: Version Orleans.Metadata.MajorMinorVersion
-  1: SiloManifests System.Collections.Immutable.ImmutableDictionary<Orleans.Runtime.SiloAddress, Orleans.Metadata.GrainManifest>
+  1: SiloManifests System.Collections.Immutable.ImmutableDictionary`2<Orleans.Runtime.SiloAddress, Orleans.Metadata.GrainManifest>
   2: IncludesAllActiveServers bool
 
 serializable Orleans.Runtime.CorrelationId
@@ -229,7 +229,7 @@ serializable Orleans.Runtime.DetailedGrainStatistic
   2: GrainId Orleans.Runtime.GrainId
 
 serializable Orleans.Runtime.GeneralMultiRange
-  0: ranges System.Collections.Generic.List<Orleans.Runtime.SingleRange>
+  0: ranges System.Collections.Generic.List`1<Orleans.Runtime.SingleRange>
   1: rangeSize long
 
 serializable [Alias("Orleans.Runtime.GrainCallFrequency")] Orleans.Runtime.GrainCallFrequency
@@ -257,9 +257,9 @@ serializable Orleans.Runtime.ManifestHash
 
 serializable Orleans.Runtime.MembershipTableSnapshot
   0: Version Orleans.Runtime.MembershipVersion
-  1: Entries System.Collections.Immutable.ImmutableDictionary<Orleans.Runtime.SiloAddress, Orleans.MembershipEntry>
+  1: Entries System.Collections.Immutable.ImmutableDictionary`2<Orleans.Runtime.SiloAddress, Orleans.MembershipEntry>
   2: MinimumSiloGeneration int
-  3: _recentlyDeadSilos System.Collections.Generic.IReadOnlySet<Orleans.Runtime.SiloAddress>
+  3: _recentlyDeadSilos System.Collections.Generic.IReadOnlySet`1<Orleans.Runtime.SiloAddress>
 
 serializable Orleans.Runtime.Messaging.ConnectionPreamble
   0: NetworkProtocolVersion Orleans.Runtime.Messaging.NetworkProtocolVersion
@@ -271,12 +271,12 @@ serializable Orleans.Runtime.Messaging.InvalidMessageFrameException
   base Orleans.Runtime.OrleansException
 
 serializable [Alias("MigrationCtx")] Orleans.Runtime.MigrationContext
-  0: _indices System.Collections.Generic.Dictionary<string, (int, int)>
+  0: _indices System.Collections.Generic.Dictionary`2<string, (int, int)>
   1: SerializedBuffer Orleans.Serialization.Buffers.PooledBuffer
 
 serializable Orleans.Runtime.RejectionResponse
   0: RejectionInfo string
-  1: RejectionType Orleans.Runtime.Message.RejectionTypes
+  1: RejectionType Orleans.Runtime.Message+RejectionTypes
   2: Exception System.Exception
 
 serializable Orleans.Runtime.SiloRuntimeStatistics
@@ -304,7 +304,7 @@ serializable Orleans.Runtime.SingleRange
 
 serializable Orleans.Runtime.StatusResponse
   0: _statusFlags uint
-  1: Diagnostics System.Collections.Generic.List<string>
+  1: Diagnostics System.Collections.Generic.List`1<string>
 
 serializable Orleans.Storage.BadProviderConfigException
   base Orleans.Runtime.OrleansException

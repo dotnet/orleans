@@ -1234,16 +1234,16 @@ public sealed partial class GrainInterfaceVersionAnalyzer : DiagnosticAnalyzer
     private static string GetContractTypeName(
         ITypeSymbol type,
         bool stripNullableReferenceAnnotations = false,
-        bool canonicalizeTypeParameters = false)
+        bool canonicalizeForSerialization = false)
     {
         if (type is IArrayTypeSymbol array)
         {
-            return $"{GetContractTypeName(array.ElementType, stripNullableReferenceAnnotations, canonicalizeTypeParameters)}[{new string(',', array.Rank - 1)}]";
+            return $"{GetContractTypeName(array.ElementType, stripNullableReferenceAnnotations, canonicalizeForSerialization)}[{new string(',', array.Rank - 1)}]";
         }
 
         if (type is ITypeParameterSymbol typeParameter)
         {
-            if (canonicalizeTypeParameters)
+            if (canonicalizeForSerialization)
             {
                 var depth = 0;
                 for (var containing = typeParameter.ContainingType?.ContainingType; containing is not null; containing = containing.ContainingType)
@@ -1270,11 +1270,35 @@ public sealed partial class GrainInterfaceVersionAnalyzer : DiagnosticAnalyzer
 
         if (namedType.IsTupleType)
         {
-            return $"({string.Join(", ", namedType.TupleElements.Select(element => GetContractTypeName(element.Type, stripNullableReferenceAnnotations, canonicalizeTypeParameters)))})";
+            return $"({string.Join(", ", namedType.TupleElements.Select(element => GetContractTypeName(element.Type, stripNullableReferenceAnnotations, canonicalizeForSerialization)))})";
         }
 
-        var typeArguments = string.Join(", ", namedType.TypeArguments.Select(argument => GetContractTypeName(argument, stripNullableReferenceAnnotations, canonicalizeTypeParameters)));
         var alias = GetStringAttributeValue(namedType.OriginalDefinition, Constants.AliasAttributeFullyQualifiedName);
+        if (canonicalizeForSerialization)
+        {
+            if (namedType.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T)
+            {
+                return $"{GetContractTypeName(namedType.TypeArguments[0], stripNullableReferenceAnnotations, canonicalizeForSerialization)}?";
+            }
+
+            if (namedType.SpecialType != SpecialType.None && namedType.TypeArguments.IsEmpty)
+            {
+                return namedType.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat);
+            }
+
+            var containingTypes = new Stack<INamedTypeSymbol>();
+            for (INamedTypeSymbol? current = namedType; current is not null; current = current.ContainingType)
+            {
+                containingTypes.Push(current);
+            }
+
+            var arguments = string.Join(", ", containingTypes.SelectMany(current => current.TypeArguments)
+                .Select(argument => GetContractTypeName(argument, stripNullableReferenceAnnotations, canonicalizeForSerialization)));
+            var identity = alias ?? GetDefaultGrainInterfaceType(namedType);
+            return arguments.Length == 0 ? identity : $"{identity}<{arguments}>";
+        }
+
+        var typeArguments = string.Join(", ", namedType.TypeArguments.Select(argument => GetContractTypeName(argument, stripNullableReferenceAnnotations)));
         if (alias is not null)
         {
             return namedType.TypeArguments.IsEmpty
@@ -1299,13 +1323,7 @@ public sealed partial class GrainInterfaceVersionAnalyzer : DiagnosticAnalyzer
 
         if (namedType.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T)
         {
-            return $"{GetContractTypeName(namedType.TypeArguments[0], stripNullableReferenceAnnotations, canonicalizeTypeParameters)}?";
-        }
-
-        if (canonicalizeTypeParameters && namedType.ContainingType is { } containingType)
-        {
-            var name = $"{GetContractTypeName(containingType, stripNullableReferenceAnnotations, canonicalizeTypeParameters)}.{namedType.Name}";
-            return namedType.TypeArguments.IsEmpty ? name : $"{name}<{typeArguments}>";
+            return $"{GetContractTypeName(namedType.TypeArguments[0], stripNullableReferenceAnnotations)}?";
         }
 
         if (namedType.TypeArguments.IsEmpty)
@@ -1351,13 +1369,13 @@ public sealed partial class GrainInterfaceVersionAnalyzer : DiagnosticAnalyzer
                 member.IsPrimaryConstructorMember,
                 member.Id,
                 member.Name,
-                GetContractTypeName(member.Type, stripNullableReferenceAnnotations: true, canonicalizeTypeParameters: true),
+                GetContractTypeName(member.Type, stripNullableReferenceAnnotations: true, canonicalizeForSerialization: true),
                 member.Symbol))
             .ToImmutableArray();
         return new SerializableTypeSchema(
             GetDefaultGrainInterfaceType(type),
             GetStringAttributeValue(type, Constants.AliasAttributeFullyQualifiedName),
-            layout.ComplexBaseType is { } baseType ? GetContractTypeName(baseType, stripNullableReferenceAnnotations: true, canonicalizeTypeParameters: true) : null,
+            layout.ComplexBaseType is { } baseType ? GetContractTypeName(baseType, stripNullableReferenceAnnotations: true, canonicalizeForSerialization: true) : null,
             layout.IncludesPrimaryConstructorParameters,
             type.IsRecord,
             fields);

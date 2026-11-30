@@ -126,13 +126,13 @@ serializable Orleans.Runtime.ClusterMember
   3: WasDeclaredDead bool
 
 serializable Orleans.Runtime.ClusterMembershipSnapshot
-  0: Members System.Collections.Immutable.ImmutableDictionary<Orleans.Runtime.SiloAddress, Orleans.Runtime.ClusterMember>
+  0: Members System.Collections.Immutable.ImmutableDictionary`2<Orleans.Runtime.SiloAddress, Orleans.Runtime.ClusterMember>
   1: Version Orleans.Runtime.MembershipVersion
   2: MinimumSiloGeneration int
-  3: _recentlyDeadSilos System.Collections.Generic.IReadOnlySet<Orleans.Runtime.SiloAddress>
+  3: _recentlyDeadSilos System.Collections.Generic.IReadOnlySet`1<Orleans.Runtime.SiloAddress>
 
 serializable Orleans.Runtime.ClusterMembershipUpdate
-  0: Changes System.Collections.Immutable.ImmutableArray<Orleans.Runtime.ClusterMember>
+  0: Changes System.Collections.Immutable.ImmutableArray`1<Orleans.Runtime.ClusterMember>
   1: Snapshot Orleans.Runtime.ClusterMembershipSnapshot
 
 serializable [Alias("DirectoryResult`1")] Orleans.Runtime.DirectoryResult`1
@@ -155,8 +155,8 @@ serializable [Alias("GrainDirectoryLeaseCleanupResult")] Orleans.Runtime.GrainDi
 
 serializable [Alias("GrainDirectoryPartitionSnapshot")] Orleans.Runtime.GrainDirectory.GrainDirectoryPartitionSnapshot
   0: DirectoryMembershipVersion Orleans.Runtime.MembershipVersion
-  1: GrainAddresses System.Collections.Generic.List<Orleans.Runtime.GrainAddress>
-  2: RangeLeaseHolds System.Collections.Generic.List<GrainDirectoryRangeLease>
+  1: GrainAddresses System.Collections.Generic.List`1<Orleans.Runtime.GrainAddress>
+  2: RangeLeaseHolds System.Collections.Generic.List`1<GrainDirectoryRangeLease>
 
 serializable [Alias("GrainDirectoryRangeLease")] Orleans.Runtime.GrainDirectory.GrainDirectoryRangeLease
   0: Range RingRange
@@ -167,7 +167,7 @@ serializable [Alias("RingRange")] Orleans.Runtime.GrainDirectory.RingRange
   1: _end uint
 
 serializable [Alias("RingRangeCollection")] Orleans.Runtime.GrainDirectory.RingRangeCollection
-  0: Ranges System.Collections.Immutable.ImmutableArray<RingRange>
+  0: Ranges System.Collections.Immutable.ImmutableArray`1<RingRange>
 
 serializable Orleans.Runtime.MembershipService.OrleansClusterConnectivityCheckFailedException
   base Orleans.Runtime.OrleansException
@@ -178,7 +178,7 @@ serializable Orleans.Runtime.MembershipService.OrleansMissingMembershipEntryExce
 serializable [Alias("Orleans.Runtime.MembershipService.SiloMetadata.SiloMetadata")] Orleans.Runtime.MembershipService.SiloMetadata.SiloMetadata
   kind record
   layout primary-constructor
-  0: Metadata System.Collections.Immutable.ImmutableDictionary<string, string>
+  0: Metadata System.Collections.Immutable.ImmutableDictionary`2<string, string>
 
 serializable Orleans.Runtime.MigratedRequestRoute
   kind record
@@ -197,10 +197,10 @@ serializable [Alias("RebalancerState")] Orleans.Runtime.Placement.Rebalancing.Ac
   primary 3: LatestEntropy double
   primary 4: EntropyDeviation double
   primary 5: SuspensionDuration System.TimeSpan?
-  primary 6: Statistics System.Collections.Immutable.ImmutableArray<RebalancingStatistics>
+  primary 6: Statistics System.Collections.Immutable.ImmutableArray`1<RebalancingStatistics>
 
 serializable Orleans.Runtime.Versions.VersionStoreGrainState
-  0: CompatibilityStrategies System.Collections.Generic.Dictionary<Orleans.Runtime.GrainInterfaceType, Orleans.Versions.Compatibility.CompatibilityStrategy>
-  1: VersionSelectorStrategies System.Collections.Generic.Dictionary<Orleans.Runtime.GrainInterfaceType, Orleans.Versions.Selector.VersionSelectorStrategy>
+  0: CompatibilityStrategies System.Collections.Generic.Dictionary`2<Orleans.Runtime.GrainInterfaceType, Orleans.Versions.Compatibility.CompatibilityStrategy>
+  1: VersionSelectorStrategies System.Collections.Generic.Dictionary`2<Orleans.Runtime.GrainInterfaceType, Orleans.Versions.Selector.VersionSelectorStrategy>
   2: SelectorOverride Orleans.Versions.Selector.VersionSelectorStrategy
   3: CompatibilityOverride Orleans.Versions.Compatibility.CompatibilityStrategy

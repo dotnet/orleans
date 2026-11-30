@@ -85,15 +85,15 @@ serializable Orleans.Providers.MemoryBatchContainer`1
   1: MessageData Orleans.Providers.MemoryMessageData
 
 serializable Orleans.Providers.MemoryMessageBody
-  0: Events System.Collections.Generic.List<object>
-  1: RequestContext System.Collections.Generic.Dictionary<string, object>
+  0: Events System.Collections.Generic.List`1<object>
+  1: RequestContext System.Collections.Generic.Dictionary`2<string, object>
 
 serializable Orleans.Providers.MemoryMessageData
   0: StreamId Orleans.Runtime.StreamId
   1: SequenceNumber long
   2: DequeueTimeUtc System.DateTime
   3: EnqueueTimeUtc System.DateTime
-  4: Payload System.ArraySegment<byte>
+  4: Payload System.ArraySegment`1<byte>
 
 serializable Orleans.Providers.Streams.Common.EventSequenceToken
   base Orleans.Streams.StreamSequenceToken
@@ -112,7 +112,7 @@ serializable Orleans.Providers.Streams.Generator.GeneratedBatchContainer
   3: Payload object
 
 serializable Orleans.Providers.Streams.Generator.GeneratedEvent
-  0: EventType Orleans.Providers.Streams.Generator.GeneratedEvent.GeneratedEventType
+  0: EventType Orleans.Providers.Streams.Generator.GeneratedEvent+GeneratedEventType
   1: Payload int[]
 
 serializable Orleans.Runtime.QualifiedStreamId
@@ -127,7 +127,7 @@ serializable Orleans.Runtime.StreamId
 serializable Orleans.Streams.BatchContainerBatch
   0: StreamId Orleans.Runtime.StreamId
   1: SequenceToken Orleans.Streams.StreamSequenceToken
-  2: BatchContainers System.Collections.Generic.List<Orleans.Streams.IBatchContainer>
+  2: BatchContainers System.Collections.Generic.List`1<Orleans.Streams.IBatchContainer>
 
 serializable Orleans.Streams.CacheFullException
   base Orleans.Runtime.OrleansException
@@ -154,8 +154,8 @@ serializable Orleans.Streams.ProviderStartException
   base Orleans.Runtime.OrleansException
 
 serializable Orleans.Streams.PubSubGrainState
-  0: Producers System.Collections.Generic.HashSet<Orleans.Streams.PubSubPublisherState>
-  1: Consumers System.Collections.Generic.HashSet<Orleans.Streams.PubSubSubscriptionState>
+  0: Producers System.Collections.Generic.HashSet`1<Orleans.Streams.PubSubPublisherState>
+  1: Consumers System.Collections.Generic.HashSet`1<Orleans.Streams.PubSubSubscriptionState>
 
 serializable Orleans.Streams.PubSubPublisherState
   0: Stream Orleans.Runtime.QualifiedStreamId
@@ -167,7 +167,7 @@ serializable Orleans.Streams.PubSubSubscriptionState
   1: Stream Orleans.Runtime.QualifiedStreamId
   2: Consumer Orleans.Runtime.GrainId
   3: FilterData string
-  4: state Orleans.Streams.PubSubSubscriptionState.SubscriptionStates
+  4: state Orleans.Streams.PubSubSubscriptionState+SubscriptionStates
 
 serializable Orleans.Streams.QueueCacheMissException
   base Orleans.Streams.DataNotAvailableException
@@ -195,7 +195,7 @@ serializable Orleans.Streams.StreamCheckpointerGrainState
   0: Checkpoint string
 
 serializable Orleans.Streams.StreamConsumerCollection
-  0: queueData System.Collections.Generic.Dictionary<Orleans.Runtime.GuidId, Orleans.Streams.StreamConsumerData>
+  0: queueData System.Collections.Generic.Dictionary`2<Orleans.Runtime.GuidId, Orleans.Streams.StreamConsumerData>
   1: lastActivityTime System.DateTime
   2: StreamRegistered bool
 
@@ -210,7 +210,7 @@ serializable Orleans.Streams.StreamConsumerData
 
 serializable Orleans.Streams.StreamConsumerExtension
   0: providerRuntime Orleans.Streams.IStreamProviderRuntime
-  1: allStreamObservers System.Collections.Concurrent.ConcurrentDictionary<Orleans.Runtime.GuidId, Orleans.Streams.IStreamSubscriptionHandle>
+  1: allStreamObservers System.Collections.Concurrent.ConcurrentDictionary`2<Orleans.Runtime.GuidId, Orleans.Streams.IStreamSubscriptionHandle>
   2: logger Microsoft.Extensions.Logging.ILogger
 
 serializable Orleans.Streams.StreamEventDeliveryFailureException
@@ -230,8 +230,8 @@ serializable Orleans.Streams.StreamImpl`1
 serializable Orleans.Streams.StreamSequenceToken
 
 serializable Orleans.Streams.StreamSubscriptionHandleImpl`1
-  base Orleans.Streams.StreamSubscriptionHandle<[!0:0]>
-  0: streamImpl Orleans.Streams.StreamImpl<[!0:0]>
+  base Orleans.Streams.StreamSubscriptionHandle`1<[!0:0]>
+  0: streamImpl Orleans.Streams.StreamImpl`1<[!0:0]>
   1: filterData string
   2: subscriptionId Orleans.Runtime.GuidId
   3: isRewindable bool

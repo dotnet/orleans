@@ -47,7 +47,7 @@ serializable Orleans.Transactions.Abstractions.AccessCounter
 
 serializable Orleans.Transactions.Abstractions.CommitRecord
   0: Timestamp System.DateTime
-  1: WriteParticipants System.Collections.Generic.List<Orleans.Transactions.ParticipantId>
+  1: WriteParticipants System.Collections.Generic.List`1<Orleans.Transactions.ParticipantId>
 
 serializable Orleans.Transactions.Abstractions.PendingTransactionState`1
   0: SequenceId long
@@ -58,14 +58,14 @@ serializable Orleans.Transactions.Abstractions.PendingTransactionState`1
 
 serializable Orleans.Transactions.Abstractions.TransactionalStateMetaData
   0: TimeStamp System.DateTime
-  1: CommitRecords System.Collections.Generic.Dictionary<System.Guid, Orleans.Transactions.Abstractions.CommitRecord>
+  1: CommitRecords System.Collections.Generic.Dictionary`2<System.Guid, Orleans.Transactions.Abstractions.CommitRecord>
 
 serializable Orleans.Transactions.Abstractions.TransactionalStorageLoadResponse`1
   0: ETag string
   1: CommittedState [!0:0]
   2: CommittedSequenceId long
   3: Metadata Orleans.Transactions.Abstractions.TransactionalStateMetaData
-  4: PendingStates System.Collections.Generic.IReadOnlyList<Orleans.Transactions.Abstractions.PendingTransactionState<[!0:0]>>
+  4: PendingStates System.Collections.Generic.IReadOnlyList`1<Orleans.Transactions.Abstractions.PendingTransactionState`1<[!0:0]>>
 
 serializable Orleans.Transactions.OrleansBrokenTransactionLockException
   base Orleans.Transactions.OrleansTransactionTransientFailureException
@@ -115,12 +115,12 @@ serializable Orleans.Transactions.OrleansTransactionsDisabledException
 serializable Orleans.Transactions.ParticipantId
   0: Name string
   1: Reference GrainRef
-  2: SupportedRoles Orleans.Transactions.ParticipantId.Role
+  2: SupportedRoles Orleans.Transactions.ParticipantId+Role
 
 serializable Orleans.Transactions.ParticipantId+IdComparer
 
 serializable Orleans.Transactions.TransactionCommitter`1+OperationState
-  0: Operation Orleans.Transactions.Abstractions.ITransactionCommitOperation<[!0:0]>
+  0: Operation Orleans.Transactions.Abstractions.ITransactionCommitOperation`1<[!0:0]>
 
 serializable Orleans.Transactions.TransactionInfo
   0: TransactionId System.Guid
@@ -128,7 +128,7 @@ serializable Orleans.Transactions.TransactionInfo
   2: Priority System.DateTime
   3: IsReadOnly bool
   4: OriginalException byte[]
-  5: Participants System.Collections.Generic.Dictionary<Orleans.Transactions.ParticipantId, Orleans.Transactions.Abstractions.AccessCounter>
+  5: Participants System.Collections.Generic.Dictionary`2<Orleans.Transactions.ParticipantId, Orleans.Transactions.Abstractions.AccessCounter>
   6: TryToCommit bool
   7: UseExclusiveLock bool
   8: Timeout System.TimeSpan
@@ -137,4 +137,4 @@ serializable Orleans.Transactions.TransactionalStateRecord`1
   0: CommittedState [!0:0]
   1: CommittedSequenceId long
   2: Metadata Orleans.Transactions.Abstractions.TransactionalStateMetaData
-  3: PendingStates System.Collections.Generic.List<Orleans.Transactions.Abstractions.PendingTransactionState<[!0:0]>>
+  3: PendingStates System.Collections.Generic.List`1<Orleans.Transactions.Abstractions.PendingTransactionState`1<[!0:0]>>

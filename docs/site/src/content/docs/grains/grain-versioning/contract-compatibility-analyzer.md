@@ -164,7 +164,7 @@ serializable [Alias("order")] Contoso.Orders.Order
 - `kind record` records that the type is a `record class` or `record struct`.
 - `layout primary-constructor` records that the generated serializer writes a primary-constructor section. Records include this section by default, and `[GenerateSerializer(IncludePrimaryConstructorParameters = ...)]` selects it explicitly for records, classes, and structs.
 - `primary` lines are members in the primary-constructor section. Other field lines are members of the body section. Each section has its own field ID space.
-- Each field line contains the field ID, member name, and field type. Nullable reference annotations are omitted because they don't affect the wire format.
+- Each field line contains the field ID, member name, and field type. Type expressions use the alias or CLR metadata identity, including generic arity and nested-type names. Nullable reference annotations are omitted because they don't affect the wire format.
 - Generic type parameters in field and base types are recorded by declaring-type depth and ordinal, so renaming a parameter preserves its identity.
 - `*RETIRED*` field lines record field IDs which source no longer uses. A retired field ID can be reused only with a compatible type.
 - `*RETIRED* serializable` marks a serializable type which source no longer defines.
