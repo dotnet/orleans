@@ -992,6 +992,103 @@ namespace UnitTests.Runtime
             Assert.Equal(2, collector._activationCount);
         }
 
+        [Theory, TestCategory("Activation")]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void OnDeactivated_UnaddedActivationDoesNotChangeCount(bool scheduled)
+        {
+            var observer = (IActivationWorkingSetObserver)collector;
+            var live = PrepareActivation(1, collector);
+            observer.OnAdded(live);
+            var unadded = PrepareActivation(1, collector);
+            if (scheduled)
+            {
+                collector.ScheduleCollection((ICollectibleGrainContext)unadded, TimeSpan.FromMinutes(1), timeProvider.GetUtcNow().UtcDateTime);
+            }
+
+            observer.OnDeactivating(unadded);
+            observer.OnDeactivated(unadded);
+
+            Assert.Equal(1, collector._activationCount);
+            Assert.True(collector.HasActiveCollectionRegistrationForTesting((ICollectibleGrainContext)live));
+        }
+
+        [Fact, TestCategory("Activation")]
+        public void OnDeactivated_NoncollectibleMemberDoesNotChangeCount()
+        {
+            var observer = (IActivationWorkingSetObserver)collector;
+            var member = Substitute.For<IActivationWorkingSetMember>();
+            observer.OnAdded(member);
+            observer.OnDeactivated(member);
+            Assert.Equal(0, collector._activationCount);
+        }
+
+        [Theory, TestCategory("Activation")]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void OnDeactivated_BalancesCountAfterEviction(bool exempt)
+        {
+            var observer = (IActivationWorkingSetObserver)collector;
+            var member = PrepareActivation(1, collector);
+            ((ICollectibleGrainContext)member).IsExemptFromCollection.Returns(exempt);
+            observer.OnAdded(member);
+            observer.OnEvicted(member);
+            observer.OnActive(member);
+            Assert.Equal(1, collector._activationCount);
+            observer.OnDeactivating(member);
+            Assert.Equal(1, collector._activationCount);
+            observer.OnDeactivated(member);
+            observer.OnDeactivated(member);
+            Assert.Equal(0, collector._activationCount);
+        }
+
+        [Fact, TestCategory("Activation")]
+        public async Task OnDeactivated_ConcurrentNotificationsDecrementOnce()
+        {
+            var observer = (IActivationWorkingSetObserver)collector;
+            var member = PrepareActivation(1, collector);
+            observer.OnAdded(member);
+            var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var tasks = Enumerable.Range(0, 8).Select(_ => Task.Run(async () =>
+            {
+                await start.Task;
+                observer.OnDeactivated(member);
+            })).ToArray();
+            start.SetResult();
+            await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            Assert.Equal(0, collector._activationCount);
+        }
+
+        [Fact, TestCategory("Activation")]
+        public void IsMemoryOverloaded_RemainsEnabledAfterFailedActivation()
+        {
+            var statsProvider = Substitute.For<IEnvironmentStatisticsProvider>();
+            statsProvider.GetEnvironmentStatistics().Returns(new EnvironmentStatistics(
+                cpuUsagePercentage: 0,
+                rawCpuUsagePercentage: 0,
+                memoryUsageBytes: 99,
+                rawMemoryUsageBytes: 99,
+                availableMemoryBytes: 1,
+                rawAvailableMemoryBytes: 1,
+                maximumAvailableMemoryBytes: 100));
+            using var pressureCollector = new ActivationCollector(
+                timeProvider,
+                Options.Create(new GrainCollectionOptions
+                {
+                    MemoryUsageLimitPercentage = 80,
+                    MemoryUsageTargetPercentage = 75
+                }),
+                NullLogger<ActivationCollector>.Instance,
+                statsProvider,
+                CreateCatalogInstruments());
+            var observer = (IActivationWorkingSetObserver)pressureCollector;
+            observer.OnAdded(PrepareActivation(1, pressureCollector));
+            observer.OnDeactivated(PrepareActivation(1, pressureCollector));
+
+            Assert.True(pressureCollector.IsMemoryOverloaded(out var surplus));
+            Assert.Equal(1, surplus);
+        }
+
         private IActivationWorkingSetMember PrepareActivation(int collectionAgeLimitMinutes, ActivationCollector collector)
             => PrepareActivation(TimeSpan.FromMinutes(collectionAgeLimitMinutes), collector);
 
