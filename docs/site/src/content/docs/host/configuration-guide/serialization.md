@@ -172,6 +172,7 @@ Version tolerance is supported provided you follow a set of rules when modifying
 - With the exception of some numeric types described in the *Numerics* section below, you cannot change field types.
 - You can add or remove fields at any point in an inheritance hierarchy.
 - You cannot change field IDs.
+- You cannot change a `record` to a non-record type or vice-versa, such as `record class` to `class` or `record struct` to `struct`. Record primary-constructor members are serialized in a separate section from ordinary members, so the two representations are incompatible. For the same reason, you cannot move a member between a record's primary constructor and its body. See [Serializing `record` types](#serializing-record-types).
 - Field IDs must be unique for each level in a type hierarchy but can be reused between base classes and subclasses. For example, a `Base` class can declare a field with ID `0`, and a `Sub : Base` class can declare a different field with the same ID, `0`.
 
 ### Numerics
