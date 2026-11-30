@@ -166,6 +166,8 @@ Orleans supports serialization of types in type hierarchies (types deriving from
 
 Version tolerance is supported provided you follow a set of rules when modifying types. If you're familiar with systems like Google Protocol Buffers (Protobuf), these rules will be familiar.
 
+The opt-in [contract compatibility analyzer](../../grains/grain-versioning/contract-compatibility-analyzer.md#serializable-type-schemas) records the schema of each `[GenerateSerializer]` type in `OrleansContracts.txt` and reports changes which violate these rules.
+
 ### Compound types (`class` & `struct`)
 
 - Inheritance is supported, but modifying the inheritance hierarchy of an object isn't supported. You cannot add, change, or remove the base class of a class.

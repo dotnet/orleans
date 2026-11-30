@@ -86,6 +86,36 @@ public sealed partial class GrainInterfaceVersionAnalyzer : DiagnosticAnalyzer
     /// </summary>
     public const string RuleId0027 = "ORLEANS0027";
 
+    /// <summary>
+    /// The diagnostic identifier for serializable types whose schema is not recorded, or is out of date, in OrleansContracts.txt.
+    /// </summary>
+    public const string RuleId0031 = "ORLEANS0031";
+
+    /// <summary>
+    /// The diagnostic identifier for serializable types whose serialized base type differs from OrleansContracts.txt.
+    /// </summary>
+    public const string RuleId0032 = "ORLEANS0032";
+
+    /// <summary>
+    /// The diagnostic identifier for serializable types whose primary-constructor serialization layout differs from OrleansContracts.txt.
+    /// </summary>
+    public const string RuleId0033 = "ORLEANS0033";
+
+    /// <summary>
+    /// The diagnostic identifier for serialized fields whose type changed incompatibly from OrleansContracts.txt.
+    /// </summary>
+    public const string RuleId0034 = "ORLEANS0034";
+
+    /// <summary>
+    /// The diagnostic identifier for serialized members whose field identifier or section differs from OrleansContracts.txt.
+    /// </summary>
+    public const string RuleId0035 = "ORLEANS0035";
+
+    /// <summary>
+    /// The diagnostic identifier for removed serializable types which are not marked as retired in OrleansContracts.txt.
+    /// </summary>
+    public const string RuleId0036 = "ORLEANS0036";
+
     // Property bag keys for code fixes
     internal const string InterfaceNamePropertyKey = "InterfaceName";
     internal const string MemberNamePropertyKey = "MemberName";
@@ -214,6 +244,60 @@ public sealed partial class GrainInterfaceVersionAnalyzer : DiagnosticAnalyzer
         description: new LocalizableResourceString(nameof(Resources.GrainClassDuplicateDeclarationDescription), Resources.ResourceManager, typeof(Resources)),
         helpLinkUri: Constants.GetDiagnosticHelpLink(RuleId0025));
 
+    private static readonly DiagnosticDescriptor SerializableTypeNotRecordedRule = CreateSerializableRule(
+        RuleId0031,
+        nameof(Resources.SerializableTypeNotRecordedTitle),
+        nameof(Resources.SerializableTypeNotRecordedMessageFormat),
+        nameof(Resources.SerializableTypeNotRecordedDescription));
+
+    private static readonly DiagnosticDescriptor SerializableBaseTypeChangedRule = CreateSerializableRule(
+        RuleId0032,
+        nameof(Resources.SerializableBaseTypeChangedTitle),
+        nameof(Resources.SerializableBaseTypeChangedMessageFormat),
+        nameof(Resources.SerializableBaseTypeChangedDescription));
+
+    private static readonly DiagnosticDescriptor SerializableLayoutChangedRule = CreateSerializableRule(
+        RuleId0033,
+        nameof(Resources.SerializableLayoutChangedTitle),
+        nameof(Resources.SerializableLayoutChangedMessageFormat),
+        nameof(Resources.SerializableLayoutChangedDescription));
+
+    private static readonly DiagnosticDescriptor SerializableFieldTypeChangedRule = CreateSerializableRule(
+        RuleId0034,
+        nameof(Resources.SerializableFieldTypeChangedTitle),
+        nameof(Resources.SerializableFieldTypeChangedMessageFormat),
+        nameof(Resources.SerializableFieldTypeChangedDescription));
+
+    private static readonly DiagnosticDescriptor SerializableFieldIdChangedRule = CreateSerializableRule(
+        RuleId0035,
+        nameof(Resources.SerializableFieldIdChangedTitle),
+        nameof(Resources.SerializableFieldIdChangedMessageFormat),
+        nameof(Resources.SerializableFieldIdChangedDescription));
+
+    private static readonly DiagnosticDescriptor RemovedSerializableTypeNotRetiredRule = CreateSerializableRule(
+        RuleId0036,
+        nameof(Resources.SerializableTypeRemovedNotRetiredTitle),
+        nameof(Resources.SerializableTypeRemovedNotRetiredMessageFormat),
+        nameof(Resources.SerializableTypeRemovedNotRetiredDescription),
+        WellKnownDiagnosticTags.CompilationEnd);
+
+    private static DiagnosticDescriptor CreateSerializableRule(
+        string id,
+        string titleResource,
+        string messageFormatResource,
+        string descriptionResource,
+        params string[] customTags)
+        => new(
+            id: id,
+            title: new LocalizableResourceString(titleResource, Resources.ResourceManager, typeof(Resources)),
+            messageFormat: new LocalizableResourceString(messageFormatResource, Resources.ResourceManager, typeof(Resources)),
+            category: DiagnosticCategory,
+            defaultSeverity: DiagnosticSeverity.Warning,
+            isEnabledByDefault: true,
+            description: new LocalizableResourceString(descriptionResource, Resources.ResourceManager, typeof(Resources)),
+            helpLinkUri: Constants.GetDiagnosticHelpLink(id),
+            customTags: customTags);
+
     /// <inheritdoc/>
     public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics =>
         ImmutableArray.Create(
@@ -227,7 +311,13 @@ public sealed partial class GrainInterfaceVersionAnalyzer : DiagnosticAnalyzer
             GrainClassAliasMismatchRule,
             RemovedGrainClassNotRetiredRule,
             DuplicateGrainClassDeclarationRule,
-            RemovedMemberRule);
+            RemovedMemberRule,
+            SerializableTypeNotRecordedRule,
+            SerializableBaseTypeChangedRule,
+            SerializableLayoutChangedRule,
+            SerializableFieldTypeChangedRule,
+            SerializableFieldIdChangedRule,
+            RemovedSerializableTypeNotRetiredRule);
 
     /// <inheritdoc/>
     public override void Initialize(AnalysisContext context)
@@ -268,7 +358,10 @@ public sealed partial class GrainInterfaceVersionAnalyzer : DiagnosticAnalyzer
             }
         }
 
-        var impl = new Impl(context.Compilation, data, grainInterfacesFile, sourceText, fileParseErrors);
+        var generateFieldIdsForPublicProperties =
+            context.Options.AnalyzerConfigOptionsProvider.GlobalOptions.TryGetValue(Constants.GenerateFieldIdsBuildProperty, out var generateFieldIds)
+            && IsPublicPropertiesFieldIdStrategy(generateFieldIds);
+        var impl = new Impl(context.Compilation, data, grainInterfacesFile, sourceText, fileParseErrors, generateFieldIdsForPublicProperties);
 
         context.RegisterSymbolAction(impl.AnalyzeNamedType, SymbolKind.NamedType);
         context.RegisterCompilationEndAction(impl.OnCompilationEnd);
@@ -289,6 +382,9 @@ public sealed partial class GrainInterfaceVersionAnalyzer : DiagnosticAnalyzer
         private readonly INamedTypeSymbol? _iAddressableType;
         private readonly INamedTypeSymbol? _aliasAttributeType;
         private readonly INamedTypeSymbol? _versionAttributeType;
+        private readonly Compilation _compilation;
+        private readonly bool _generateFieldIdsForPublicProperties;
+        private readonly ConcurrentDictionary<string, bool> _visitedSerializables = new(StringComparer.Ordinal);
         private Location? _firstContractLocation;
 
         public Impl(
@@ -296,9 +392,12 @@ public sealed partial class GrainInterfaceVersionAnalyzer : DiagnosticAnalyzer
             GrainInterfaceData? data,
             AdditionalText? grainInterfacesFile,
             SourceText? grainInterfacesFileText,
-            List<Diagnostic>? fileParseErrors)
+            List<Diagnostic>? fileParseErrors,
+            bool generateFieldIdsForPublicProperties)
         {
             _data = data;
+            _compilation = compilation;
+            _generateFieldIdsForPublicProperties = generateFieldIdsForPublicProperties;
             _grainInterfacesFile = grainInterfacesFile;
             _grainInterfacesFileText = grainInterfacesFileText;
             _legacyGrainInterfaceTypes = new LegacyGrainInterfaceTypeResolver(compilation);
@@ -312,6 +411,11 @@ public sealed partial class GrainInterfaceVersionAnalyzer : DiagnosticAnalyzer
         public void AnalyzeNamedType(SymbolAnalysisContext context)
         {
             var namedType = (INamedTypeSymbol)context.Symbol;
+
+            if (namedType.TypeKind is TypeKind.Class or TypeKind.Struct && SerializableSchema.HasGenerateSerializerAttribute(namedType))
+            {
+                AnalyzeSerializableType(context, namedType);
+            }
 
             if (namedType.TypeKind == TypeKind.Class && !namedType.IsAbstract && namedType.IsGrainClass())
             {
@@ -494,7 +598,7 @@ public sealed partial class GrainInterfaceVersionAnalyzer : DiagnosticAnalyzer
             }
 
             // Report file missing if any grain interfaces were found but no file exists
-            if (_data is null && (_visitedInterfaces.Count > 0 || _visitedClasses.Count > 0))
+            if (_data is null && (_visitedInterfaces.Count > 0 || _visitedClasses.Count > 0 || _visitedSerializables.Count > 0))
             {
                 context.ReportDiagnostic(Diagnostic.Create(
                     OrleansContractsFileMissingRule,
@@ -549,7 +653,111 @@ public sealed partial class GrainInterfaceVersionAnalyzer : DiagnosticAnalyzer
                             properties,
                             declaredClass.Name));
                     }
+
+                    foreach (var declaredType in _data.Serializables)
+                    {
+                        if (declaredType.IsRetired || _visitedSerializables.ContainsKey(declaredType.Identity))
+                        {
+                            continue;
+                        }
+
+                        context.ReportDiagnostic(Diagnostic.Create(
+                            RemovedSerializableTypeNotRetiredRule,
+                            declaredType.GetLocation(sourceText, _grainInterfacesFile.Path),
+                            declaredType.Name));
+                    }
                 }
+            }
+        }
+
+        private void AnalyzeSerializableType(SymbolAnalysisContext context, INamedTypeSymbol namedType)
+        {
+            if (GetSerializableTypeSchema(_compilation, namedType, _generateFieldIdsForPublicProperties) is not { } schema)
+            {
+                return;
+            }
+
+            _visitedSerializables.TryAdd(schema.Identity, true);
+            if (_data is null)
+            {
+                RecordContractLocation(namedType);
+                return;
+            }
+
+            var typeLocations = namedType.Locations.Where(location => location.IsInSource).ToArray();
+            var declaredType = FindDeclaredSerializable(_data, schema.Identity);
+            if (declaredType is null)
+            {
+                ReportAll(context, SerializableTypeNotRecordedRule, typeLocations, schema.Name);
+                return;
+            }
+
+            var comparison = CompareSerializableSchema(schema, declaredType);
+            if (comparison.BaseTypeChanged)
+            {
+                ReportAll(context, SerializableBaseTypeChangedRule, typeLocations, schema.Name, declaredType.BaseType ?? "<none>", schema.BaseType ?? "<none>");
+            }
+
+            if (comparison.LayoutChanged)
+            {
+                ReportAll(
+                    context,
+                    SerializableLayoutChangedRule,
+                    typeLocations,
+                    schema.Name,
+                    FormatLayout(declaredType.HasPrimaryConstructorLayout),
+                    FormatLayout(schema.HasPrimaryConstructorLayout));
+            }
+
+            foreach (var (member, recorded) in comparison.FieldTypeChanges)
+            {
+                ReportAll(
+                    context,
+                    SerializableFieldTypeChangedRule,
+                    GetMemberLocations(member.Symbol, typeLocations),
+                    member.Name,
+                    schema.Name,
+                    FormatFieldSlot(recorded.IsPrimary, recorded.Id),
+                    recorded.TypeName,
+                    member.TypeName);
+            }
+
+            foreach (var (member, recorded) in comparison.FieldIdChanges)
+            {
+                ReportAll(
+                    context,
+                    SerializableFieldIdChangedRule,
+                    GetMemberLocations(member.Symbol, typeLocations),
+                    member.Name,
+                    schema.Name,
+                    FormatFieldSlot(recorded.IsPrimary, recorded.Id),
+                    FormatFieldSlot(member.IsPrimary, member.Id));
+            }
+
+            if (comparison.IsOutOfDate && !comparison.HasBreakingChanges)
+            {
+                ReportAll(context, SerializableTypeNotRecordedRule, typeLocations, schema.Name);
+            }
+
+            static string FormatLayout(bool hasPrimaryConstructorLayout)
+                => hasPrimaryConstructorLayout ? "primary-constructor and body sections" : "body section only";
+
+            static string FormatFieldSlot(bool isPrimary, uint id)
+                => isPrimary ? $"primary-constructor ID {id}" : $"ID {id}";
+
+            static void ReportAll(SymbolAnalysisContext context, DiagnosticDescriptor rule, IEnumerable<Location> locations, params object?[] arguments)
+            {
+                foreach (var location in locations)
+                {
+                    context.ReportDiagnostic(Diagnostic.Create(rule, location, arguments));
+                }
+            }
+
+            static Location[] GetMemberLocations(ISymbol member, Location[] typeLocations)
+            {
+                var symbol = member is IFieldSymbol { AssociatedSymbol: { } associated } ? associated : member;
+                var locations = symbol.Locations.Where(location => location.IsInSource).ToArray();
+                return locations.Length > 0 ? locations : typeLocations;
             }
         }
 
@@ -1022,16 +1230,21 @@ public sealed partial class GrainInterfaceVersionAnalyzer : DiagnosticAnalyzer
         return parameterListStart < 0 ? signature : signature.Substring(parameterListStart);
     }
 
-    private static string GetContractTypeName(ITypeSymbol type)
+    private static string GetContractTypeName(ITypeSymbol type, bool stripNullableReferenceAnnotations = false)
     {
         if (type is IArrayTypeSymbol array)
         {
-            return $"{GetContractTypeName(array.ElementType)}[{new string(',', array.Rank - 1)}]";
+            return $"{GetContractTypeName(array.ElementType, stripNullableReferenceAnnotations)}[{new string(',', array.Rank - 1)}]";
         }
 
         if (type is ITypeParameterSymbol typeParameter)
         {
             return typeParameter.Name;
+        }
+
+        if (stripNullableReferenceAnnotations && type.IsReferenceType)
+        {
+            type = type.WithNullableAnnotation(NullableAnnotation.None);
         }
 
         if (type is not INamedTypeSymbol namedType)
@@ -1041,15 +1254,16 @@ public sealed partial class GrainInterfaceVersionAnalyzer : DiagnosticAnalyzer
 
         if (namedType.IsTupleType)
         {
-            return $"({string.Join(", ", namedType.TupleElements.Select(element => GetContractTypeName(element.Type)))})";
+            return $"({string.Join(", ", namedType.TupleElements.Select(element => GetContractTypeName(element.Type, stripNullableReferenceAnnotations)))})";
         }
 
+        var typeArguments = string.Join(", ", namedType.TypeArguments.Select(argument => GetContractTypeName(argument, stripNullableReferenceAnnotations)));
         var alias = GetStringAttributeValue(namedType.OriginalDefinition, Constants.AliasAttributeFullyQualifiedName);
         if (alias is not null)
         {
             return namedType.TypeArguments.IsEmpty
                 ? alias
-                : $"{alias}<{string.Join(", ", namedType.TypeArguments.Select(GetContractTypeName))}>";
+                : $"{alias}<{typeArguments}>";
         }
 
         if (namedType is
@@ -1064,12 +1278,12 @@ public sealed partial class GrainInterfaceVersionAnalyzer : DiagnosticAnalyzer
                 return namedType.Name;
             }
 
-            return $"{namedType.Name}<{string.Join(", ", namedType.TypeArguments.Select(GetContractTypeName))}>";
+            return $"{namedType.Name}<{typeArguments}>";
         }
 
         if (namedType.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T)
         {
-            return $"{GetContractTypeName(namedType.TypeArguments[0])}?";
+            return $"{GetContractTypeName(namedType.TypeArguments[0], stripNullableReferenceAnnotations)}?";
         }
 
         if (namedType.TypeArguments.IsEmpty)
@@ -1084,7 +1298,118 @@ public sealed partial class GrainInterfaceVersionAnalyzer : DiagnosticAnalyzer
             genericName = genericName.Substring(0, typeArgumentStart);
         }
 
-        return $"{genericName}<{string.Join(", ", namedType.TypeArguments.Select(GetContractTypeName))}>";
+        return $"{genericName}<{typeArguments}>";
+    }
+
+    internal static bool IsPublicPropertiesFieldIdStrategy(string value)
+    {
+        // Mirrors Enum.TryParse<GenerateFieldIds>, which the code generator uses for this property.
+        value = value.Trim();
+        return string.Equals(value, "PublicProperties", StringComparison.Ordinal)
+            || int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var number) && number == 1;
+    }
+
+    /// <summary>
+    /// Gets the serialization schema of a source type annotated with <c>[GenerateSerializer]</c>, as recorded in OrleansContracts.txt.
+    /// </summary>
+    internal static SerializableTypeSchema? GetSerializableTypeSchema(
+        Compilation compilation,
+        INamedTypeSymbol type,
+        bool generateFieldIdsForPublicProperties)
+    {
+        if (!type.Locations.Any(location => location.IsInSource)
+            || !compilation.IsSymbolAccessibleWithin(type, compilation.Assembly)
+            || SerializableSchema.GetLayout(type, generateFieldIdsForPublicProperties) is not { } layout)
+        {
+            return null;
+        }
+
+        var fields = layout.Members
+            .Select(member => new SerializableFieldSchema(
+                member.IsPrimaryConstructorMember,
+                member.Id,
+                member.Name,
+                GetContractTypeName(member.Type, stripNullableReferenceAnnotations: true),
+                member.Symbol))
+            .ToImmutableArray();
+        return new SerializableTypeSchema(
+            type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat).Replace("global::", ""),
+            GetStringAttributeValue(type, Constants.AliasAttributeFullyQualifiedName),
+            layout.ComplexBaseType is { } baseType ? GetContractTypeName(baseType, stripNullableReferenceAnnotations: true) : null,
+            layout.IncludesPrimaryConstructorParameters,
+            fields);
+    }
+
+    internal static DeclaredSerializableType? FindDeclaredSerializable(GrainInterfaceData data, string identity)
+        => data.Serializables.FirstOrDefault(candidate => !candidate.IsRetired && candidate.Identity == identity)
+            ?? data.Serializables.FirstOrDefault(candidate => candidate.Identity == identity);
+
+    /// <summary>
+    /// Compares a type's current serialization schema with the schema recorded in OrleansContracts.txt.
+    /// </summary>
+    internal static SerializableSchemaComparison CompareSerializableSchema(SerializableTypeSchema schema, DeclaredSerializableType declared)
+    {
+        var comparison = new SerializableSchemaComparison();
+
+        // A retired type has no live layout, so only its field history constrains a type which reuses its identity.
+        if (!declared.IsRetired)
+        {
+            comparison.BaseTypeChanged = !string.Equals(declared.BaseType, schema.BaseType, StringComparison.Ordinal);
+            comparison.LayoutChanged = declared.HasPrimaryConstructorLayout != schema.HasPrimaryConstructorLayout;
+        }
+
+        var activeFields = declared.IsRetired
+            ? new List<DeclaredSerializableField>()
+            : declared.Fields.Where(field => !field.IsRetired).ToList();
+        foreach (var field in schema.Fields)
+        {
+            if (declared.Fields.FirstOrDefault(recorded => recorded.IsPrimary == field.IsPrimary
+                    && recorded.Id == field.Id
+                    && !IsCompatibleFieldType(recorded.TypeName, field.TypeName)) is { } incompatible)
+            {
+                comparison.FieldTypeChanges.Add((field, incompatible));
+            }
+
+            var recordedByName = activeFields.Where(recorded => recorded.Name == field.Name).ToList();
+            if (recordedByName.Count > 0 && !recordedByName.Any(recorded => recorded.IsPrimary == field.IsPrimary && recorded.Id == field.Id))
+            {
+                comparison.FieldIdChanges.Add((field, recordedByName[0]));
+            }
+        }
+
+        comparison.IsOutOfDate = declared.IsRetired
+            || schema.Fields.Any(field => !activeFields.Any(recorded => recorded.IsPrimary == field.IsPrimary
+                && recorded.Id == field.Id
+                && recorded.Name == field.Name
+                && recorded.TypeName == field.TypeName))
+            || activeFields.Any(recorded => !schema.Fields.Any(field => field.IsPrimary == recorded.IsPrimary && field.Id == recorded.Id));
+        return comparison;
+    }
+
+    /// <summary>
+    /// Gets whether a serialized field can change from one recorded type to another while remaining readable,
+    /// following the documented numeric widening and narrowing rules.
+    /// </summary>
+    internal static bool IsCompatibleFieldType(string recorded, string current)
+    {
+        // A nullable value type is serialized with its underlying type's codec.
+        recorded = recorded.TrimEnd('?');
+        current = current.TrimEnd('?');
+        if (string.Equals(recorded, current, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        var recordedFamily = GetNumericFamily(recorded);
+        return recordedFamily != 0 && recordedFamily == GetNumericFamily(current);
+
+        static int GetNumericFamily(string typeName) => typeName switch
+        {
+            "byte" or "ushort" or "uint" or "ulong" or "System.UInt128" or "UInt128" => 1,
+            "sbyte" or "short" or "int" or "long" or "System.Int128" or "Int128" => 2,
+            "System.Half" or "Half" or "float" or "double" or "decimal" => 3,
+            _ => 0,
+        };
     }
 
     private static object? GetAttributeValue(ISymbol symbol, string attributeName)
@@ -1163,7 +1488,91 @@ internal sealed class GrainInterfaceData
 
     public List<DeclaredGrainClass> Classes { get; } = new();
 
+    public List<DeclaredSerializableType> Serializables { get; } = new();
 }
+
+/// <summary>
+/// The current serialization schema of a source type annotated with <c>[GenerateSerializer]</c>.
+/// </summary>
+internal sealed record SerializableTypeSchema(
+    string Name,
+    string? Alias,
+    string? BaseType,
+    bool HasPrimaryConstructorLayout,
+    ImmutableArray<SerializableFieldSchema> Fields)
+{
+    /// <summary>
+    /// Gets the identity which matches the type with its recorded schema: its <c>[Alias]</c>, which survives renames, or its name.
+    /// </summary>
+    public string Identity => Alias ?? Name;
+}
+
+/// <summary>
+/// A serialized field of a <see cref="SerializableTypeSchema"/>.
+/// </summary>
+internal readonly record struct SerializableFieldSchema(bool IsPrimary, uint Id, string Name, string TypeName, ISymbol Symbol);
+
+/// <summary>
+/// The differences between a type's current serialization schema and its recorded schema.
+/// </summary>
+internal sealed class SerializableSchemaComparison
+{
+    public bool BaseTypeChanged { get; set; }
+
+    public bool LayoutChanged { get; set; }
+
+    public List<(SerializableFieldSchema Field, DeclaredSerializableField Recorded)> FieldTypeChanges { get; } = new();
+
+    public List<(SerializableFieldSchema Field, DeclaredSerializableField Recorded)> FieldIdChanges { get; } = new();
+
+    /// <summary>
+    /// Gets or sets whether the recorded schema omits current fields or lists fields which no longer exist.
+    /// </summary>
+    public bool IsOutOfDate { get; set; }
+
+    /// <summary>
+    /// Gets whether the current schema cannot read data written with the recorded schema.
+    /// </summary>
+    public bool HasBreakingChanges => BaseTypeChanged || LayoutChanged || FieldTypeChanges.Count > 0 || FieldIdChanges.Count > 0;
+}
+
+/// <summary>
+/// Represents a declared serializable type in the OrleansContracts.txt file.
+/// </summary>
+internal sealed class DeclaredSerializableType
+{
+    public DeclaredSerializableType(string name)
+    {
+        Name = name;
+    }
+
+    public string Name { get; }
+
+    public string? Alias { get; set; }
+
+    public string Identity => Alias ?? Name;
+
+    public bool IsRetired { get; set; }
+
+    public string? BaseType { get; set; }
+
+    public bool HasPrimaryConstructorLayout { get; set; }
+
+    public List<DeclaredSerializableField> Fields { get; } = new();
+
+    public TextSpan Span { get; set; }
+
+    public Location GetLocation(SourceText sourceText, string filePath)
+    {
+        var lineSpan = sourceText.Lines.GetLinePositionSpan(Span);
+        return Location.Create(filePath, Span, lineSpan);
+    }
+}
+
+/// <summary>
+/// Represents a declared serialized field in the OrleansContracts.txt file.
+/// </summary>
+internal sealed record DeclaredSerializableField(bool IsPrimary, uint Id, string Name, string TypeName, bool IsRetired);
 
 /// <summary>
 /// Represents a declared grain interface in the OrleansContracts.txt file.
@@ -1296,6 +1705,38 @@ internal static class GrainInterfaceFileParser
     private static readonly Regex MemberPattern = new(
         @"^(?<signature>.+\(.*\)\s*->\s*.+)$",
         RegexOptions.Compiled);
+
+    // Serializable type line: serializable [Alias("x")] Namespace.Type
+    // Or with retired: *RETIRED* serializable [Alias("x")] Namespace.Type
+    // Serializable lines never contain "->" and do not start with "class" or "interface", so parsers which predate them ignore them.
+    private static readonly Regex SerializablePattern = new(
+        @"^(?<retired>\*RETIRED\*\s*)?serializable\s+(\[Alias\(""(?<alias>[^""]+)""\)\]\s*)?(?<name>\S.*)$",
+        RegexOptions.Compiled);
+
+    // Serialized field line: [*RETIRED* ][primary ]ID: Name Type
+    private static readonly Regex SerializableFieldPattern = new(
+        @"^(?<retired>\*RETIRED\*\s+)?(?<primary>primary\s+)?(?<id>\d+):\s+(?<name>\S+)\s+(?<type>\S.*)$",
+        RegexOptions.Compiled);
+
+    private const string SerializableBaseTypePrefix = "base ";
+    private const string SerializablePrimaryConstructorLayoutLine = "layout primary-constructor";
+
+    internal static bool IsSerializableDeclaration(string line) => SerializablePattern.IsMatch(StripClrComment(line));
+
+    internal static string FormatSerializableDeclaration(string name, string? alias, bool isRetired)
+        => (isRetired ? $"{GrainInterfaceVersionAnalyzer.RetiredPrefix} " : string.Empty)
+            + "serializable "
+            + (alias is null ? string.Empty : $"[Alias(\"{alias}\")] ")
+            + name;
+
+    internal static string FormatSerializableBaseType(string baseType) => SerializableBaseTypePrefix + baseType;
+
+    internal static string FormatSerializablePrimaryConstructorLayout() => SerializablePrimaryConstructorLayoutLine;
+
+    internal static string FormatSerializableField(bool isPrimary, uint id, string name, string typeName, bool isRetired)
+        => (isRetired ? $"{GrainInterfaceVersionAnalyzer.RetiredPrefix} " : string.Empty)
+            + (isPrimary ? "primary " : string.Empty)
+            + $"{id.ToString(CultureInfo.InvariantCulture)}: {name} {typeName}";
 
     internal static bool TryGetInterfaceName(string line, out string name)
     {
@@ -1583,6 +2024,7 @@ internal static class GrainInterfaceFileParser
         var data = new GrainInterfaceData();
         List<Diagnostic>? errors = null;
         DeclaredGrainInterface? currentInterface = null;
+        DeclaredSerializableType? currentSerializable = null;
 
         foreach (var textLine in sourceText.Lines)
         {
@@ -1594,11 +2036,63 @@ internal static class GrainInterfaceFileParser
                 continue;
             }
 
+            var serializableMatch = SerializablePattern.Match(lineText);
+            if (serializableMatch.Success)
+            {
+                currentInterface = null;
+                currentSerializable = new DeclaredSerializableType(serializableMatch.Groups["name"].Value.Trim())
+                {
+                    Alias = serializableMatch.Groups["alias"].Success ? serializableMatch.Groups["alias"].Value : null,
+                    IsRetired = serializableMatch.Groups["retired"].Success,
+                    Span = textLine.Span
+                };
+
+                // The first block for an identity and retirement state is authoritative.
+                if (data.Serializables.Any(candidate => candidate.Identity == currentSerializable.Identity
+                    && candidate.IsRetired == currentSerializable.IsRetired))
+                {
+                    currentSerializable = null;
+                    continue;
+                }
+
+                data.Serializables.Add(currentSerializable);
+                continue;
+            }
+
+            if (currentSerializable is not null)
+            {
+                if (lineText.StartsWith(SerializableBaseTypePrefix, StringComparison.Ordinal))
+                {
+                    currentSerializable.BaseType = lineText.Substring(SerializableBaseTypePrefix.Length).Trim();
+                    continue;
+                }
+
+                if (string.Equals(lineText, SerializablePrimaryConstructorLayoutLine, StringComparison.Ordinal))
+                {
+                    currentSerializable.HasPrimaryConstructorLayout = true;
+                    continue;
+                }
+
+                var fieldMatch = SerializableFieldPattern.Match(lineText);
+                if (fieldMatch.Success
+                    && uint.TryParse(fieldMatch.Groups["id"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var fieldId))
+                {
+                    currentSerializable.Fields.Add(new DeclaredSerializableField(
+                        fieldMatch.Groups["primary"].Success,
+                        fieldId,
+                        fieldMatch.Groups["name"].Value,
+                        fieldMatch.Groups["type"].Value.Trim(),
+                        fieldMatch.Groups["retired"].Success));
+                    continue;
+                }
+            }
+
             // Try to match interface declaration
             var grainClassMatch = GrainClassPattern.Match(lineText);
             if (grainClassMatch.Success)
             {
                 currentInterface = null;
+                currentSerializable = null;
                 var name = grainClassMatch.Groups["name"].Value;
                 var alias = grainClassMatch.Groups["alias"].Success ? grainClassMatch.Groups["alias"].Value : null;
                 var identity = alias ?? GrainInterfaceVersionAnalyzer.GetDefaultGrainType(name);
@@ -1630,6 +2124,7 @@ internal static class GrainInterfaceFileParser
             var interfaceMatch = InterfacePattern.Match(lineText);
             if (interfaceMatch.Success)
             {
+                currentSerializable = null;
                 var name = interfaceMatch.Groups["name"].Value;
                 var alias = interfaceMatch.Groups["alias"].Success ? interfaceMatch.Groups["alias"].Value : null;
                 var grainInterfaceType = GetRecordedGrainInterfaceType(interfaceMatch);

@@ -34,6 +34,7 @@
     <Compile Include="..\Orleans.Analyzers\NullableAttributes.cs" Link="NullableAttributes.cs" />
     <Compile Include="..\Orleans.Analyzers\Properties\IsExternalInit.cs" Link="Properties\IsExternalInit.cs" />
     <Compile Include="..\Orleans.Analyzers\Resources.Designer.cs" Link="Resources.Designer.cs" />
+    <Compile Include="..\Orleans.Analyzers\SerializableSchema.cs" Link="SerializableSchema.cs" />
     <Compile Include="..\Orleans.Analyzers\SymbolHelpers.cs" Link="SymbolHelpers.cs" />
     <Compile Include="..\Orleans.Analyzers\SyntaxHelpers.cs" Link="SyntaxHelpers.cs" />
     <Compile Include="..\Orleans.CodeGenerator.Shared\InvokableBaseTypeResolver.cs" Link="InvokableBaseTypeResolver.cs" />
