@@ -1,6 +1,8 @@
 using System;
 using Microsoft.Extensions.DependencyInjection;
 using Orleans.Serialization;
+using Orleans.Serialization.Configuration;
+using Orleans.Serialization.TypeSystem;
 using Xunit;
 using ClassPayload = Orleans.Serialization.UnitTests.ClassVersionModels.VersionedPayload;
 using ClassRecordPayload = Orleans.Serialization.UnitTests.ClassVersionModels.VersionedRecordPayload;
@@ -13,14 +15,35 @@ namespace Orleans.Serialization.UnitTests;
 
 public sealed class ClassStructVersionToleranceTests : IDisposable
 {
-    private readonly ServiceProvider _classServiceProvider = new ServiceCollection()
-        .AddGeneratedContext(new ClassVersionContext())
-        .BuildServiceProvider();
-    private readonly ServiceProvider _structServiceProvider = new ServiceCollection()
-        .AddGeneratedContext(new StructVersionContext())
-        .BuildServiceProvider();
+    private readonly ServiceProvider _classServiceProvider = CreateServiceProvider(
+        new ClassVersionContext(),
+        typeof(ClassPayload),
+        typeof(ClassRecordPayload),
+        typeof(ClassVersionModels.VersionedHolder));
+    private readonly ServiceProvider _structServiceProvider = CreateServiceProvider(
+        new StructVersionContext(),
+        typeof(StructPayload),
+        typeof(StructRecordPayload),
+        typeof(StructVersionModels.VersionedHolder));
     private readonly Serializer _classSerializer;
     private readonly Serializer _structSerializer;
+
+    private static ServiceProvider CreateServiceProvider(
+        GeneratedContext context,
+        Type payloadType,
+        Type recordType,
+        Type holderType)
+    {
+        var services = new ServiceCollection().AddGeneratedContext(context);
+        services.Configure<TypeManifestOptions>(options =>
+        {
+            options.WellKnownTypeAliases["class-struct-version-tolerance.payload"] = payloadType;
+            options.WellKnownTypeAliases["class-struct-version-tolerance.record"] = recordType;
+            options.WellKnownTypeAliases["class-struct-version-tolerance.holder"] = holderType;
+        });
+
+        return services.BuildServiceProvider();
+    }
 
     public ClassStructVersionToleranceTests()
     {
@@ -66,6 +89,20 @@ public sealed class ClassStructVersionToleranceTests : IDisposable
         var result = _classSerializer.Deserialize<ClassRecordPayload>(payload)!;
 
         Assert.Equal(42, result.Value);
+    }
+
+    [Fact]
+    public void ClassAndStructContextsUseTheSameWireAliases()
+    {
+        var classTypeConverter = _classServiceProvider.GetRequiredService<TypeConverter>();
+        var structTypeConverter = _structServiceProvider.GetRequiredService<TypeConverter>();
+
+        Assert.Equal("class-struct-version-tolerance.payload", classTypeConverter.Format(typeof(ClassPayload)));
+        Assert.Equal("class-struct-version-tolerance.payload", structTypeConverter.Format(typeof(StructPayload)));
+        Assert.Equal("class-struct-version-tolerance.record", classTypeConverter.Format(typeof(ClassRecordPayload)));
+        Assert.Equal("class-struct-version-tolerance.record", structTypeConverter.Format(typeof(StructRecordPayload)));
+        Assert.Equal("class-struct-version-tolerance.holder", classTypeConverter.Format(typeof(ClassVersionModels.VersionedHolder)));
+        Assert.Equal("class-struct-version-tolerance.holder", structTypeConverter.Format(typeof(StructVersionModels.VersionedHolder)));
     }
 
     [Fact]

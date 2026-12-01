@@ -3,7 +3,6 @@ using Orleans.Serialization;
 
 namespace Orleans.Serialization.UnitTests.StructVersionModels;
 
-[Alias("class-struct-version-tolerance.payload")]
 [GenerateSerializer]
 public struct VersionedPayload
 {
@@ -11,11 +10,9 @@ public struct VersionedPayload
     public int Value { get; set; }
 }
 
-[Alias("class-struct-version-tolerance.record")]
 [GenerateSerializer]
 public record struct VersionedRecordPayload(int Value);
 
-[Alias("class-struct-version-tolerance.holder")]
 [GenerateSerializer]
 public sealed class VersionedHolder
 {
