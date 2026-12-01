@@ -2521,6 +2521,18 @@ public interface IMyGrain : IGrain
         AssertDiagnosticIds(await GetDiagnosticsAsync(source, contracts), expected);
     }
 
+    [Theory]
+    // Class and struct codecs write the same tag-delimited member stream.
+    [InlineData("public class Person", "public struct Person")]
+    [InlineData("public struct Person", "public sealed class Person")]
+    public async Task Serializable_ClassStructConversion_IsCompatible(string recorded, string current)
+    {
+        const string Members = "[Id(0)] public string Name { get; set; } [Id(1)] public int Age { get; set; }";
+        var contracts = await RegenerateContractsAsync(PersonSource(Members, "[GenerateSerializer]\n    " + recorded), "# OrleansContracts.txt\n", GrainInterfaceVersionAnalyzer.RuleId0031);
+
+        Assert.Empty(await GetDiagnosticsAsync(PersonSource(Members, "[GenerateSerializer]\n    " + current), contracts));
+    }
+
     [Fact]
     public async Task Serializable_PublicPropertiesFieldIds_AreRecordedAndRoundTrip()
     {

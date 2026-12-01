@@ -175,6 +175,7 @@ The opt-in [contract compatibility analyzer](../../grains/grain-versioning/contr
 - You can add or remove fields at any point in an inheritance hierarchy.
 - You cannot change field IDs.
 - Field IDs must be unique for each level in a type hierarchy but can be reused between base classes and subclasses. For example, a `Base` class can declare a field with ID `0`, and a `Sub : Base` class can declare a different field with the same ID, `0`.
+- You can change a type without a base class between `class` and `struct`, and between `record class` and `record struct`. Classes and structs serialize their members identically. A struct reads only values written as distinct, non-`null` instances of exactly the declared class; deserialization throws for a `null` value, a reference shared within the same message, or a subclass instance.
 
 ### Numerics
 
