@@ -24,7 +24,7 @@ namespace OrleansCodeGen.TestProject
         public override int GetArgumentCount() => 4;
         public override string GetMethodName() => "ProcessData";
         public override string GetInterfaceName() => "TestProject.IComplexGrain";
-        public override string GetActivityName() => "IComplexGrain/ProcessData";
+        public override string GetActivityName() => "TestProject.IComplexGrain/ProcessData";
         public override global::System.Type GetInterfaceType() => typeof(global::TestProject.IComplexGrain);
         public override global::System.Reflection.MethodInfo GetMethod() => MethodBackingField;
         public override void SetTarget(global::Orleans.Serialization.Invocation.ITargetHolder holder)

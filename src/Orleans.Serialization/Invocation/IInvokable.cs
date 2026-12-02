@@ -59,6 +59,10 @@ namespace Orleans.Serialization.Invocation
         /// <summary>
         /// Gets the activity name, which refers to both the interface name and method name.
         /// </summary>
+        /// <remarks>
+        /// Used as both the OpenTelemetry RPC span name and the <c>rpc.method</c> attribute, formatted as
+        /// <c>{<see cref="GetInterfaceName"/>}/{<see cref="GetMethodName"/>}</c>. Generated invokables return a constant.
+        /// </remarks>
         string GetActivityName();
 
         /// <summary>

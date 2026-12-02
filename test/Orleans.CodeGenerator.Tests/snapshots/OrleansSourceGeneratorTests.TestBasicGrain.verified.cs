@@ -20,7 +20,7 @@ namespace OrleansCodeGen.TestProject
         public override int GetArgumentCount() => 1;
         public override string GetMethodName() => "SayHello";
         public override string GetInterfaceName() => "TestProject.IBasicGrain";
-        public override string GetActivityName() => "IBasicGrain/SayHello";
+        public override string GetActivityName() => "TestProject.IBasicGrain/SayHello";
         public override global::System.Type GetInterfaceType() => typeof(global::TestProject.IBasicGrain);
         public override global::System.Reflection.MethodInfo GetMethod() => MethodBackingField;
         public override void SetTarget(global::Orleans.Serialization.Invocation.ITargetHolder holder) => _target = (global::TestProject.IBasicGrain)holder.GetTarget();

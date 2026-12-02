@@ -20,7 +20,7 @@ namespace OrleansCodeGen.TestProject
         public override int GetArgumentCount() => 1;
         public override string GetMethodName() => "MethodA";
         public override string GetInterfaceName() => "TestProject.IGrainA";
-        public override string GetActivityName() => "IGrainA/MethodA";
+        public override string GetActivityName() => "TestProject.IGrainA/MethodA";
         public override global::System.Type GetInterfaceType() => typeof(global::TestProject.IGrainA);
         public override global::System.Reflection.MethodInfo GetMethod() => MethodBackingField;
         public override void SetTarget(global::Orleans.Serialization.Invocation.ITargetHolder holder) => _target = (global::TestProject.IGrainA)holder.GetTarget();
@@ -84,7 +84,7 @@ namespace OrleansCodeGen.TestProject
         public override int GetArgumentCount() => 1;
         public override string GetMethodName() => "MethodB";
         public override string GetInterfaceName() => "TestProject.IGrainB";
-        public override string GetActivityName() => "IGrainB/MethodB";
+        public override string GetActivityName() => "TestProject.IGrainB/MethodB";
         public override global::System.Type GetInterfaceType() => typeof(global::TestProject.IGrainB);
         public override global::System.Reflection.MethodInfo GetMethod() => MethodBackingField;
         public override void SetTarget(global::Orleans.Serialization.Invocation.ITargetHolder holder) => _target = (global::TestProject.IGrainB)holder.GetTarget();
