@@ -189,6 +189,55 @@ public class MessageTransportLifecycleTests
         readRequest.Reset();
     }
 
+    public static TheoryData<string> WellKnownRequestContextKeys =>
+    [
+        "traceparent",
+        "tracestate",
+        "baggage",
+        RequestContext.CALL_CHAIN_REENTRANCY_HEADER,
+        RequestContext.PING_APPLICATION_HEADER,
+    ];
+
+    [Theory]
+    [MemberData(nameof(WellKnownRequestContextKeys))]
+    public void MessageSerializer_ReadHeaders_ReusesWellKnownRequestContextKeys(string key)
+    {
+        // Write a copy, so that only a key reused by the reader is the same instance.
+        var deserialized = RoundTripRequestContext(new() { [new string(key.AsSpan())] = "value" });
+
+        Assert.Same(key, Assert.Single(deserialized).Key);
+    }
+
+    [Theory]
+    [InlineData("traceparenx")]
+    [InlineData("#CCRx")]
+    [InlineData("custom")]
+    [InlineData("")]
+    public void MessageSerializer_ReadHeaders_ReadsOtherRequestContextKeys(string key)
+    {
+        var deserialized = RoundTripRequestContext(new() { [key] = "value" });
+
+        Assert.Equal(key, Assert.Single(deserialized).Key);
+    }
+
+    private static Dictionary<string, object> RoundTripRequestContext(Dictionary<string, object> requestContext)
+    {
+        using var serviceProvider = CreateServiceProvider();
+        var serializer = new MessageSerializer(serviceProvider.GetRequiredService<SerializerSessionPool>(), new SiloMessagingOptions());
+        var message = new Message { RequestContextData = requestContext };
+        using var buffer = new ArcBufferWriter();
+        var (headerLength, _) = serializer.Write(buffer, message);
+        var shared = CreateMessageHandlerShared(serviceProvider);
+        var readRequest = new MessageReadRequest(shared);
+        readRequest.Headers = buffer.ConsumeSlice(headerLength);
+        typeof(MessageReadRequest).GetField("_headerLength", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(readRequest, headerLength);
+
+        serializer.ReadHeaders(readRequest, out var deserialized);
+
+        readRequest.Reset();
+        return Assert.IsType<Dictionary<string, object>>(deserialized.RequestContextData);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
