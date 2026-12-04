@@ -990,6 +990,83 @@ namespace UnitTests.OrleansRuntime.Streams
             }
         }
 
+        [Fact, TestCategory("BVT"), TestCategory("Streaming")]
+        public void RegistrationPin_BlocksPurgeAtPinAndResumesAfterOutOfOrderDisposal()
+        {
+            var bufferPool = new ObjectPool<FixedSizeBuffer>(() => new FixedSizeBuffer(PooledBufferSize));
+            var dataAdapter = new TestCacheDataAdapter();
+            var cache = new PooledQueueCache(dataAdapter, NullLogger.Instance, null, null);
+            var predicate = new ToggleableTimePurgePredicate();
+            var evictionStrategy = new ChronologicalEvictionStrategy(NullLogger.Instance, predicate, null, null)
+            {
+                PurgeObservable = cache,
+            };
+            CachedMessage? lastPurged = null;
+            evictionStrategy.OnPurged = (purged, _) => lastPurged = purged;
+            var converter = new CachedMessageConverter(bufferPool, evictionStrategy);
+
+            var stream = StreamId.Create(TestStreamNamespace, Guid.NewGuid());
+            var now = DateTime.UtcNow;
+
+            // Pinning an empty cache pins the next added position and disposes cleanly.
+            var emptyPinResult = cache.TryAcquireRegistrationPin(stream, new EventSequenceTokenV2(1));
+            Assert.Equal(QueueCacheCursorResultKind.Success, emptyPinResult.Kind);
+            emptyPinResult.Cursor!.Dispose();
+            emptyPinResult.Cursor.Dispose();
+
+            for (long seq = 0; seq < 5; seq++)
+            {
+                var msg = new TestQueueMessage { StreamId = stream, SequenceNumber = seq };
+                cache.Add([converter.ToCachedMessage(msg, now)], now);
+            }
+
+            var pin1Result = cache.TryAcquireRegistrationPin(stream, new EventSequenceTokenV2(2));
+            var pin2Result = cache.TryAcquireRegistrationPin(stream, new EventSequenceTokenV2(3));
+            Assert.Equal(QueueCacheCursorResultKind.Success, pin1Result.Kind);
+            Assert.Equal(QueueCacheCursorResultKind.Success, pin2Result.Kind);
+            var pin1 = pin1Result.Cursor!;
+            var pin2 = pin2Result.Cursor!;
+
+            // Before eviction threshold, purge does nothing and backpressure is not engaged.
+            evictionStrategy.PerformPurge(now);
+            Assert.Equal(5, cache.ItemCount);
+            Assert.False(cache.IsEvictionBlockedByPin);
+            Assert.Null(lastPurged);
+
+            // Once eviction threshold is crossed, older unpinned messages (0, 1) purge and eviction stops at pin1 (2).
+            predicate.ShouldPurge = true;
+            evictionStrategy.PerformPurge(now);
+            Assert.Equal(3, cache.ItemCount);
+            Assert.Equal(1, lastPurged!.Value.SequenceNumber);
+            Assert.Equal(2, cache.Oldest!.Value.SequenceNumber);
+            Assert.True(cache.IsOldestMessagePinned);
+            Assert.True(cache.IsEvictionBlockedByPin);
+
+            // Releasing the newer pin2 does not unblock pin1 at position 2.
+            pin2.Dispose();
+            Assert.True(cache.IsOldestMessagePinned);
+            Assert.True(cache.IsEvictionBlockedByPin);
+
+            // Releasing pin1 immediately clears backpressure and lets the next purge drain the rest.
+            pin1.Dispose();
+            pin1.Dispose(); // Idempotent disposal.
+            Assert.False(cache.IsOldestMessagePinned);
+            Assert.False(cache.IsEvictionBlockedByPin);
+
+            evictionStrategy.PerformPurge(now);
+            Assert.Equal(0, cache.ItemCount);
+            Assert.Equal(4, lastPurged.Value.SequenceNumber);
+            Assert.False(cache.IsEvictionBlockedByPin);
+        }
+
+        private sealed class ToggleableTimePurgePredicate()
+            : TimePurgePredicate(TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(10))
+        {
+            public bool ShouldPurge { get; set; }
+
+            public override bool ShouldPurgeFromTime(TimeSpan timeInCache, TimeSpan relativeAge) => ShouldPurge;
+        }
+
         private int RunGoldenPath(PooledQueueCache cache, CachedMessageConverter converter, int startOfCache)
         {
             int sequenceNumber = startOfCache;
