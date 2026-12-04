@@ -663,7 +663,7 @@ namespace Orleans.Runtime
             if (member is ICollectibleGrainContext activation
                 && GetCollectionRegistration(activation) is { } registration)
             {
-                registration.Retire(ref _activationCount);
+                registration.CompleteDeactivation(ref _activationCount);
             }
         }
 
@@ -1043,7 +1043,7 @@ namespace Orleans.Runtime
                 }
             }
 
-            public void Retire(ref int activationCount)
+            public void CompleteDeactivation(ref int activationCount)
             {
                 lock (_lock)
                 {
