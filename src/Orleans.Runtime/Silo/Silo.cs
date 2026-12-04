@@ -54,6 +54,7 @@ namespace Orleans.Runtime
         private readonly List<GrainService> grainServices = new List<GrainService>();
         private (GrainService Service, Task Task)? pendingGrainServiceInit;
         private (GrainService Service, Task Task)? pendingGrainServiceStart;
+        private Task? pendingGrainServiceCleanup;
         private bool grainServicesStopped;
         [System.Diagnostics.CodeAnalysis.SuppressMessage("Reliability", "CA2213:Disposable fields should be disposed",
             Justification = "The host service container owns this service and disposes it after silo shutdown.")]
@@ -561,7 +562,7 @@ namespace Orleans.Runtime
                 {
                     if (signalOnCancellation)
                     {
-                        SignalGrainServicesWithoutWaiting(pending);
+                        StartGrainServicesCleanupWithoutWaiting(pending, startIndex: 0);
                     }
 
                     return;
@@ -578,7 +579,7 @@ namespace Orleans.Runtime
                 {
                     if (signalOnCancellation)
                     {
-                        SignalGrainServicesWithoutWaiting(pending);
+                        StartGrainServicesCleanupWithoutWaiting(pending, startIndex: 0);
                     }
 
                     return;
@@ -597,27 +598,22 @@ namespace Orleans.Runtime
                 {
                     if (signalOnCancellation)
                     {
-                        for (; i < grainServices.Count; i++)
-                        {
-                            _ = StopGrainServiceWithoutWaitingAsync(grainServices[i]);
-                        }
+                        StartGrainServicesCleanupWithoutWaiting(pending: null, startIndex: i);
                     }
 
                     return;
                 }
 
+                var stopTask = grainService.QueueTask(grainService.Stop);
                 try
                 {
-                    await grainService.QueueTask(grainService.Stop).WaitAsync(ct);
+                    await stopTask.WaitAsync(ct);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
                     if (signalOnCancellation)
                     {
-                        for (var j = i + 1; j < grainServices.Count; j++)
-                        {
-                            _ = StopGrainServiceWithoutWaitingAsync(grainServices[j]);
-                        }
+                        StartGrainServicesCleanupWithoutWaiting(pending: null, startIndex: i + 1, inFlightStop: (grainService, stopTask));
                     }
 
                     return;
@@ -658,18 +654,49 @@ namespace Orleans.Runtime
             }
         }
 
-        private void SignalGrainServicesWithoutWaiting((GrainService Service, Task Task) pending)
+        private void StartGrainServicesCleanupWithoutWaiting(
+            (GrainService Service, Task Task)? pending,
+            int startIndex,
+            (GrainService Service, Task Task)? inFlightStop = null)
         {
-            foreach (var grainService in grainServices)
+            var remainingCount = Math.Max(0, grainServices.Count - startIndex) + (inFlightStop is not null ? 1 : 0);
+            if (remainingCount == 0)
             {
-                if (ReferenceEquals(grainService, pending.Service))
+                return;
+            }
+
+            var tasks = new List<Task>(remainingCount);
+            if (inFlightStop is { } activeStop)
+            {
+                tasks.Add(ObserveInFlightGrainServiceStopAsync(activeStop.Service, activeStop.Task));
+            }
+
+            for (var i = startIndex; i < grainServices.Count; i++)
+            {
+                var grainService = grainServices[i];
+                if (pending is { } p && ReferenceEquals(grainService, p.Service))
                 {
-                    _ = StopPendingGrainServiceWithoutWaitingAsync(pending.Service, pending.Task);
+                    tasks.Add(StopPendingGrainServiceWithoutWaitingAsync(p.Service, p.Task));
                 }
                 else
                 {
-                    _ = StopGrainServiceWithoutWaitingAsync(grainService);
+                    tasks.Add(StopGrainServiceWithoutWaitingAsync(grainService));
                 }
+            }
+
+            Volatile.Write(ref pendingGrainServiceCleanup, Task.WhenAll(tasks));
+        }
+
+        private async Task ObserveInFlightGrainServiceStopAsync(GrainService grainService, Task stopTask)
+        {
+            try
+            {
+                await stopTask.ConfigureAwait(false);
+                LogDebugGrainServiceStopped(logger, grainService.GetType().FullName!, grainService.GetGrainId());
+            }
+            catch (Exception exception)
+            {
+                LogErrorStoppingGrainService(logger, grainService, exception);
             }
         }
 
@@ -812,12 +839,12 @@ namespace Orleans.Runtime
 
         /// <inheritdoc/>
         public ValueTask DisposeAsync() =>
-            this.SiloTerminated.IsCompleted ? ValueTask.CompletedTask : new(StopForDisposalAsync());
+            IsDisposalComplete() ? ValueTask.CompletedTask : new(StopForDisposalAsync());
 
         /// <inheritdoc/>
         public void Dispose()
         {
-            if (this.SiloTerminated.IsCompleted)
+            if (IsDisposalComplete())
             {
                 return;
             }
@@ -827,17 +854,30 @@ namespace Orleans.Runtime
 #pragma warning restore RS0030
         }
 
+        private bool IsDisposalComplete() =>
+            this.SiloTerminated.IsCompleted
+            && Volatile.Read(ref this.pendingGrainServiceCleanup) is not { IsCompleted: false };
+
         /// <summary>
-        /// Stops the silo non-gracefully and completes once it has terminated, including when another stop, or the
-        /// rollback of a failed start, owns the shutdown.
+        /// Stops the silo non-gracefully and completes once it has terminated and any deferred grain-service cleanup
+        /// has finished, including when another stop, or the rollback of a failed start, owns the shutdown.
         /// </summary>
         private async Task StopForDisposalAsync()
         {
             // The cancelled token makes the stop non-graceful and hurries a stop which is already in progress. When
             // another caller owns that stop, StopAsync stops waiting for it as soon as the token is cancelled, so wait
-            // for termination here: the services must not be released while the stop is still using them.
-            await StopAsync(new CancellationToken(canceled: true)).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-            await this.SiloTerminated.ConfigureAwait(false);
+            // for termination and any deferred grain-service cleanup here: the services must not be released while
+            // shutdown or interrupted grain-service startup is still using them.
+            if (!this.SiloTerminated.IsCompleted)
+            {
+                await StopAsync(new CancellationToken(canceled: true)).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                await this.SiloTerminated.ConfigureAwait(false);
+            }
+
+            if (Volatile.Read(ref this.pendingGrainServiceCleanup) is { } cleanup)
+            {
+                await cleanup.ConfigureAwait(false);
+            }
         }
 
         [LoggerMessage(

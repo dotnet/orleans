@@ -475,13 +475,15 @@ public class SiloStartFailureTests
         AssertPortsNotListening(siloPort, gatewayPort);
     }
 
-    [Fact]
-    public async Task DisposeDuringGrainServiceInit_SignalsStopAndTerminatesPromptly()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task DisposeDuringGrainServiceInit_WaitsForInterruptedInitAndFinalStopToComplete(bool disposeAsync)
     {
         var cancellationToken = TestContext.Current.CancellationToken;
         using var portAllocator = new TestClusterPortAllocator();
         var (siloPort, gatewayPort) = portAllocator.AllocateConsecutivePortPairs(1);
-        var initProbe = new GrainServiceProbe(useCleanupBarrier: false);
+        var initProbe = new GrainServiceProbe(useCleanupBarrier: true);
         using var host = BuildHost(
             siloPort,
             gatewayPort,
@@ -491,14 +493,111 @@ public class SiloStartFailureTests
         var silo = host.Services.GetRequiredService<Silo>();
 
         var start = host.StartAsync(cancellationToken);
-        await initProbe.Blocked.Task.WaitAsync(TestTimeout, cancellationToken);
+        var cleanupReleased = false;
+        var disposeObservedCleanupReleased = false;
+        var disposeObservedEnded = false;
+        var disposeObservedStopped = false;
+        Task? dispose = null;
+        try
+        {
+            await initProbe.Blocked.Task.WaitAsync(TestTimeout, cancellationToken);
 
-        await silo.DisposeAsync().AsTask().WaitAsync(TestTimeout, cancellationToken);
+            dispose = Task.Run(async () =>
+            {
+                if (disposeAsync)
+                {
+                    await silo.DisposeAsync().ConfigureAwait(false);
+                }
+                else
+                {
+                    silo.Dispose();
+                }
 
-        // Even on non-graceful disposal, Stop is signalled so Init observes StoppedCancellationTokenSource.
-        await initProbe.Ended.Task.WaitAsync(TestTimeout, cancellationToken);
+                disposeObservedCleanupReleased = Volatile.Read(ref cleanupReleased);
+                disposeObservedEnded = initProbe.Ended.Task.IsCompletedSuccessfully;
+                disposeObservedStopped = initProbe.Stopped.Task.IsCompletedSuccessfully;
+            }, CancellationToken.None);
+
+            await initProbe.StopObserved.Task.WaitAsync(TestTimeout, cancellationToken);
+            await silo.SiloTerminated.WaitAsync(TestTimeout, cancellationToken);
+
+            // Disposal must not return while the interrupted Init cleanup and final Stop() are still pending.
+            Assert.False(dispose.IsCompleted);
+            Assert.Equal(0, initProbe.StopCount);
+
+            Volatile.Write(ref cleanupReleased, true);
+            initProbe.CleanupBarrier.TrySetResult();
+
+            await dispose.WaitAsync(TestTimeout, cancellationToken);
+        }
+        finally
+        {
+            Volatile.Write(ref cleanupReleased, true);
+            initProbe.CleanupBarrier.TrySetResult();
+            if (dispose is not null)
+            {
+                await dispose.WaitAsync(TestTimeout, cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
+            }
+        }
+
+        Assert.True(disposeObservedCleanupReleased);
+        Assert.True(disposeObservedEnded);
+        Assert.True(disposeObservedStopped);
+        Assert.Equal(1, initProbe.StopCount);
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => start).WaitAsync(TestTimeout, cancellationToken);
         Assert.True(silo.SiloTerminated.IsCompletedSuccessfully);
+        Assert.Equal(SystemStatus.Terminated, silo.SystemStatus);
+        AssertPortsNotListening(siloPort, gatewayPort);
+    }
+
+    [Fact]
+    public async Task NonGracefulStopFollowedByDisposeDuringGrainServiceInit_DrainsDeferredCleanupOnAlreadyTerminatedPath()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        using var portAllocator = new TestClusterPortAllocator();
+        var (siloPort, gatewayPort) = portAllocator.AllocateConsecutivePortPairs(1);
+        var initProbe = new GrainServiceProbe(useCleanupBarrier: true);
+        using var host = BuildHost(
+            siloPort,
+            gatewayPort,
+            silo => silo
+                .AddGrainService<BlockedInitGrainService>()
+                .ConfigureServices(services => services.AddSingleton(initProbe)));
+        var silo = host.Services.GetRequiredService<Silo>();
+
+        var start = host.StartAsync(cancellationToken);
+        Task? dispose = null;
+        try
+        {
+            await initProbe.Blocked.Task.WaitAsync(TestTimeout, cancellationToken);
+
+            // Non-graceful StopAsync completes once the silo terminates without blocking on Init's cleanup barrier.
+            await silo.StopAsync(new CancellationToken(canceled: true)).WaitAsync(TestTimeout, cancellationToken);
+            Assert.True(silo.SiloTerminated.IsCompletedSuccessfully);
+            await initProbe.StopObserved.Task.WaitAsync(TestTimeout, cancellationToken);
+
+            // Even though SiloTerminated is already completed, DisposeAsync must still drain the deferred cleanup.
+            dispose = silo.DisposeAsync().AsTask();
+            Assert.False(dispose.IsCompleted);
+            Assert.Equal(0, initProbe.StopCount);
+
+            initProbe.CleanupBarrier.TrySetResult();
+            await dispose.WaitAsync(TestTimeout, cancellationToken);
+        }
+        finally
+        {
+            initProbe.CleanupBarrier.TrySetResult();
+            if (dispose is not null)
+            {
+                await dispose.WaitAsync(TestTimeout, cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
+            }
+        }
+
+        Assert.True(initProbe.Ended.Task.IsCompletedSuccessfully);
+        Assert.True(initProbe.Stopped.Task.IsCompletedSuccessfully);
+        Assert.Equal(1, initProbe.StopCount);
+        Assert.True(silo.DisposeAsync().IsCompletedSuccessfully);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => start).WaitAsync(TestTimeout, cancellationToken);
         Assert.Equal(SystemStatus.Terminated, silo.SystemStatus);
         AssertPortsNotListening(siloPort, gatewayPort);
     }
@@ -561,10 +660,10 @@ public class SiloStartFailureTests
             await host.StopAsync(cancellationToken).WaitAsync(TestTimeout, cancellationToken);
         }
 
-        await startProbe.Stopped.Task.WaitAsync(TestTimeout, cancellationToken);
         var service = Assert.Single(host.Services.GetServices<IGrainService>().OfType<BlockedStartGrainService>());
 
         Assert.True(startProbe.Ended.Task.IsCompletedSuccessfully);
+        Assert.True(startProbe.Stopped.Task.IsCompletedSuccessfully);
         Assert.Equal(1, startProbe.StopCount);
         Assert.True(service.IsStopped);
         Assert.False(ringProvider.UnSubscribeFromRangeChangeEvents(service));
