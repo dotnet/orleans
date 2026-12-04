@@ -210,8 +210,10 @@ public class MessageTransportLifecycleTests
 
     [Theory]
     [InlineData("traceparenx")]
+    [InlineData("#CCX")]
     [InlineData("#CCRx")]
     [InlineData("custom")]
+    [InlineData("custom-request-context-key")]
     [InlineData("")]
     public void MessageSerializer_ReadHeaders_ReadsOtherRequestContextKeys(string key)
     {
@@ -220,22 +222,104 @@ public class MessageTransportLifecycleTests
         Assert.Equal(key, Assert.Single(deserialized).Key);
     }
 
+    [Fact]
+    public void MessageSerializer_ReadHeaders_ReadsWellKnownRequestContextKeyAcrossSegments()
+    {
+        using var services = CreateServiceProvider();
+        using var shared = CreateMessageHandlerShared(services);
+        using var message = new Message { RequestContextData = new() { [new string("traceparent".AsSpan())] = "value" } };
+        using var frame = new ArcBufferWriter();
+        MessageFrames.Write(services.GetRequiredService<MessageSerializer>(), frame, message);
+        byte[] frameBytes;
+        using (var slice = frame.ConsumeSlice(frame.Length))
+        {
+            frameBytes = slice.ToArray();
+        }
+
+        var keyIndex = frameBytes.AsSpan().IndexOf("traceparent"u8);
+        Assert.True(keyIndex > 0);
+        var splitOffset = keyIndex + 5;
+        var padding = ArcBufferWriter.MinimumPageSize - splitOffset;
+
+        using var multiSegment = new ArcBufferWriter();
+        multiSegment.Write(new byte[padding]);
+        multiSegment.AdvanceReader(padding);
+        multiSegment.Write(frameBytes);
+
+        using var deserialized = MessageFrames.Read(shared, multiSegment);
+        var entry = Assert.Single(Assert.IsType<Dictionary<string, object>>(deserialized.RequestContextData));
+        Assert.Equal("traceparent", entry.Key);
+        Assert.Equal("value", entry.Value);
+    }
+
+    [Fact]
+    public void MessageSerializer_ReadHeaders_RejectsNullRequestContextKey()
+    {
+        using var services = CreateServiceProvider();
+        using var shared = CreateMessageHandlerShared(services);
+        using var frame = CreateMalformedRequestContextKeyFrame(services, rawKeyLength: 0);
+
+        Assert.Throws<InvalidMessageFrameException>(() => MessageFrames.Read(shared, frame));
+    }
+
+    [Theory]
+    [InlineData((uint)int.MaxValue)]
+    [InlineData(0x8000_0001u)]
+    public void MessageSerializer_ReadHeaders_RejectsOverflowingRequestContextKeyLength(uint rawKeyLength)
+    {
+        using var services = CreateServiceProvider();
+        using var shared = CreateMessageHandlerShared(services);
+        using var frame = CreateMalformedRequestContextKeyFrame(services, rawKeyLength);
+
+        Assert.Throws<IndexOutOfRangeException>(() => MessageFrames.Read(shared, frame));
+    }
+
     private static Dictionary<string, object> RoundTripRequestContext(Dictionary<string, object> requestContext)
     {
-        using var serviceProvider = CreateServiceProvider();
-        var serializer = new MessageSerializer(serviceProvider.GetRequiredService<SerializerSessionPool>(), new SiloMessagingOptions());
-        var message = new Message { RequestContextData = requestContext };
-        using var buffer = new ArcBufferWriter();
-        var (headerLength, _) = serializer.Write(buffer, message);
-        var shared = CreateMessageHandlerShared(serviceProvider);
-        var readRequest = new MessageReadRequest(shared);
-        readRequest.Headers = buffer.ConsumeSlice(headerLength);
-        typeof(MessageReadRequest).GetField("_headerLength", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(readRequest, headerLength);
+        using var services = CreateServiceProvider();
+        using var shared = CreateMessageHandlerShared(services);
+        using var message = new Message { RequestContextData = requestContext };
+        using var frame = new ArcBufferWriter();
+        MessageFrames.Write(services.GetRequiredService<MessageSerializer>(), frame, message);
 
-        serializer.ReadHeaders(readRequest, out var deserialized);
-
-        readRequest.Reset();
+        using var deserialized = MessageFrames.Read(shared, frame);
         return Assert.IsType<Dictionary<string, object>>(deserialized.RequestContextData);
+    }
+
+    private static ArcBufferWriter CreateMalformedRequestContextKeyFrame(IServiceProvider services, uint rawKeyLength)
+    {
+        var serializer = services.GetRequiredService<MessageSerializer>();
+        using var emptyContextMessage = new Message { RequestContextData = new() };
+        using var rawHeader = new ArcBufferWriter();
+        var (emptyHeaderLength, _) = serializer.Write(rawHeader, emptyContextMessage);
+        byte[] headerPrefix;
+        using (var headerSlice = rawHeader.ConsumeSlice(emptyHeaderLength))
+        {
+            var headerBytes = headerSlice.ToArray();
+            // RequestContext is written last; an empty dictionary ends with VarUInt32(0) == 0x01.
+            Assert.Equal(1, headerBytes[^1]);
+            headerPrefix = headerBytes[..^1];
+        }
+
+        using var malformedHeader = new ArcBufferWriter();
+        malformedHeader.Write(headerPrefix);
+        using var session = services.GetRequiredService<SerializerSessionPool>().GetSession();
+        var writer = Writer.Create(malformedHeader, session);
+        writer.WriteVarUInt32(1);
+        writer.WriteVarUInt32(rawKeyLength);
+        writer.Commit();
+
+        var frame = new ArcBufferWriter();
+        var framing = frame.GetSpan(Message.LENGTH_HEADER_SIZE);
+        BinaryPrimitives.WriteInt32LittleEndian(framing, malformedHeader.Length);
+        BinaryPrimitives.WriteInt32LittleEndian(framing[sizeof(int)..], 0);
+        frame.AdvanceWriter(Message.LENGTH_HEADER_SIZE);
+        using (var malformedHeaderSlice = malformedHeader.ConsumeSlice(malformedHeader.Length))
+        {
+            frame.Write(malformedHeaderSlice.ToArray());
+        }
+
+        return frame;
     }
 
     [Theory]
