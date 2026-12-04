@@ -34,7 +34,7 @@ public class GeneratedFieldNamesTests
             new FakeMember(compilation.GetTypeByMetadataName("System.Collections.Generic.Dictionary`2")!.Construct(compilation.GetSpecialType(SpecialType.System_String), intType), 3),
         };
 
-        var names = GeneratedFieldNames.ForTypes("_codec", members);
+        var names = GeneratedFieldNames.ForTypes("_codec", members, hotReloadSafe: true);
         Assert.Collection(
             names,
             name => Assert.Matches("^_codec_Int32_[0-9A-F]{16}$", name),
@@ -54,8 +54,8 @@ public class GeneratedFieldNamesTests
         var first = new FakeMember(compilation.GetTypeByMetadataName("First.Item")!, 0);
         var second = new FakeMember(compilation.GetTypeByMetadataName("Second.Item")!, 1);
 
-        var names = GeneratedFieldNames.ForTypes("_copier", [first, second]);
-        var reversed = GeneratedFieldNames.ForTypes("_copier", [second, first]);
+        var names = GeneratedFieldNames.ForTypes("_copier", [first, second], hotReloadSafe: true);
+        var reversed = GeneratedFieldNames.ForTypes("_copier", [second, first], hotReloadSafe: true);
 
         Assert.All(names, name => Assert.Matches("^_copier_Item_[0-9A-F]{16}$", name));
         Assert.NotEqual(names[0], names[1]);
@@ -73,8 +73,8 @@ public class GeneratedFieldNamesTests
         var first = new FakeMember(compilation.GetTypeByMetadataName("First.Item")!, 0);
         var second = new FakeMember(compilation.GetTypeByMetadataName("Second.Item")!, 1);
 
-        var originalName = Assert.Single(GeneratedFieldNames.ForTypes("_copier", [first]));
-        var namesWithCollision = GeneratedFieldNames.ForTypes("_copier", [first, second]);
+        var originalName = Assert.Single(GeneratedFieldNames.ForTypes("_copier", [first], hotReloadSafe: true));
+        var namesWithCollision = GeneratedFieldNames.ForTypes("_copier", [first, second], hotReloadSafe: true);
 
         Assert.Equal(originalName, namesWithCollision[0]);
         Assert.NotEqual(namesWithCollision[0], namesWithCollision[1]);
@@ -87,10 +87,10 @@ public class GeneratedFieldNamesTests
         var pointer = compilation.CreatePointerTypeSymbol(compilation.GetSpecialType(SpecialType.System_Int32));
         var members = new List<IMemberDescription> { new FakeMember(pointer, 0) };
 
-        var name = Assert.Single(GeneratedFieldNames.ForTypes("_codec", members));
+        var name = Assert.Single(GeneratedFieldNames.ForTypes("_codec", members, hotReloadSafe: true));
         Assert.Matches("^_codec_Type_[0-9A-F]{16}$", name);
 
-        Assert.Equal(name, Assert.Single(GeneratedFieldNames.ForTypes("_codec", members)));
+        Assert.Equal(name, Assert.Single(GeneratedFieldNames.ForTypes("_codec", members, hotReloadSafe: true)));
     }
 
     private static Task<CSharpCompilation> Compile(string source) => TestCompilationHelper.CreateCompilation(source);
