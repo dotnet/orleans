@@ -6,6 +6,7 @@ using System.Runtime;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Orleans.Runtime.ConsistentRing;
@@ -37,6 +38,7 @@ namespace Orleans.Runtime
         private readonly Watchdog platformWatchdog;
         private readonly TimeSpan waitForMessageToBeQueuedForOutbound;
         private readonly TimeSpan initTimeout;
+        private readonly TimeSpan rollbackTimeout;
         private readonly Lock lockable = new();
         [System.Diagnostics.CodeAnalysis.SuppressMessage("Reliability", "CA2213:Disposable fields should be disposed",
             Justification = "Has no timer or linked tokens to release, and a start may still observe it while the silo is disposed.")]
@@ -44,19 +46,21 @@ namespace Orleans.Runtime
         [System.Diagnostics.CodeAnalysis.SuppressMessage("Reliability", "CA2213:Disposable fields should be disposed",
             Justification = "Has no timer or linked tokens to release, and a stop may still observe it while the silo is disposed.")]
         private readonly CancellationTokenSource stopEscalation = new();
-        private Task? startTask;
+        private volatile SystemStatus systemStatus = SystemStatus.Creating;
+        private TaskCompletionSource? lifecycleStartCompleted;
         private readonly GrainFactory grainFactory;
         private readonly ISiloLifecycleSubject siloLifecycle;
         private readonly List<GrainService> grainServices = new List<GrainService>();
         private Task? grainServiceInit;
-        private bool grainServicesStarting;
+        private Task? grainServiceStart;
+        private bool grainServicesStopped;
         [System.Diagnostics.CodeAnalysis.SuppressMessage("Reliability", "CA2213:Disposable fields should be disposed",
             Justification = "The host service container owns this service and disposes it after silo shutdown.")]
         private readonly ILoggerFactory loggerFactory;
 
         internal IConsistentRingProvider RingProvider { get; }
 
-        internal SystemStatus SystemStatus { get; set; }
+        internal SystemStatus SystemStatus => this.systemStatus;
 
         internal IServiceProvider Services { get; }
 
@@ -78,7 +82,7 @@ namespace Orleans.Runtime
             Justification = "Should not Dispose of messageCenter in this method because it continues to run / exist after this point.")]
         public Silo(ILocalSiloDetails siloDetails, IServiceProvider services)
         {
-            SystemStatus = SystemStatus.Creating;
+            this.systemStatus = SystemStatus.Creating;
             Services = services;
             RingProvider = services.GetRequiredService<IConsistentRingProvider>();
             platformWatchdog = services.GetRequiredService<Watchdog>();
@@ -90,6 +94,8 @@ namespace Orleans.Runtime
             {
                 initTimeout = StandardExtensions.Max(TimeSpan.FromMinutes(10), clusterMembershipOptions.Value.MaxJoinAttemptTime);
             }
+
+            rollbackTimeout = services.GetService<IOptions<HostOptions>>()?.Value.ShutdownTimeout ?? TimeSpan.FromSeconds(30);
 
             var localEndpoint = this.siloDetails.SiloAddress.Endpoint;
 
@@ -132,7 +138,7 @@ namespace Orleans.Runtime
             messageCenter = Services.GetRequiredService<MessageCenter>();
             messageCenter.SniffIncomingMessage = runtimeClient.SniffIncomingMessage;
 
-            this.SystemStatus = SystemStatus.Created;
+            this.systemStatus = SystemStatus.Created;
 
             this.siloLifecycle = this.Services.GetRequiredService<ISiloLifecycleSubject>();
             // register all lifecycle participants
@@ -157,39 +163,59 @@ namespace Orleans.Runtime
         /// If the start fails or is cancelled, the lifecycle stages which had already started are stopped before this
         /// method rethrows, and <see cref="SiloTerminated"/> completes. A silo can only be started once.
         /// </remarks>
-        public Task StartAsync(CancellationToken cancellationToken)
+        public async Task StartAsync(CancellationToken cancellationToken)
         {
+            TaskCompletionSource startCompleted;
             lock (lockable)
             {
-                if (startTask is not null || !this.SystemStatus.Equals(SystemStatus.Created))
+                if (!this.systemStatus.Equals(SystemStatus.Created))
                 {
-                    throw new InvalidOperationException($"Calling Silo.Start() on a silo which is not in the {nameof(SystemStatus.Created)} state or has already been started. This silo is in the {this.SystemStatus} state.");
+                    throw new InvalidOperationException($"Calling Silo.Start() on a silo which is not in the {nameof(SystemStatus.Created)} state. This silo is in the {this.systemStatus} state.");
                 }
 
-                // Run on the thread pool so that the start never runs, or rolls back, while this lock is held.
-                // A start whose token is already cancelled does not run at all, as before.
-                return startTask = Task.Run(() => StartCoreAsync(cancellationToken), cancellationToken);
+                this.systemStatus = SystemStatus.Starting;
+                startCompleted = this.lifecycleStartCompleted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             }
+
+            // Run on the thread pool so that the start never runs, or rolls back, on the caller's context.
+            await Task.Run(() => StartCoreAsync(startCompleted, cancellationToken), CancellationToken.None).ConfigureAwait(false);
         }
 
-        private async Task StartCoreAsync(CancellationToken cancellationToken)
+        private async Task StartCoreAsync(TaskCompletionSource startCompleted, CancellationToken cancellationToken)
         {
-            // StopAsync cancels the start through stopRequested, so that a silo which is still starting can be stopped.
-            using var startCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, stopRequested.Token);
             try
             {
-                await this.siloLifecycle.OnStart(startCancellation.Token);
+                // StopAsync cancels the start through stopRequested, so that a silo which is still starting can be stopped.
+                using var startCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, stopRequested.Token);
+                try
+                {
+                    startCancellation.Token.ThrowIfCancellationRequested();
+                    await this.siloLifecycle.OnStart(startCancellation.Token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    // Signal lifecycle start completion before rollback so a concurrent StopAsync can proceed without deadlocking.
+                    startCompleted.TrySetResult();
+                }
             }
             catch (Exception exc)
             {
+                startCompleted.TrySetResult();
                 LogErrorSiloStart(logger, exc);
 
                 // Stop the stages which had already started (for example, the silo listener and the membership row),
-                // unless StopAsync was called during the start: it waits for the start to end and then stops the silo.
-                // The stop is graceful, but a later StopAsync or DisposeAsync whose token is cancelled hurries it through stopEscalation.
-                if (TryBeginStop(gracefully: true))
+                // unless StopAsync already claimed the stop; in that case wait for it to finish before rethrowing.
+                // The rollback is graceful up to rollbackTimeout, and a later StopAsync or DisposeAsync whose token
+                // is cancelled hurries it through stopEscalation.
+                if (TryBeginStop(gracefully: true, out _))
                 {
-                    await StopCoreAsync(gracefully: true, stopEscalation.Token);
+                    using var rollbackCancellation = CancellationTokenSource.CreateLinkedTokenSource(stopEscalation.Token);
+                    using var rollbackTimer = CreateRollbackTimer(rollbackCancellation);
+                    await StopCoreAsync(gracefully: true, rollbackCancellation.Token).ConfigureAwait(false);
+                }
+                else
+                {
+                    await this.SiloTerminated.ConfigureAwait(false);
                 }
 
                 throw;
@@ -198,14 +224,7 @@ namespace Orleans.Runtime
 
         private Task OnRuntimeInitializeStart(CancellationToken ct)
         {
-            lock (lockable)
-            {
-                if (!this.SystemStatus.Equals(SystemStatus.Created))
-                    throw new InvalidOperationException(string.Format("Calling Silo.Start() on a silo which is not in the Created state. This silo is in the {0} state.", this.SystemStatus));
-
-                this.SystemStatus = SystemStatus.Starting;
-            }
-
+            ct.ThrowIfCancellationRequested();
             LogInfoSiloStarting(logger);
             return Task.CompletedTask;
         }
@@ -257,12 +276,14 @@ namespace Orleans.Runtime
 
         private Task OnBecomeActiveStart(CancellationToken ct)
         {
+            ct.ThrowIfCancellationRequested();
+
             lock (lockable)
             {
                 // A stop requested during the start has already moved the silo past Starting; keep that status.
-                if (this.SystemStatus.Equals(SystemStatus.Starting))
+                if (this.systemStatus.Equals(SystemStatus.Starting))
                 {
-                    this.SystemStatus = SystemStatus.Running;
+                    this.systemStatus = SystemStatus.Running;
                 }
             }
 
@@ -271,7 +292,6 @@ namespace Orleans.Runtime
 
         private async Task OnActiveStart(CancellationToken ct)
         {
-            grainServicesStarting = true;
             foreach (var grainService in grainServices)
             {
                 await StartGrainService(grainService, ct);
@@ -289,16 +309,20 @@ namespace Orleans.Runtime
 
         private async Task RegisterGrainService(IGrainService service, CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
             var grainService = (GrainService)service;
             var activationDirectory = this.Services.GetRequiredService<ActivationDirectory>();
             activationDirectory.RecordNewTarget(grainService);
             grainServices.Add(grainService);
 
             // Kept so that a stop can wait for an Init whose wait timed out or was cancelled; Inits run one at a time.
-            var init = grainServiceInit = grainService.QueueTask(() => grainService.Init(Services));
+            var init = grainService.QueueTask(() => grainService.Init(Services));
+            grainServiceInit = init;
             try
             {
                 await init.WaitAsync(this.initTimeout, cancellationToken);
+                grainServiceInit = null;
             }
             catch (TimeoutException exception)
             {
@@ -311,11 +335,15 @@ namespace Orleans.Runtime
 
         private async Task StartGrainService(IGrainService service, CancellationToken cancellationToken)
         {
-            var grainService = (GrainService)service;
+            cancellationToken.ThrowIfCancellationRequested();
 
+            var grainService = (GrainService)service;
+            var start = grainService.QueueTask(grainService.Start);
+            grainServiceStart = start;
             try
             {
-                await grainService.QueueTask(grainService.Start).WaitAsync(this.initTimeout, cancellationToken);
+                await start.WaitAsync(this.initTimeout, cancellationToken);
+                grainServiceStart = null;
             }
             catch (TimeoutException exception)
             {
@@ -351,25 +379,39 @@ namespace Orleans.Runtime
         public async Task StopAsync(CancellationToken cancellationToken)
         {
             bool gracefully = !cancellationToken.IsCancellationRequested;
-            if (!TryBeginStop(gracefully))
+            if (!TryBeginStop(gracefully, out var pendingStart))
             {
+                if (this.SiloTerminated.IsCompleted)
+                {
+                    return;
+                }
+
                 LogDebugSiloStopInProgress(logger);
 
-                // A caller whose token is cancelled hurries the stop in progress, for example the rollback of a failed start.
-                using var escalation = cancellationToken.UnsafeRegister(static state => ((CancellationTokenSource)state!).Cancel(), stopEscalation);
-                await this.SiloTerminated.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    await this.SiloTerminated.WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    // A caller whose token is cancelled hurries the stop in progress, for example the rollback of a failed start.
+                    CancelWithoutThrowing(stopEscalation);
+                    throw;
+                }
+
                 return;
             }
 
-            Task? pendingStart;
-            lock (lockable)
+            if (pendingStart is null)
             {
-                pendingStart = startTask;
+                // The silo was never started, so no lifecycle stages ran.
+                CompleteTermination();
+                return;
             }
 
             try
             {
-                if (pendingStart is { IsCompleted: false })
+                if (!pendingStart.IsCompleted)
                 {
                     // Stopping the stages while they are still starting would race with their start, so cancel the start
                     // and wait for it to end first. It does not roll back by itself, since this stop has begun.
@@ -381,10 +423,7 @@ namespace Orleans.Runtime
             {
                 // This caller owns the stop, so it must run even if a cancellation callback registered by a start
                 // participant throws; the callback's exception propagates once the silo has terminated.
-                if (pendingStart is not null)
-                {
-                    await pendingStart.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-                }
+                await pendingStart.ConfigureAwait(false);
 
                 using var stopCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, stopEscalation.Token);
                 await StopCoreAsync(gracefully, stopCancellation.Token).ConfigureAwait(false);
@@ -394,21 +433,70 @@ namespace Orleans.Runtime
         /// <summary>
         /// Moves the silo to <see cref="SystemStatus.ShuttingDown"/> or <see cref="SystemStatus.Stopping"/>, unless a stop has already begun.
         /// </summary>
-        /// <returns><see langword="true"/> if the caller owns the stop and must run <see cref="StopCoreAsync"/>.</returns>
-        private bool TryBeginStop(bool gracefully)
+        /// <returns><see langword="true"/> if the caller owns the stop and must complete shutdown.</returns>
+        private bool TryBeginStop(bool gracefully, out Task? pendingStart)
         {
             lock (lockable)
             {
-                if (this.SystemStatus.Equals(SystemStatus.Stopping) ||
-                    this.SystemStatus.Equals(SystemStatus.ShuttingDown) ||
-                    this.SystemStatus.Equals(SystemStatus.Terminated))
+                if (this.systemStatus.Equals(SystemStatus.Stopping) ||
+                    this.systemStatus.Equals(SystemStatus.ShuttingDown) ||
+                    this.systemStatus.Equals(SystemStatus.Terminated))
                 {
+                    pendingStart = null;
                     return false;
                 }
 
-                this.SystemStatus = gracefully ? SystemStatus.ShuttingDown : SystemStatus.Stopping;
+                this.systemStatus = gracefully ? SystemStatus.ShuttingDown : SystemStatus.Stopping;
+                pendingStart = this.lifecycleStartCompleted?.Task;
                 return true;
             }
+        }
+
+        private Timer? CreateRollbackTimer(CancellationTokenSource rollbackCancellation)
+        {
+            if (rollbackTimeout == Timeout.InfiniteTimeSpan
+                || rollbackTimeout < TimeSpan.Zero
+                || (long)rollbackTimeout.TotalMilliseconds > uint.MaxValue - 1)
+            {
+                return null;
+            }
+
+            return new Timer(
+                static state =>
+                {
+                    var (silo, cts) = ((Silo, CancellationTokenSource))state!;
+                    silo.CancelWithoutThrowing(cts);
+                },
+                (this, rollbackCancellation),
+                rollbackTimeout,
+                Timeout.InfiniteTimeSpan);
+        }
+
+        private void CancelWithoutThrowing(CancellationTokenSource cts)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // The rollback completed and disposed its token source as the timeout callback fired.
+            }
+            catch (Exception exc)
+            {
+                LogErrorCancellingStop(logger, exc);
+            }
+        }
+
+        private void CompleteTermination()
+        {
+            lock (lockable)
+            {
+                this.systemStatus = SystemStatus.Terminated;
+            }
+
+            // Signal to all awaiters that the silo has terminated (continuations run asynchronously).
+            this.siloTerminatedTask.TrySetResult(0);
         }
 
         private async Task StopCoreAsync(bool gracefully, CancellationToken cancellationToken)
@@ -429,7 +517,7 @@ namespace Orleans.Runtime
             finally
             {
                 // log final status
-                if (gracefully)
+                if (gracefully && !cancellationToken.IsCancellationRequested)
                 {
                     LogSiloShutDown(logger, LogLevel.Debug, "graceful");
                 }
@@ -438,41 +526,91 @@ namespace Orleans.Runtime
                     LogSiloShutDown(logger, LogLevel.Warning, "non-graceful");
                 }
 
-                // The RuntimeInitialize stage sets Terminated when it stops; a silo stopped before that stage started does not reach it.
-                this.SystemStatus = SystemStatus.Terminated;
-
-                // signal to all awaiters that the silo has terminated.
-                await Task.Run(() => this.siloTerminatedTask.TrySetResult(0)).ConfigureAwait(false);
+                CompleteTermination();
             }
         }
 
         private async Task OnRuntimeGrainServicesStop(CancellationToken ct)
         {
-            // The Active stage stops the grain services once it has started. A start which ended before that stage
-            // leaves them to this stage, and an Init whose wait was cancelled or timed out may still be running: stop the
-            // services, so that the Init can observe the stop through the service's stopped token, and wait for it.
-            // Like the Active stage, a non-graceful stop skips this.
-            if (grainServicesStarting || ct.IsCancellationRequested)
-                return;
+            this.platformWatchdog.Stop();
 
-            foreach (var grainService in grainServices)
+            // The Active stage stops the grain services once it runs. If startup ended before Active (or Active failed
+            // before stopping them), stop the registered grain services here and wait for any in-flight Init.
+            if (grainServicesStopped)
             {
+                return;
+            }
+
+            grainServicesStopped = true;
+            var pendingInit = grainServiceInit;
+            grainServiceInit = null;
+            await StopGrainServicesAsync(pendingInit, rethrowOnError: false, signalOnCancellation: true, ct).ConfigureAwait(false);
+        }
+
+        private async Task StopGrainServicesAsync(Task? pendingTask, bool rethrowOnError, bool signalOnCancellation, CancellationToken ct)
+        {
+            for (var i = 0; i < grainServices.Count; i++)
+            {
+                var grainService = grainServices[i];
+                if (ct.IsCancellationRequested)
+                {
+                    if (signalOnCancellation)
+                    {
+                        for (; i < grainServices.Count; i++)
+                        {
+                            _ = StopGrainServiceWithoutWaitingAsync(grainServices[i]);
+                        }
+                    }
+
+                    return;
+                }
+
                 try
                 {
                     await grainService.QueueTask(grainService.Stop).WaitAsync(ct);
                 }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    if (signalOnCancellation)
+                    {
+                        for (var j = i + 1; j < grainServices.Count; j++)
+                        {
+                            _ = StopGrainServiceWithoutWaitingAsync(grainServices[j]);
+                        }
+                    }
+
+                    return;
+                }
                 catch (Exception exception)
                 {
                     LogErrorStoppingGrainService(logger, grainService, exception);
+                    if (rethrowOnError)
+                    {
+                        throw;
+                    }
+
                     continue;
                 }
 
                 LogDebugGrainServiceStopped(logger, grainService.GetType().FullName!, grainService.GetGrainId());
             }
 
-            if (grainServiceInit is { } init)
+            if (pendingTask is not null && !ct.IsCancellationRequested)
             {
-                await init.WaitAsync(ct).SuppressThrowing();
+                await pendingTask.WaitAsync(ct).SuppressThrowing();
+            }
+        }
+
+        private async Task StopGrainServiceWithoutWaitingAsync(GrainService grainService)
+        {
+            try
+            {
+                await grainService.QueueTask(grainService.Stop).ConfigureAwait(false);
+                LogDebugGrainServiceStopped(logger, grainService.GetType().FullName!, grainService.GetGrainId());
+            }
+            catch (Exception exception)
+            {
+                LogErrorStoppingGrainService(logger, grainService, exception);
             }
         }
 
@@ -494,8 +632,6 @@ namespace Orleans.Runtime
             {
                 LogErrorStoppingMessageCenter(logger, exception);
             }
-
-            SystemStatus = SystemStatus.Terminated;
         }
 
         private async Task OnBecomeActiveStop(CancellationToken ct)
@@ -533,10 +669,7 @@ namespace Orleans.Runtime
 
         private async Task OnActiveStop(CancellationToken ct)
         {
-            if (ct.IsCancellationRequested)
-                return;
-
-            if (this.messageCenter.Gateway != null)
+            if (!ct.IsCancellationRequested && this.messageCenter.Gateway != null)
             {
                 try
                 {
@@ -552,25 +685,15 @@ namespace Orleans.Runtime
                 }
             }
 
-            foreach (var grainService in grainServices)
+            var pendingStart = grainServiceStart;
+            grainServiceStart = null;
+            grainServicesStopped = true;
+            if (ct.IsCancellationRequested && pendingStart is null)
             {
-                try
-                {
-                    await grainService
-                        .QueueTask(grainService.Stop)
-                        .WaitAsync(ct);
-                }
-                catch (Exception exception)
-                {
-                    LogErrorStoppingGrainService(logger, grainService, exception);
-                    if (!ct.IsCancellationRequested)
-                    {
-                        throw;
-                    }
-                }
-
-                LogDebugGrainServiceStopped(logger, grainService.GetType().FullName!, grainService.GetGrainId());
+                return;
             }
+
+            await StopGrainServicesAsync(pendingStart, rethrowOnError: true, signalOnCancellation: pendingStart is not null, ct).ConfigureAwait(false);
         }
 
         /// <inheritdoc/>
@@ -601,11 +724,17 @@ namespace Orleans.Runtime
         }
 
         /// <inheritdoc/>
-        public ValueTask DisposeAsync() => new(StopForDisposalAsync());
+        public ValueTask DisposeAsync() =>
+            this.SiloTerminated.IsCompleted ? ValueTask.CompletedTask : new(StopForDisposalAsync());
 
         /// <inheritdoc/>
         public void Dispose()
         {
+            if (this.SiloTerminated.IsCompleted)
+            {
+                return;
+            }
+
 #pragma warning disable RS0030 // IDisposable requires synchronously completing silo shutdown.
             StopForDisposalAsync().Wait();
 #pragma warning restore RS0030
@@ -617,13 +746,10 @@ namespace Orleans.Runtime
         /// </summary>
         private async Task StopForDisposalAsync()
         {
-            using var cts = new CancellationTokenSource();
-            cts.Cancel();
-
             // The cancelled token makes the stop non-graceful and hurries a stop which is already in progress. When
             // another caller owns that stop, StopAsync stops waiting for it as soon as the token is cancelled, so wait
             // for termination here: the services must not be released while the stop is still using them.
-            await StopAsync(cts.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            await StopAsync(new CancellationToken(canceled: true)).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             await this.SiloTerminated.ConfigureAwait(false);
         }
 
@@ -744,6 +870,12 @@ namespace Orleans.Runtime
             Message = "Grain Service {GrainServiceType} started successfully."
         )]
         private static partial void LogInfoGrainServiceStarted(ILogger logger, string grainServiceType);
+
+        [LoggerMessage(
+            Level = LogLevel.Error,
+            Message = "Error escalating silo shutdown cancellation."
+        )]
+        private static partial void LogErrorCancellingStop(ILogger logger, Exception exception);
 
         [LoggerMessage(
             Level = LogLevel.Debug,
