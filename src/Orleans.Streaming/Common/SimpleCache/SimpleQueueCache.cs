@@ -39,7 +39,7 @@ namespace Orleans.Providers.Streams.Common
     /// <summary>
     /// A queue cache that keeps items in memory.
     /// </summary>
-    public partial class SimpleQueueCache : IQueueCache
+    public partial class SimpleQueueCache : IQueueCache, IQueueCacheRegistrationPinning
     {
         private readonly LinkedList<SimpleQueueCacheItem> cachedMessages;
         private readonly int maxCacheSize;
@@ -180,6 +180,20 @@ namespace Orleans.Providers.Streams.Common
             {
                 cursor?.Dispose();
             }
+        }
+
+        QueueCacheCursorResult<IDisposable> IQueueCacheRegistrationPinning.TryAcquireRegistrationPin(
+            StreamId streamId,
+            StreamSequenceToken token)
+        {
+            var result = ((IQueueCache)this).TryGetCacheCursor(streamId, token);
+            return result.Kind switch
+            {
+                QueueCacheCursorResultKind.Success => QueueCacheCursorResult<IDisposable>.FromCursor(result.Cursor!),
+                QueueCacheCursorResultKind.CacheMiss => QueueCacheCursorResult<IDisposable>.FromCacheMiss(result.CacheMiss!.Value),
+                QueueCacheCursorResultKind.NotSupported => QueueCacheCursorResult<IDisposable>.NotSupported,
+                _ => throw new InvalidOperationException("The cursor result is not initialized."),
+            };
         }
 
         QueueCacheCursorResult<IQueueCacheCursor> IQueueCache.TryGetCacheCursor(
