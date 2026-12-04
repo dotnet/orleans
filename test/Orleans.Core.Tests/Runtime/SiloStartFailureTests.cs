@@ -7,6 +7,7 @@ using Microsoft.Extensions.Logging;
 using Orleans;
 using Orleans.Hosting;
 using Orleans.Runtime;
+using Orleans.Runtime.ConsistentRing;
 using Orleans.Runtime.MembershipService;
 using Orleans.Services;
 using Orleans.TestingHost;
@@ -229,44 +230,38 @@ public class SiloStartFailureTests
     public async Task StopDuringBecomeActive_DoesNotRevertStatusToRunning()
     {
         var cancellationToken = TestContext.Current.CancellationToken;
-        var enteredBecomeActive = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var releaseBecomeActive = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var recorder = new RecordingParticipant(ServiceLifecycleStage.ApplicationServices);
+        var startCleanup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var participant = new StartParticipant(blockUntilCancelled: true, startCleanup: startCleanup.Task);
         using var portAllocator = new TestClusterPortAllocator();
         var (siloPort, gatewayPort) = portAllocator.AllocateConsecutivePortPairs(1);
-        using var host = BuildHost(
-            siloPort,
-            gatewayPort,
-            silo => silo.ConfigureServices(services =>
-            {
-                services.AddSingleton<ILifecycleParticipant<ISiloLifecycle>>(recorder);
-                services.AddSingleton<ILifecycleParticipant<ISiloLifecycle>>(new DelegateParticipant(
-                    ServiceLifecycleStage.BecomeActive,
-                    async _ =>
-                    {
-                        enteredBecomeActive.TrySetResult();
-                        await releaseBecomeActive.Task;
-                    }));
-            }));
+        using var host = BuildHost(participant, siloPort, gatewayPort);
         var silo = host.Services.GetRequiredService<Silo>();
 
         var start = host.StartAsync(cancellationToken);
         Task stop = Task.CompletedTask;
         try
         {
-            await enteredBecomeActive.Task.WaitAsync(TestTimeout, cancellationToken);
+            await participant.Blocked.WaitAsync(TestTimeout, cancellationToken);
             stop = host.StopAsync(cancellationToken);
+            await participant.StartCancelled.WaitAsync(TestTimeout, cancellationToken);
+            Assert.Equal(SystemStatus.ShuttingDown, silo.SystemStatus);
+
+            // Simulate Silo.OnBecomeActiveStart reaching its status transition after StopAsync claimed ShuttingDown.
+            await silo.OnBecomeActiveStart(CancellationToken.None);
+            Assert.Equal(SystemStatus.ShuttingDown, silo.SystemStatus);
+
+            await Assert.ThrowsAsync<OperationCanceledException>(() => silo.OnBecomeActiveStart(new CancellationToken(canceled: true)));
             Assert.Equal(SystemStatus.ShuttingDown, silo.SystemStatus);
         }
         finally
         {
-            releaseBecomeActive.TrySetResult();
+            startCleanup.TrySetResult();
         }
 
         await stop.WaitAsync(TestTimeout, cancellationToken);
-        await start.WaitAsync(TestTimeout, cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => start).WaitAsync(TestTimeout, cancellationToken);
 
-        Assert.Equal(1, recorder.StopCount);
+        Assert.Equal(1, participant.StopCount);
         Assert.True(silo.SiloTerminated.IsCompletedSuccessfully);
         Assert.Equal(SystemStatus.Terminated, silo.SystemStatus);
         AssertPortsNotListening(siloPort, gatewayPort);
@@ -552,6 +547,7 @@ public class SiloStartFailureTests
                 .AddGrainService<BlockedStartGrainService>()
                 .ConfigureServices(services => services.AddSingleton(startProbe)));
         var silo = host.Services.GetRequiredService<Silo>();
+        var ringProvider = host.Services.GetRequiredService<IConsistentRingProvider>();
 
         var start = host.StartAsync(cancellationToken);
         await startProbe.Blocked.Task.WaitAsync(TestTimeout, cancellationToken);
@@ -565,8 +561,53 @@ public class SiloStartFailureTests
             await host.StopAsync(cancellationToken).WaitAsync(TestTimeout, cancellationToken);
         }
 
-        await startProbe.Ended.Task.WaitAsync(TestTimeout, cancellationToken);
+        await startProbe.Stopped.Task.WaitAsync(TestTimeout, cancellationToken);
+        var service = Assert.Single(host.Services.GetServices<IGrainService>().OfType<BlockedStartGrainService>());
+
+        Assert.True(startProbe.Ended.Task.IsCompletedSuccessfully);
         Assert.Equal(1, startProbe.StopCount);
+        Assert.True(service.IsStopped);
+        Assert.False(ringProvider.UnSubscribeFromRangeChangeEvents(service));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => start).WaitAsync(TestTimeout, cancellationToken);
+        Assert.True(silo.SiloTerminated.IsCompletedSuccessfully);
+        Assert.Equal(SystemStatus.Terminated, silo.SystemStatus);
+        AssertPortsNotListening(siloPort, gatewayPort);
+    }
+
+    [Fact]
+    public async Task StopDuringGrainServiceStart_WhenEarlierServiceStopThrows_StillStopsAndSettlesInterruptedService()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        using var portAllocator = new TestClusterPortAllocator();
+        var (siloPort, gatewayPort) = portAllocator.AllocateConsecutivePortPairs(1);
+        var throwingProbe = new ThrowingStopProbe();
+        var startProbe = new GrainServiceProbe(useCleanupBarrier: false);
+        using var host = BuildHost(
+            siloPort,
+            gatewayPort,
+            silo => silo
+                .AddGrainService<ThrowingStopGrainService>()
+                .AddGrainService<BlockedStartGrainService>()
+                .ConfigureServices(services =>
+                {
+                    services.AddSingleton(throwingProbe);
+                    services.AddSingleton(startProbe);
+                }));
+        var silo = host.Services.GetRequiredService<Silo>();
+        var ringProvider = host.Services.GetRequiredService<IConsistentRingProvider>();
+
+        var start = host.StartAsync(cancellationToken);
+        await startProbe.Blocked.Task.WaitAsync(TestTimeout, cancellationToken);
+
+        await host.StopAsync(cancellationToken).WaitAsync(TestTimeout, cancellationToken);
+
+        var blockedService = Assert.Single(host.Services.GetServices<IGrainService>().OfType<BlockedStartGrainService>());
+        Assert.Equal(1, throwingProbe.StopCount);
+        Assert.True(startProbe.Ended.Task.IsCompletedSuccessfully);
+        Assert.True(startProbe.Stopped.Task.IsCompletedSuccessfully);
+        Assert.Equal(1, startProbe.StopCount);
+        Assert.True(blockedService.IsStopped);
+        Assert.False(ringProvider.UnSubscribeFromRangeChangeEvents(blockedService));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => start).WaitAsync(TestTimeout, cancellationToken);
         Assert.True(silo.SiloTerminated.IsCompletedSuccessfully);
         Assert.Equal(SystemStatus.Terminated, silo.SystemStatus);
@@ -678,6 +719,19 @@ public class SiloStartFailureTests
     {
     }
 
+    public interface IThrowingStopGrainService : IGrainService
+    {
+    }
+
+    public sealed class ThrowingStopProbe
+    {
+        private int _stopCount;
+
+        public int StopCount => Volatile.Read(ref _stopCount);
+
+        public void RecordStop() => Interlocked.Increment(ref _stopCount);
+    }
+
     public sealed class GrainServiceProbe(bool useCleanupBarrier)
     {
         private int _stopCount;
@@ -690,11 +744,24 @@ public class SiloStartFailureTests
 
         public TaskCompletionSource Ended { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+        public TaskCompletionSource Stopped { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
         public bool UseCleanupBarrier { get; } = useCleanupBarrier;
 
         public int StopCount => Volatile.Read(ref _stopCount);
 
         public void RecordStop() => Interlocked.Increment(ref _stopCount);
+    }
+
+    /// <summary>A grain service whose <see cref="GrainService.Stop"/> always throws.</summary>
+    public sealed class ThrowingStopGrainService(GrainId id, Silo silo, ILoggerFactory loggerFactory, ThrowingStopProbe probe)
+        : GrainService(id, silo, loggerFactory), IThrowingStopGrainService
+    {
+        public override Task Stop()
+        {
+            probe.RecordStop();
+            throw new InvalidOperationException("Earlier grain service stop failed.");
+        }
     }
 
     /// <summary>A grain service whose <see cref="GrainService.Init"/> runs until the service is stopped.</summary>
@@ -714,10 +781,11 @@ public class SiloStartFailureTests
             probe.Ended.TrySetResult();
         }
 
-        public override Task Stop()
+        public override async Task Stop()
         {
             probe.RecordStop();
-            return base.Stop();
+            await base.Stop();
+            probe.Stopped.TrySetResult();
         }
     }
 
@@ -725,6 +793,8 @@ public class SiloStartFailureTests
     public sealed class BlockedStartGrainService(GrainId id, Silo silo, ILoggerFactory loggerFactory, GrainServiceProbe probe)
         : GrainService(id, silo, loggerFactory), IBlockedStartGrainService
     {
+        public bool IsStopped => Status == GrainServiceStatus.Stopped;
+
         public override async Task Start()
         {
             probe.Blocked.TrySetResult();
@@ -733,10 +803,11 @@ public class SiloStartFailureTests
             await base.Start();
         }
 
-        public override Task Stop()
+        public override async Task Stop()
         {
             probe.RecordStop();
-            return base.Stop();
+            await base.Stop();
+            probe.Stopped.TrySetResult();
         }
     }
 
@@ -763,12 +834,6 @@ public class SiloStartFailureTests
                     Interlocked.Increment(ref _stopCount);
                     return Task.CompletedTask;
                 });
-    }
-
-    private sealed class DelegateParticipant(int stage, Func<CancellationToken, Task> onStart) : ILifecycleParticipant<ISiloLifecycle>
-    {
-        public void Participate(ISiloLifecycle lifecycle) =>
-            lifecycle.Subscribe(nameof(DelegateParticipant), stage, onStart);
     }
 
     /// <summary>
