@@ -611,10 +611,12 @@ namespace Orleans.Runtime
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
-                    if (signalOnCancellation)
-                    {
-                        StartGrainServicesCleanupWithoutWaiting(pending: null, startIndex: i + 1, inFlightStop: (grainService, stopTask));
-                    }
+                    // Always retain the already-started Stop() for disposal to drain; only start remaining services
+                    // when cancellation signalling is requested.
+                    StartGrainServicesCleanupWithoutWaiting(
+                        pending: null,
+                        startIndex: signalOnCancellation ? i + 1 : grainServices.Count,
+                        inFlightStop: (grainService, stopTask));
 
                     return;
                 }
@@ -684,7 +686,9 @@ namespace Orleans.Runtime
                 }
             }
 
-            Volatile.Write(ref pendingGrainServiceCleanup, Task.WhenAll(tasks));
+            Volatile.Write(
+                ref pendingGrainServiceCleanup,
+                tasks.Count == 1 ? tasks[0] : Task.WhenAll(tasks));
         }
 
         private async Task ObserveInFlightGrainServiceStopAsync(GrainService grainService, Task stopTask)

@@ -714,6 +714,71 @@ public class SiloStartFailureTests
     }
 
     [Fact]
+    public async Task FailedStartAfterActive_HurriedDuringGrainServiceStop_DrainsInFlightStopOnDisposeWithoutStoppingLaterServices()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var participant = new StartParticipant(blockUntilCancelled: false, stage: ServiceLifecycleStage.Active + 1);
+        var blockingStopProbe = new GrainServiceProbe(useCleanupBarrier: true);
+        var secondServiceProbe = new CountingStopProbe();
+        using var portAllocator = new TestClusterPortAllocator();
+        var (siloPort, gatewayPort) = portAllocator.AllocateConsecutivePortPairs(1);
+        using var host = BuildHost(
+            siloPort,
+            gatewayPort,
+            silo => silo
+                .AddGrainService<BlockingStopGrainService>()
+                .AddGrainService<CountingStopGrainService>()
+                .ConfigureServices(services =>
+                {
+                    services.AddSingleton<ILifecycleParticipant<ISiloLifecycle>>(participant);
+                    services.AddSingleton(blockingStopProbe);
+                    services.AddSingleton(secondServiceProbe);
+                }));
+        var silo = host.Services.GetRequiredService<Silo>();
+
+        var start = host.StartAsync(cancellationToken);
+        Task? dispose = null;
+        try
+        {
+            // Startup completes Active (so pendingGrainServiceStart is null) and fails at Active + 1,
+            // entering OnActiveStop with signalOnCancellation: false and blocking inside the first service's Stop().
+            await blockingStopProbe.StopObserved.Task.WaitAsync(TestTimeout, cancellationToken);
+
+            // Hurry the rollback so OnActiveStop's wait on the in-flight Stop() is cancelled.
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => silo.StopAsync(new CancellationToken(canceled: true))).WaitAsync(TestTimeout, cancellationToken);
+
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => start).WaitAsync(TestTimeout, cancellationToken);
+            Assert.Same(participant.Failure, exception);
+            Assert.True(silo.SiloTerminated.IsCompletedSuccessfully);
+            Assert.Equal(0, secondServiceProbe.StopCount);
+            Assert.False(blockingStopProbe.Stopped.Task.IsCompleted);
+
+            // Even though SiloTerminated has completed, disposal must drain the already-running Stop()
+            // without starting shutdown of additional services.
+            dispose = silo.DisposeAsync().AsTask();
+            Assert.False(dispose.IsCompleted);
+
+            blockingStopProbe.CleanupBarrier.TrySetResult();
+            await dispose.WaitAsync(TestTimeout, cancellationToken);
+        }
+        finally
+        {
+            blockingStopProbe.CleanupBarrier.TrySetResult();
+            if (dispose is not null)
+            {
+                await dispose.WaitAsync(TestTimeout, cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
+            }
+        }
+
+        Assert.True(blockingStopProbe.Stopped.Task.IsCompletedSuccessfully);
+        Assert.Equal(1, blockingStopProbe.StopCount);
+        Assert.Equal(0, secondServiceProbe.StopCount);
+        Assert.True(silo.DisposeAsync().IsCompletedSuccessfully);
+        Assert.Equal(SystemStatus.Terminated, silo.SystemStatus);
+        AssertPortsNotListening(siloPort, gatewayPort);
+    }
+
+    [Fact]
     public async Task StopDuringStart_WithAThrowingCancellationCallback_StillStopsTheStartedStages()
     {
         var cancellationToken = TestContext.Current.CancellationToken;
@@ -822,7 +887,24 @@ public class SiloStartFailureTests
     {
     }
 
+    public interface IBlockingStopGrainService : IGrainService
+    {
+    }
+
+    public interface ICountingStopGrainService : IGrainService
+    {
+    }
+
     public sealed class ThrowingStopProbe
+    {
+        private int _stopCount;
+
+        public int StopCount => Volatile.Read(ref _stopCount);
+
+        public void RecordStop() => Interlocked.Increment(ref _stopCount);
+    }
+
+    public sealed class CountingStopProbe
     {
         private int _stopCount;
 
@@ -860,6 +942,31 @@ public class SiloStartFailureTests
         {
             probe.RecordStop();
             throw new InvalidOperationException("Earlier grain service stop failed.");
+        }
+    }
+
+    /// <summary>A grain service whose <see cref="GrainService.Stop"/> waits on a cleanup barrier.</summary>
+    public sealed class BlockingStopGrainService(GrainId id, Silo silo, ILoggerFactory loggerFactory, GrainServiceProbe probe)
+        : GrainService(id, silo, loggerFactory), IBlockingStopGrainService
+    {
+        public override async Task Stop()
+        {
+            probe.RecordStop();
+            probe.StopObserved.TrySetResult();
+            await probe.CleanupBarrier.Task.ConfigureAwait(ConfigureAwaitOptions.ContinueOnCapturedContext);
+            await base.Stop();
+            probe.Stopped.TrySetResult();
+        }
+    }
+
+    /// <summary>A grain service that records how many times <see cref="GrainService.Stop"/> was called.</summary>
+    public sealed class CountingStopGrainService(GrainId id, Silo silo, ILoggerFactory loggerFactory, CountingStopProbe probe)
+        : GrainService(id, silo, loggerFactory), ICountingStopGrainService
+    {
+        public override Task Stop()
+        {
+            probe.RecordStop();
+            return base.Stop();
         }
     }
 
