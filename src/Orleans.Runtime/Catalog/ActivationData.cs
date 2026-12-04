@@ -2038,7 +2038,7 @@ internal sealed partial class ActivationData :
         var metrics = CatalogInstruments.ActivationMetricTracker.Start(_shared.CatalogInstruments, IsUsingGrainDirectory, _shared.GrainTypeMetricName);
         var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         cts.CancelAfter(_shared.InternalRuntime.CollectionOptions.Value.ActivationTimeout);
-
+        ActivationTimeoutEvents.EmitScheduled(this, cancellationToken, cts, _shared.Logger);
         ScheduleOperation(new Command.Activate(requestContext, cts, metrics));
     }
 
