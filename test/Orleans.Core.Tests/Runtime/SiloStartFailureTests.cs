@@ -5,6 +5,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Orleans;
+using Orleans.Configuration;
 using Orleans.Hosting;
 using Orleans.Runtime;
 using Orleans.Runtime.ConsistentRing;
@@ -754,6 +755,57 @@ public class SiloStartFailureTests
     }
 
     [Fact]
+    public async Task StopDuringGrainServiceStart_WhenGatewayNotificationFails_FallbackSettlesStartupBeforeStopping()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        using var portAllocator = new TestClusterPortAllocator();
+        var (siloPort, gatewayPort) = portAllocator.AllocateConsecutivePortPairs(1);
+        var startProbe = new GrainServiceProbe(useCleanupBarrier: true);
+        using var host = BuildHost(
+            siloPort,
+            gatewayPort,
+            silo => silo
+                .Configure<SiloMessagingOptions>(o => o.ClientGatewayShutdownNotificationTimeout = TimeSpan.FromMilliseconds(-2))
+                .AddGrainService<BlockedStartGrainService>()
+                .ConfigureServices(services => services.AddSingleton(startProbe)));
+        var silo = host.Services.GetRequiredService<Silo>();
+        var ringProvider = host.Services.GetRequiredService<IConsistentRingProvider>();
+
+        var start = host.StartAsync(cancellationToken);
+        Task stop = Task.CompletedTask;
+        try
+        {
+            await startProbe.Blocked.Task.WaitAsync(TestTimeout, cancellationToken);
+
+            // Gateway.SendStopSendMessages throws before OnActiveStop reaches grain-service cleanup;
+            // OnRuntimeGrainServicesStop must still settle the interrupted Start before calling Stop().
+            stop = host.StopAsync(cancellationToken);
+            await startProbe.StopObserved.Task.WaitAsync(TestTimeout, cancellationToken);
+
+            Assert.False(stop.IsCompleted);
+            Assert.False(silo.SiloTerminated.IsCompleted);
+            Assert.Equal(0, startProbe.StopCount);
+        }
+        finally
+        {
+            startProbe.CleanupBarrier.TrySetResult();
+        }
+
+        await stop.WaitAsync(TestTimeout, cancellationToken);
+
+        var service = Assert.Single(host.Services.GetServices<IGrainService>().OfType<BlockedStartGrainService>());
+        Assert.True(startProbe.Ended.Task.IsCompletedSuccessfully);
+        Assert.True(startProbe.Stopped.Task.IsCompletedSuccessfully);
+        Assert.Equal(1, startProbe.StopCount);
+        Assert.True(service.IsStopped);
+        Assert.False(ringProvider.UnSubscribeFromRangeChangeEvents(service));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => start).WaitAsync(TestTimeout, cancellationToken);
+        Assert.True(silo.SiloTerminated.IsCompletedSuccessfully);
+        Assert.Equal(SystemStatus.Terminated, silo.SystemStatus);
+        AssertPortsNotListening(siloPort, gatewayPort);
+    }
+
+    [Fact]
     public async Task FailedStartAfterActive_HurriedDuringGrainServiceStop_DrainsInFlightStopOnDisposeWithoutStoppingLaterServices()
     {
         var cancellationToken = TestContext.Current.CancellationToken;
@@ -1045,6 +1097,12 @@ public class SiloStartFailureTests
         {
             probe.Blocked.TrySetResult();
             await Task.Delay(Timeout.InfiniteTimeSpan, StoppedCancellationTokenSource.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
+            probe.StopObserved.TrySetResult();
+            if (probe.UseCleanupBarrier)
+            {
+                await probe.CleanupBarrier.Task.ConfigureAwait(ConfigureAwaitOptions.ContinueOnCapturedContext);
+            }
+
             probe.Ended.TrySetResult();
             await base.Start();
         }

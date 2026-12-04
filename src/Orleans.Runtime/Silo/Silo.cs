@@ -52,8 +52,7 @@ namespace Orleans.Runtime
         private readonly GrainFactory grainFactory;
         private readonly ISiloLifecycleSubject siloLifecycle;
         private readonly List<GrainService> grainServices = new List<GrainService>();
-        private (GrainService Service, Task Task)? pendingGrainServiceInit;
-        private (GrainService Service, Task Task)? pendingGrainServiceStart;
+        private (GrainService Service, Task Task)? pendingGrainServiceStartup;
         private Task? pendingGrainServiceCleanup;
         private bool grainServicesStopped;
         [System.Diagnostics.CodeAnalysis.SuppressMessage("Reliability", "CA2213:Disposable fields should be disposed",
@@ -321,14 +320,14 @@ namespace Orleans.Runtime
             activationDirectory.RecordNewTarget(grainService);
             grainServices.Add(grainService);
 
-            // Kept so that a stop can signal cancellation and let an Init whose wait timed out or was cancelled
-            // settle before finalizing Stop; Inits run one at a time.
+            // Kept so that a stop can signal cancellation and let an Init or Start whose wait timed out or was cancelled
+            // settle before finalizing Stop; Init and Start run one at a time and never overlap.
             var init = grainService.QueueTask(() => grainService.Init(Services));
-            pendingGrainServiceInit = (grainService, init);
+            pendingGrainServiceStartup = (grainService, init);
             try
             {
                 await init.WaitAsync(this.initTimeout, cancellationToken);
-                pendingGrainServiceInit = null;
+                pendingGrainServiceStartup = null;
             }
             catch (TimeoutException exception)
             {
@@ -345,11 +344,11 @@ namespace Orleans.Runtime
 
             var grainService = (GrainService)service;
             var start = grainService.QueueTask(grainService.Start);
-            pendingGrainServiceStart = (grainService, start);
+            pendingGrainServiceStartup = (grainService, start);
             try
             {
                 await start.WaitAsync(this.initTimeout, cancellationToken);
-                pendingGrainServiceStart = null;
+                pendingGrainServiceStartup = null;
             }
             catch (TimeoutException exception)
             {
@@ -541,16 +540,16 @@ namespace Orleans.Runtime
             this.platformWatchdog.Stop();
 
             // The Active stage stops the grain services once it runs. If startup ended before Active (or Active failed
-            // before stopping them), stop the registered grain services here and wait for any in-flight Init.
+            // before stopping them), stop the registered grain services here and settle any in-flight Init or Start.
             if (grainServicesStopped)
             {
                 return;
             }
 
             grainServicesStopped = true;
-            var pendingInit = pendingGrainServiceInit;
-            pendingGrainServiceInit = null;
-            await StopGrainServicesAsync(pendingInit, rethrowOnError: false, signalOnCancellation: true, ct).ConfigureAwait(false);
+            var pendingStartup = pendingGrainServiceStartup;
+            pendingGrainServiceStartup = null;
+            await StopGrainServicesAsync(pendingStartup, rethrowOnError: false, signalOnCancellation: true, ct).ConfigureAwait(false);
         }
 
         private async Task StopGrainServicesAsync(
@@ -806,15 +805,15 @@ namespace Orleans.Runtime
                 }
             }
 
-            var pendingStart = pendingGrainServiceStart;
-            pendingGrainServiceStart = null;
+            var pendingStartup = pendingGrainServiceStartup;
+            pendingGrainServiceStartup = null;
             grainServicesStopped = true;
-            if (ct.IsCancellationRequested && pendingStart is null)
+            if (ct.IsCancellationRequested && pendingStartup is null)
             {
                 return;
             }
 
-            await StopGrainServicesAsync(pendingStart, rethrowOnError: true, signalOnCancellation: pendingStart is not null, ct).ConfigureAwait(false);
+            await StopGrainServicesAsync(pendingStartup, rethrowOnError: true, signalOnCancellation: pendingStartup is not null, ct).ConfigureAwait(false);
         }
 
         /// <inheritdoc/>
