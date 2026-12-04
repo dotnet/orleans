@@ -39,8 +39,8 @@ namespace Orleans.Providers.Streams.Common
         private readonly Dictionary<StreamId, (DateTime TimeStamp, StreamSequenceToken Token)> lastPurgedToken = new Dictionary<StreamId, (DateTime TimeStamp, StreamSequenceToken Token)>();
         private long _headPosition;
         private long _tailPosition;
-        private PriorityQueue<RegistrationPin, long>? _registrationPins;
-        private int _activeRegistrationPinCount;
+        private SortedDictionary<long, int>? _registrationPins;
+        private long _earliestRegistrationPinPosition;
         private bool _evictionBlockedByPin;
 
         /// <summary>
@@ -117,13 +117,15 @@ namespace Orleans.Providers.Streams.Common
         /// </summary>
         internal bool IsOldestMessagePinned
             => !IsEmpty
-                && TryPeekEarliestActivePinPosition(out var earliestPinPosition)
-                && _headPosition >= earliestPinPosition;
+                && _registrationPins is { Count: > 0 }
+                && _headPosition >= _earliestRegistrationPinPosition;
 
         /// <summary>
         /// Gets a value indicating whether cache eviction has reached an active registration pin and must apply backpressure.
         /// </summary>
         internal bool IsEvictionBlockedByPin => _evictionBlockedByPin && IsOldestMessagePinned;
+
+        internal int RegistrationPinEntryCount => _registrationPins?.Count ?? 0;
 
         internal void SetEvictionBlockedByPin(bool blocked)
         {
@@ -168,10 +170,16 @@ namespace Orleans.Providers.Streams.Common
                 }
             }
 
-            var pin = new RegistrationPin(this);
-            _registrationPins ??= new PriorityQueue<RegistrationPin, long>();
-            _registrationPins.Enqueue(pin, pinPosition);
-            _activeRegistrationPinCount++;
+            var pin = new RegistrationPin(this, pinPosition);
+            _registrationPins ??= new SortedDictionary<long, int>();
+            if (_registrationPins.Count == 0 || pinPosition < _earliestRegistrationPinPosition)
+            {
+                _earliestRegistrationPinPosition = pinPosition;
+            }
+
+            _registrationPins[pinPosition] = _registrationPins.TryGetValue(pinPosition, out var existingCount)
+                ? existingCount + 1
+                : 1;
             return QueueCacheCursorResult<IDisposable>.FromCursor(pin);
         }
 
@@ -210,29 +218,6 @@ namespace Orleans.Providers.Streams.Common
             }
         }
 
-        private bool TryPeekEarliestActivePinPosition(out long position)
-        {
-            if (_registrationPins is null || _activeRegistrationPinCount == 0)
-            {
-                position = 0;
-                return false;
-            }
-
-            while (_registrationPins.TryPeek(out var pin, out var pinPosition))
-            {
-                if (!pin.IsDisposed)
-                {
-                    position = pinPosition;
-                    return true;
-                }
-
-                _registrationPins.Dequeue();
-            }
-
-            position = 0;
-            return false;
-        }
-
         private void ReleaseRegistrationPin(RegistrationPin pin)
         {
             if (pin.IsDisposed)
@@ -241,15 +226,34 @@ namespace Orleans.Providers.Streams.Common
             }
 
             pin.IsDisposed = true;
-            _activeRegistrationPinCount--;
-            Debug.Assert(_activeRegistrationPinCount >= 0);
-
-            if (_activeRegistrationPinCount == 0)
+            if (_registrationPins is null || !_registrationPins.TryGetValue(pin.Position, out var count))
             {
-                _registrationPins?.Clear();
-                _evictionBlockedByPin = false;
+                Debug.Fail("Active registration pin was not tracked in _registrationPins.");
+                return;
             }
-            else if (_evictionBlockedByPin && !IsOldestMessagePinned)
+
+            if (count > 1)
+            {
+                _registrationPins[pin.Position] = count - 1;
+                return;
+            }
+
+            _registrationPins.Remove(pin.Position);
+            if (_registrationPins.Count == 0)
+            {
+                _evictionBlockedByPin = false;
+                return;
+            }
+
+            if (pin.Position == _earliestRegistrationPinPosition)
+            {
+                using var enumerator = _registrationPins.GetEnumerator();
+                var hasNext = enumerator.MoveNext();
+                Debug.Assert(hasNext);
+                _earliestRegistrationPinPosition = enumerator.Current.Key;
+            }
+
+            if (_evictionBlockedByPin && !IsOldestMessagePinned)
             {
                 _evictionBlockedByPin = false;
             }
@@ -826,8 +830,9 @@ namespace Orleans.Providers.Streams.Common
             }
         }
 
-        private sealed class RegistrationPin(PooledQueueCache cache) : IDisposable
+        private sealed class RegistrationPin(PooledQueueCache cache, long position) : IDisposable
         {
+            public long Position { get; } = position;
             public bool IsDisposed;
 
             public void Dispose() => cache.ReleaseRegistrationPin(this);
