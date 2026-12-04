@@ -315,8 +315,8 @@ internal class SerializerGenerator(IGeneratorServices generatorServices)
             codecMembers.Add(member);
         }
 
-        var typeFieldNames = GeneratedFieldNames.ForTypes("_type", codecMembers);
-        var codecFieldNames = GeneratedFieldNames.ForTypes("_codec", codecMembers);
+        var typeFieldNames = GeneratedFieldNames.ForTypes("_type", codecMembers, HotReloadSafe);
+        var codecFieldNames = GeneratedFieldNames.ForTypes("_codec", codecMembers, HotReloadSafe);
         for (var i = 0; i < codecMembers.Count; i++)
         {
             var member = codecMembers[i];
