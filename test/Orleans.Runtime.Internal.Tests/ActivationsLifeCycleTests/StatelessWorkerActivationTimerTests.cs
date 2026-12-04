@@ -29,9 +29,12 @@ public sealed class StatelessWorkerActivationTimerTests
     {
         await using var fixture = new Fixture();
         await fixture.InitializeAsync();
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
         var token = timeout.Token;
-        var services = fixture.HostedCluster.Silos[0].ServiceProvider;
+        var silo = fixture.HostedCluster.Silos[0];
+        var siloAddress = silo.SiloAddress;
+        var services = silo.ServiceProvider;
         var grains = services.GetRequiredService<IGrainFactory>();
         var tracker = services.GetRequiredService<StatelessWorkerSingleActivationTracker>();
         using var events = new DiagnosticEventCollector(ActivationTimeoutEvents.ListenerName);
@@ -44,8 +47,8 @@ public sealed class StatelessWorkerActivationTimerTests
         for (var call = 0; call < 100; ++call)
         {
             await stable.DoWork().WaitAsync(token);
-            AssertTimeoutReleased(stable.GetGrainId());
         }
+        AssertTimeoutReleased(stable.GetGrainId());
         Assert.Equal(1, tracker.Current);
 
         for (var key = 1; key <= 100; ++key)
@@ -58,9 +61,10 @@ public sealed class StatelessWorkerActivationTimerTests
 
         void AssertTimeoutReleased(GrainId grainId)
         {
-            var scheduled = Assert.Single(events.GetEvents(nameof(ActivationTimeoutEvents.Scheduled))
-                .Select(item => Assert.IsType<ActivationTimeoutEvents.Scheduled>(item.Payload)),
-                item => item.GrainContext.GrainId == grainId);
+            var scheduled = Assert.Single(
+                events.GetEvents(nameof(ActivationTimeoutEvents.Scheduled))
+                    .Select(item => Assert.IsType<ActivationTimeoutEvents.Scheduled>(item.Payload)),
+                item => siloAddress.Equals(item.GrainContext.Address.SiloAddress) && item.GrainContext.GrainId == grainId);
             // The wrapper delegates the deadline to ActivationData instead of allocating
             // another timed caller source. The command disposes its sole timeout source.
             Assert.False(scheduled.CallerToken.CanBeCanceled);
@@ -76,13 +80,14 @@ public sealed class StatelessWorkerActivationTimerTests
     {
         await using var fixture = new Fixture();
         await fixture.InitializeAsync();
-        using var listener = new ThrowingTimeoutListener(throwFromPredicate);
+        var silo = fixture.HostedCluster.Silos[0];
         var grain = fixture.GrainFactory.GetGrain<IStatelessWorkerSingleActivationGrain>(Guid.NewGuid().GetHashCode());
+        using var listener = new ThrowingTimeoutListener(silo.SiloAddress, grain.GetGrainId(), throwFromPredicate);
         var token = TestContext.Current.CancellationToken;
         await grain.DoWork().WaitAsync(TimeSpan.FromSeconds(10), token);
         await grain.DoWork().WaitAsync(TimeSpan.FromSeconds(10), token);
-        Assert.True(listener.Failures > 0);
-        Assert.Equal(1, fixture.HostedCluster.Silos[0].ServiceProvider
+        Assert.Equal(1, listener.Failures);
+        Assert.Equal(1, silo.ServiceProvider
             .GetRequiredService<StatelessWorkerSingleActivationTracker>().Current);
         if (!throwFromPredicate)
         {
@@ -94,15 +99,20 @@ public sealed class StatelessWorkerActivationTimerTests
     private sealed class ThrowingTimeoutListener : IObserver<System.Diagnostics.DiagnosticListener>,
         IObserver<KeyValuePair<string, object?>>, IDisposable
     {
+        private readonly SiloAddress _siloAddress;
+        private readonly GrainId _grainId;
         private readonly bool _throwFromPredicate;
         private readonly List<IDisposable> _subscriptions = [];
         private readonly IDisposable _allListeners;
         private int _failures;
+        private ActivationTimeoutEvents.Scheduled? _payload;
         public int Failures => Volatile.Read(ref _failures);
-        public object? Payload { get; private set; }
+        public ActivationTimeoutEvents.Scheduled? Payload => Volatile.Read(ref _payload);
 
-        public ThrowingTimeoutListener(bool throwFromPredicate)
+        public ThrowingTimeoutListener(SiloAddress siloAddress, GrainId grainId, bool throwFromPredicate)
         {
+            _siloAddress = siloAddress;
+            _grainId = grainId;
             _throwFromPredicate = throwFromPredicate;
             _allListeners = System.Diagnostics.DiagnosticListener.AllListeners.Subscribe(this);
         }
@@ -111,8 +121,13 @@ public sealed class StatelessWorkerActivationTimerTests
         {
             if (listener.Name == ActivationTimeoutEvents.ListenerName)
             {
-                _subscriptions.Add(listener.Subscribe(this, _ =>
+                _subscriptions.Add(listener.Subscribe(this, (_, arg1, _) =>
                 {
+                    if (!Matches(arg1 as IGrainContext))
+                    {
+                        return false;
+                    }
+
                     if (_throwFromPredicate)
                     {
                         Interlocked.Increment(ref _failures);
@@ -125,10 +140,18 @@ public sealed class StatelessWorkerActivationTimerTests
 
         public void OnNext(KeyValuePair<string, object?> value)
         {
-            Payload = value.Value;
-            Interlocked.Increment(ref _failures);
-            throw new InvalidOperationException("Diagnostic observer failed.");
+            if (value.Value is ActivationTimeoutEvents.Scheduled scheduled && Matches(scheduled.GrainContext))
+            {
+                Volatile.Write(ref _payload, scheduled);
+                Interlocked.Increment(ref _failures);
+                throw new InvalidOperationException("Diagnostic observer failed.");
+            }
         }
+
+        private bool Matches(IGrainContext? context) =>
+            context is not null
+            && _siloAddress.Equals(context.Address.SiloAddress)
+            && context.GrainId == _grainId;
 
         public void OnCompleted() { }
         public void OnError(Exception error) { }
