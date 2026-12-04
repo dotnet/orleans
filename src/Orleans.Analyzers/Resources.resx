@@ -337,4 +337,58 @@
   <data name="InvalidIdentityDescription" xml:space="preserve">
     <value>Orleans aliases, grain types, and grain interface types must use non-empty identities containing no quotes, whitespace, control characters, or reserved type-name delimiters ([](),*&amp;). Generic arity suffixes must be decimal integers at the end of each nested type name, totaling at most 64.</value>
   </data>
+  <data name="SerializableTypeNotRecordedTitle" xml:space="preserve">
+    <value>Serializable type schema is not recorded</value>
+  </data>
+  <data name="SerializableTypeNotRecordedMessageFormat" xml:space="preserve">
+    <value>The serialization schema of &apos;{0}&apos; is missing from OrleansContracts.txt or differs from it. Run the regeneration command in the file header for the owning project, then review the diff for wire compatibility. See https://aka.ms/orleans/OrleansContracts.txt for details.</value>
+  </data>
+  <data name="SerializableTypeNotRecordedDescription" xml:space="preserve">
+    <value>OrleansContracts.txt records the serialization schema of each type annotated with [GenerateSerializer], so that the analyzer can detect changes which break compatibility with previously serialized data.</value>
+  </data>
+  <data name="SerializableBaseTypeChangedTitle" xml:space="preserve">
+    <value>Serialized base type changed</value>
+  </data>
+  <data name="SerializableBaseTypeChangedMessageFormat" xml:space="preserve">
+    <value>The serialized base type of &apos;{0}&apos; changed from &apos;{1}&apos; to &apos;{2}&apos;. Adding, changing, or removing a serialized type&apos;s base type breaks compatibility with previously serialized data.</value>
+  </data>
+  <data name="SerializableBaseTypeChangedDescription" xml:space="preserve">
+    <value>Serialized data includes the fields of each base type in a type&apos;s hierarchy. Keep the base type of a serialized type unchanged, or use an [Alias] for a new type.</value>
+  </data>
+  <data name="SerializableLayoutChangedTitle" xml:space="preserve">
+    <value>Record kind or primary constructor serialization layout changed</value>
+  </data>
+  <data name="SerializableLayoutChangedMessageFormat" xml:space="preserve">
+    <value>The serialization layout of &apos;{0}&apos; changed from {1} to {2}. Converting between a record and a non-record type, or changing IncludePrimaryConstructorParameters, breaks compatibility with previously serialized data.</value>
+  </data>
+  <data name="SerializableLayoutChangedDescription" xml:space="preserve">
+    <value>When primary constructor parameters are serialized, they are written in their own section, before and independent of the members declared in the type body. Keep a serialized type a record or a non-record type, and keep its serialization layout unchanged.</value>
+  </data>
+  <data name="SerializableFieldTypeChangedTitle" xml:space="preserve">
+    <value>Serialized field type changed</value>
+  </data>
+  <data name="SerializableFieldTypeChangedMessageFormat" xml:space="preserve">
+    <value>Serialized member &apos;{0}&apos; of &apos;{1}&apos; uses {2}, which OrleansContracts.txt records with type &apos;{3}&apos;, but its type is now &apos;{4}&apos;. Changing a serialized field&apos;s type breaks compatibility with previously serialized data.</value>
+  </data>
+  <data name="SerializableFieldTypeChangedDescription" xml:space="preserve">
+    <value>A serialized field keeps its type for as long as its ID is in use, including after the field is retired. Numeric types may change within the same family: unsigned integers, signed integers, or floating-point and decimal types.</value>
+  </data>
+  <data name="SerializableFieldIdChangedTitle" xml:space="preserve">
+    <value>Serialized field ID changed</value>
+  </data>
+  <data name="SerializableFieldIdChangedMessageFormat" xml:space="preserve">
+    <value>Serialized member &apos;{0}&apos; of &apos;{1}&apos; changed from {2} to {3}. Changing a serialized field&apos;s ID breaks compatibility with previously serialized data. If the member was intentionally removed and a new member with the same name was added, retire the recorded field in OrleansContracts.txt.</value>
+  </data>
+  <data name="SerializableFieldIdChangedDescription" xml:space="preserve">
+    <value>Serialized data identifies fields by ID within their section. Keep the ID of a serialized field unchanged, and keep primary constructor parameters in the primary constructor and body members in the body.</value>
+  </data>
+  <data name="SerializableTypeRemovedNotRetiredTitle" xml:space="preserve">
+    <value>Removed serializable type not marked as retired</value>
+  </data>
+  <data name="SerializableTypeRemovedNotRetiredMessageFormat" xml:space="preserve">
+    <value>Serializable type &apos;{0}&apos; is declared in OrleansContracts.txt but no longer exists in code. If the type was renamed, add an [Alias] with its previous identity; otherwise, run the regeneration command in the file header for the owning project to preserve it as *RETIRED*. See https://aka.ms/orleans/OrleansContracts.txt for details.</value>
+  </data>
+  <data name="SerializableTypeRemovedNotRetiredDescription" xml:space="preserve">
+    <value>Previously serialized data identifies a type by its alias or name. When renaming a serializable type, keep its identity with [Alias]; when removing one, mark it as *RETIRED* in OrleansContracts.txt.</value>
+  </data>
 </root>

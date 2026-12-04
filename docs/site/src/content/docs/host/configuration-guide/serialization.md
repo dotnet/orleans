@@ -118,6 +118,8 @@ Orleans supports serialization of types in type hierarchies (types deriving from
 
 Version tolerance is supported provided you follow a set of rules when modifying types. If you're familiar with systems like Google Protocol Buffers (Protobuf), these rules will be familiar.
 
+The opt-in [contract compatibility analyzer](../../grains/grain-versioning/contract-compatibility-analyzer.md#serializable-type-schemas) records the schema of each `[GenerateSerializer]` type in `OrleansContracts.txt` and reports changes which violate these rules.
+
 ### Compound types (`class` & `struct`)
 
 - Inheritance is supported, but modifying the inheritance hierarchy of an object isn't supported. You cannot add, change, or remove the base class of a class.
@@ -126,6 +128,7 @@ Version tolerance is supported provided you follow a set of rules when modifying
 - You cannot change field IDs.
 - You cannot change a `record` to a non-record type or vice-versa, such as `record class` to `class` or `record struct` to `struct`. Record primary-constructor members are serialized in a separate section from ordinary members, so the two representations are incompatible. For the same reason, you cannot move a member between a record's primary constructor and its body. See [Serializing `record` types](#serializing-record-types).
 - Field IDs must be unique for each level in a type hierarchy but can be reused between base classes and subclasses. For example, a `Base` class can declare a field with ID `0`, and a `Sub : Base` class can declare a different field with the same ID, `0`.
+- You can change a type without a base class between `class` and `struct`, and between `record class` and `record struct`. Classes and structs serialize their members identically. A struct reads only values written as distinct, non-`null` instances of exactly the declared class; deserialization throws for a `null` value, a reference shared within the same message, or a subclass instance.
 
 ### Numerics
 

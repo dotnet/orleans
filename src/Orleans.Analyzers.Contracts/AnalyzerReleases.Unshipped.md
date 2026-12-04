@@ -15,3 +15,9 @@ ORLEANS0023 | Versioning | Warning | GrainInterfaceVersionAnalyzer, Grain class 
 ORLEANS0024 | Versioning | Warning | GrainInterfaceVersionAnalyzer, Removed grain class not marked as *RETIRED*
 ORLEANS0025 | Versioning | Warning | GrainInterfaceVersionAnalyzer, Duplicate grain class declaration in file
 ORLEANS0027 | Versioning | Warning | GrainInterfaceVersionAnalyzer, Removed grain interface member remains in OrleansContracts.txt
+ORLEANS0031 | Versioning | Warning | GrainInterfaceVersionAnalyzer, Serializable type schema not recorded in OrleansContracts.txt
+ORLEANS0032 | Versioning | Warning | GrainInterfaceVersionAnalyzer, Serialized base type changed
+ORLEANS0033 | Versioning | Warning | GrainInterfaceVersionAnalyzer, Primary constructor serialization layout changed
+ORLEANS0034 | Versioning | Warning | GrainInterfaceVersionAnalyzer, Serialized field type changed
+ORLEANS0035 | Versioning | Warning | GrainInterfaceVersionAnalyzer, Serialized field ID changed
+ORLEANS0036 | Versioning | Warning | GrainInterfaceVersionAnalyzer, Removed serializable type not marked as *RETIRED*

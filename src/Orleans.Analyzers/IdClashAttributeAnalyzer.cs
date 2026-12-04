@@ -66,6 +66,68 @@ public class IdClashAttributeAnalyzer : DiagnosticAnalyzer
             }
         }
 
+        ReportDuplicates(context, bags);
+
+        // The serializer writes primary-constructor members in a separate section with its own ID space.
+        ReportDuplicates(context, GetPrimaryConstructorIds(typeSymbol));
+    }
+
+    /// <summary>
+    /// Gets the effective IDs of primary-constructor parameters which the generated serializer writes,
+    /// matching the code generator: an [Id] on the parameter, otherwise the parameter's position.
+    /// </summary>
+    private static List<AttributeArgumentBag<uint>> GetPrimaryConstructorIds(INamedTypeSymbol typeSymbol)
+    {
+        List<AttributeArgumentBag<uint>> bags = [];
+        var constructorParameters = SerializableSchema.ResolveConstructorParameters(
+            typeSymbol,
+            SerializableSchema.GetIncludePrimaryConstructorParameters(typeSymbol));
+        if (constructorParameters.IsEmpty)
+        {
+            return bags;
+        }
+
+        HashSet<IParameterSymbol> parameters = new(SymbolEqualityComparer.Default);
+        var members = SerializableSchema.GetMembers(typeSymbol);
+        foreach (var property in members.OfType<IPropertySymbol>())
+        {
+            // A property with its own [Id], or whose backing field has one, is written in the body section.
+            if (SerializableSchema.GetId(property) is not null
+                || SerializableSchema.GetMatchingField(property, members) is { } field && SerializableSchema.GetId(field) is not null)
+            {
+                continue;
+            }
+
+            if (SerializableSchema.GetMatchingPrimaryConstructorParameter(property, constructorParameters) is { } parameter)
+            {
+                parameters.Add(parameter);
+            }
+        }
+
+        foreach (var parameter in constructorParameters)
+        {
+            if (!parameters.Contains(parameter))
+            {
+                continue;
+            }
+
+            var idAttribute = parameter.GetAttributes()
+                .FirstOrDefault(attribute => attribute.AttributeClass?.ToDisplayString() == Constants.IdAttributeFullyQualifiedName);
+            var location = idAttribute?.ApplicationSyntaxReference?.GetSyntax().GetLocation()
+                ?? parameter.Locations.FirstOrDefault(location => location.IsInSource);
+            if (location is not null)
+            {
+                bags.Add(new AttributeArgumentBag<uint>(
+                    SerializableSchema.GetId(parameter) ?? (uint)constructorParameters.IndexOf(parameter),
+                    location));
+            }
+        }
+
+        return bags;
+    }
+
+    private static void ReportDuplicates(SymbolAnalysisContext context, List<AttributeArgumentBag<uint>> bags)
+    {
         var duplicateIds = bags
            .GroupBy(id => id.Value)
            .Where(group => group.Count() > 1)
