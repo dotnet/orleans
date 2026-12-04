@@ -1,5 +1,5 @@
-using System.Text;
 using System.Collections.Immutable;
+using System.Text;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
@@ -88,6 +88,17 @@ public sealed class OrleansSerializationSourceGenerator : IIncrementalGenerator
             .WithComparer(ImmutableArrayComparer<SerializerContextOutput>.Instance)
             .WithTrackingName(SerializerContextOutputsTrackingName);
         var serializerContextEntries = serializerContextOutputs.SelectMany(static (outputs, _) => outputs);
+        // Serializer context roots declare closed instantiations which RPC response graphs accept without inference.
+        var serializerContextRoots = context.SyntaxProvider
+            .ForAttributeWithMetadataName(
+                "Orleans.GeneratedContextTypeAttribute`1",
+                predicate: static (node, _) => node is ClassDeclarationSyntax,
+                transform: static (ctx, _) => ctx.Attributes
+                    .Select(static attribute => attribute.AttributeClass!.TypeArguments[0].ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat))
+                    .ToImmutableArray())
+            .Collect()
+            .Select(static (roots, _) => roots.SelectMany(static root => root).Distinct().OrderBy(static root => root, StringComparer.Ordinal).ToImmutableArray())
+            .WithComparer(ImmutableArrayComparer<string>.Instance);
         context.RegisterSourceOutput(
             serializerContextEntries.Select(static (output, _) => output.Declaration),
             static (productionContext, output) =>
@@ -307,6 +318,15 @@ public sealed class OrleansSerializationSourceGenerator : IIncrementalGenerator
             .WithTrackingName(ProxyOutputsTrackingName);
 
         GeneratedSourceOutput.RegisterImplementationSourceOutputs(context, proxyOutputs);
+
+        var responseOutputs = preparedProxyOutputs
+            .Combine(compilationProvider)
+            .Combine(generatorOptions)
+            .Combine(serializerContextRoots)
+            .SelectMany(static (input, ct) => RpcResponseGenerator.Generate(
+                input.Left.Left.Right, input.Left.Left.Left, input.Left.Right, input.Right, ct));
+
+        GeneratedSourceOutput.RegisterImplementationSourceOutputs(context, responseOutputs);
 
         context.RegisterImplementationSourceOutput(assemblyNameProvider, static (productionContext, assemblyName) =>
         {

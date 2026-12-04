@@ -9,6 +9,8 @@ namespace Documentation.SerializerContexts;
 [GeneratedContextType<DocumentationPayload<int>>]
 [GeneratedContextType<DocumentationPrimitivePayload>]
 [GeneratedContextType<DocumentationImplicitPayload<byte>>]
+[GeneratedContextType<List<byte>>]
+[GeneratedContextType<byte[][]>]
 public partial class ApplicationSerializerContext : GeneratedContext;
 
 [GenerateSerializer]

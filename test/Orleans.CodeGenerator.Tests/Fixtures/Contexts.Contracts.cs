@@ -614,35 +614,51 @@ public static partial class ContextContracts
 }
 
 [GeneratedContextType<List<Dictionary<string, int>>>]
+[GeneratedContextType<Dictionary<string, int>>]
 [GeneratedContextType<Dictionary<int, List<long>>>]
+[GeneratedContextType<List<long>>]
 [GeneratedContextType<Payload<int>>]
+[GeneratedContextType<Child>]
 [GeneratedContextType<int?[]>]
+[GeneratedContextType<int?>]
 [GeneratedContextType<byte[]>]
 [GeneratedContextType<Flavor>]
 [GeneratedContextType<List<int>>]
 [GeneratedContextType<Node>]
 [GeneratedContextType<Left>]
+[GeneratedContextType<Right>]
 [GeneratedContextType<List<Branch>>]
+[GeneratedContextType<Branch>]
 [GeneratedContextType<List<AliasedPayload<int>>>]
+[GeneratedContextType<AliasedPayload<int>>]
 [GeneratedContextType<IdentifiedPayload>]
 [GeneratedContextType<List<CompoundPayload>>]
+[GeneratedContextType<CompoundPayload>]
 [GeneratedContextType<ValuePayload<int>>]
 [GeneratedContextType<Box<byte>>]
 [GeneratedContextType<Box<int>>]
+[GeneratedContextType<int[]>]
 [GeneratedContextType<NamespaceBox<byte>>]
+[GeneratedContextType<byte[][]>]
 [GeneratedContextType<GenericArrayNode>]
+[GeneratedContextType<Box<GenericArrayNode>>]
+[GeneratedContextType<GenericArrayNode[]>]
 [GeneratedContextType<List<MultipleAliasPayload>>]
+[GeneratedContextType<MultipleAliasPayload>]
 [GeneratedContextType<List<NestedAliasPayload>>]
+[GeneratedContextType<NestedAliasPayload>]
 [GeneratedContextType<MetadataEnvelope<UnusedAliasMarker>>]
 [GeneratedContextType<MetadataEnvelope<UnusedAliasMarker[]>>]
 [GeneratedContextType<InterfaceTaggedPayload>]
 [GeneratedContextType<AliasedContainer.Payload>]
 [GeneratedContextType<IncidentalPrivateInterfacePayload>]
 [GeneratedContextType<ContextContracts.DocumentationEnvelope>]
+[GeneratedContextType<List<DocumentationPayload<int>>>]
 [GeneratedContextImport<ApplicationSerializerContext>]
 internal partial class SmokeContext : GeneratedContext;
 
 [GeneratedContextType<List<Dictionary<string, int>>>]
+[GeneratedContextType<Dictionary<string, int>>]
 internal partial class DuplicateContext : GeneratedContext;
 
 [GeneratedContextType<AliasedPayload<int>>]
@@ -650,9 +666,12 @@ internal partial class DuplicateContext : GeneratedContext;
 internal partial class AliasRegistrationContext : GeneratedContext;
 
 [GeneratedContextType<RecursiveValue?>]
+[GeneratedContextType<RecursiveValue>]
+[GeneratedContextType<RecursiveValue?[]>]
 internal partial class NullableCycleContext : GeneratedContext;
 
 [GeneratedContextType<BaseServiceModel>]
+[GeneratedContextType<List<int>>]
 internal partial class BaseServiceContext : GeneratedContext;
 
 [GenerateSerializer]
@@ -764,13 +783,17 @@ public sealed class GenericArrayNode
 }
 
 [GeneratedContextType<List<PrefixPayload>>]
+[GeneratedContextType<PrefixPayload>]
 [GeneratedContextType<List<ChildAliasPayload>>]
+[GeneratedContextType<ChildAliasPayload>]
 internal partial class PrefixAndChildContext : GeneratedContext;
 
 [GeneratedContextType<List<PrefixPayload>>]
+[GeneratedContextType<PrefixPayload>]
 internal partial class PrefixContext : GeneratedContext;
 
 [GeneratedContextType<List<ChildAliasPayload>>]
+[GeneratedContextType<ChildAliasPayload>]
 internal partial class ChildAliasContext : GeneratedContext;
 
 [GenerateSerializer, CompoundTypeAlias("shared")]
@@ -783,6 +806,7 @@ public sealed class ChildAliasPayload { [Id(0)] public int Value { get; set; } }
 public sealed class MultipleAliasPayload { [Id(0)] public int Value { get; set; } }
 
 [GeneratedContextType<List<MultipleAliasPayload>>]
+[GeneratedContextType<MultipleAliasPayload>]
 internal partial class MultipleAliasContext : GeneratedContext;
 
 [CompoundTypeAlias("metadata-marker")]

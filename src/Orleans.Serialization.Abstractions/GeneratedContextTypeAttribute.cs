@@ -10,6 +10,9 @@ namespace Orleans;
 /// Apply this attribute to a partial class derived from <c>Orleans.Serialization.GeneratedContext</c>.
 /// Each root must be a closed type supported by the context generator. Register the generated context
 /// using <c>AddGeneratedContext</c> to enable explicit type lookup.
+/// Declare model-member dependencies as additional roots unless they are built-in types or already
+/// occur in a root's generic arguments or array elements. Generated RPC registrations in the same
+/// project use these closed declarations as well.
 /// Use <see cref="GeneratedContextImportAttribute{TContext}"/> to include graphs provided by other
 /// contexts. Included model roots use their producer's factories and require only reference metadata.
 /// External models and their generated codecs and copiers are consumed through full implementation
