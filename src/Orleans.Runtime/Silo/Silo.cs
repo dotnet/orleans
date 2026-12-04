@@ -193,6 +193,9 @@ namespace Orleans.Runtime
                 {
                     startCancellation.Token.ThrowIfCancellationRequested();
                     await this.siloLifecycle.OnStart(startCancellation.Token).ConfigureAwait(false);
+                    // Recheck after the final stage in case an observer (such as IServiceLifecycle.Started)
+                    // swallowed cancellation instead of propagating it out of OnStart.
+                    startCancellation.Token.ThrowIfCancellationRequested();
                 }
                 finally
                 {

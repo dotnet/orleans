@@ -99,6 +99,46 @@ public class SiloStartFailureTests
         AssertPortsNotListening(siloPort, gatewayPort);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StartCancelledDuringServiceLifecycleStartedCallback_RollsBackAndTerminates(bool viaStopAsync)
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var enteredStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var portAllocator = new TestClusterPortAllocator();
+        var (siloPort, gatewayPort) = portAllocator.AllocateConsecutivePortPairs(1);
+        using var host = BuildHost(siloPort, gatewayPort, static _ => { });
+        var silo = host.Services.GetRequiredService<Silo>();
+        var membership = host.Services.GetRequiredService<IMembershipManager>();
+        var serviceLifecycle = host.Services.GetRequiredService<IServiceLifecycle>();
+
+        using var registration = serviceLifecycle.Started.Register(async (_, ct) =>
+        {
+            enteredStarted.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+        });
+
+        using var startCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var start = host.StartAsync(startCts.Token);
+        await enteredStarted.Task.WaitAsync(TestTimeout, cancellationToken);
+
+        if (viaStopAsync)
+        {
+            await host.StopAsync(cancellationToken).WaitAsync(TestTimeout, cancellationToken);
+        }
+        else
+        {
+            startCts.Cancel();
+        }
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => start).WaitAsync(TestTimeout, cancellationToken);
+        Assert.True(silo.SiloTerminated.IsCompletedSuccessfully);
+        Assert.Equal(SystemStatus.Terminated, silo.SystemStatus);
+        Assert.Equal(SiloStatus.Dead, membership.LocalSiloStatus);
+        AssertPortsNotListening(siloPort, gatewayPort);
+    }
+
     [Fact]
     public async Task PreCancelledStart_TerminatesWithoutStartingStages()
     {
