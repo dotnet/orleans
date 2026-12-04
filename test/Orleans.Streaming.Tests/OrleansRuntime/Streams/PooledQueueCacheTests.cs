@@ -1059,6 +1059,52 @@ namespace UnitTests.OrleansRuntime.Streams
             Assert.False(cache.IsEvictionBlockedByPin);
         }
 
+        [Fact, TestCategory("BVT"), TestCategory("Streaming")]
+        public void RegistrationPin_PrunesDisposedPinsImmediatelyAcrossOverlappingRegistrations()
+        {
+            var bufferPool = new ObjectPool<FixedSizeBuffer>(() => new FixedSizeBuffer(PooledBufferSize));
+            var dataAdapter = new TestCacheDataAdapter();
+            var cache = new PooledQueueCache(dataAdapter, NullLogger.Instance, null, null);
+            var predicate = new ToggleableTimePurgePredicate();
+            var evictionStrategy = new ChronologicalEvictionStrategy(NullLogger.Instance, predicate, null, null)
+            {
+                PurgeObservable = cache,
+            };
+            var converter = new CachedMessageConverter(bufferPool, evictionStrategy);
+            var stream = StreamId.Create(TestStreamNamespace, Guid.NewGuid());
+            var now = DateTime.UtcNow;
+
+            // Continuously overlapping registrations without purging must not accumulate disposed pin entries.
+            cache.Add([converter.ToCachedMessage(new TestQueueMessage { StreamId = stream, SequenceNumber = 0 }, now)], now);
+            var activePin = cache.TryAcquireRegistrationPin(stream, new EventSequenceTokenV2(0)).Cursor!;
+            for (long seq = 1; seq <= 200; seq++)
+            {
+                cache.Add([converter.ToCachedMessage(new TestQueueMessage { StreamId = stream, SequenceNumber = seq }, now)], now);
+                var nextPin = cache.TryAcquireRegistrationPin(stream, new EventSequenceTokenV2(seq)).Cursor!;
+                activePin.Dispose();
+                activePin = nextPin;
+                Assert.Equal(1, cache.RegistrationPinEntryCount);
+            }
+
+            // Completed newer registrations behind a long-blocked oldest pin must also be removed immediately.
+            for (long seq = 201; seq <= 400; seq++)
+            {
+                cache.Add([converter.ToCachedMessage(new TestQueueMessage { StreamId = stream, SequenceNumber = seq }, now)], now);
+                using var transientPin = cache.TryAcquireRegistrationPin(stream, new EventSequenceTokenV2(seq)).Cursor!;
+                Assert.Equal(2, cache.RegistrationPinEntryCount);
+            }
+
+            Assert.Equal(1, cache.RegistrationPinEntryCount);
+
+            // Duplicate pins on the same position remain active until every handle is disposed.
+            var duplicatePin = cache.TryAcquireRegistrationPin(stream, new EventSequenceTokenV2(200)).Cursor!;
+            Assert.Equal(1, cache.RegistrationPinEntryCount);
+            activePin.Dispose();
+            Assert.Equal(1, cache.RegistrationPinEntryCount);
+            duplicatePin.Dispose();
+            Assert.Equal(0, cache.RegistrationPinEntryCount);
+        }
+
         private sealed class ToggleableTimePurgePredicate()
             : TimePurgePredicate(TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(10))
         {

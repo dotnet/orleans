@@ -36,6 +36,7 @@ namespace Orleans.Streams
         private readonly IStreamFailureHandler streamFailureHandler;
         private readonly StreamInstruments? _streamInstruments;
         private readonly TimeProvider _timeProvider;
+        private readonly IInternalGrainFactory? _grainFactory;
         internal readonly QueueId QueueId;
 
         private int numMessages;
@@ -78,7 +79,8 @@ namespace Orleans.Streams
             IBackoffProvider queueReaderBackoffProvider,
             TimeProvider timeProvider,
             SystemTargetShared shared,
-            StreamInstruments? streamInstruments = null)
+            StreamInstruments? streamInstruments = null,
+            IInternalGrainFactory? grainFactory = null)
             : base(id, shared)
         {
             if (strProviderName == null) throw new ArgumentNullException(nameof(strProviderName), "PersistentStreamPullingAgent: strProviderName should not be null");
@@ -97,6 +99,7 @@ namespace Orleans.Streams
             this.queueReaderBackoffProvider = queueReaderBackoffProvider;
             _streamInstruments = streamInstruments;
             _timeProvider = timeProvider ?? TimeProvider.System;
+            _grainFactory = grainFactory;
             numMessages = 0;
 
             logger = shared.LoggerFactory.CreateLogger($"{this.GetType().Namespace}.{streamProviderName}");
@@ -358,7 +361,7 @@ namespace Orleans.Streams
 
             if (!streamDataCollection.TryGetConsumer(subscriptionId, out var data))
             {
-                var consumerReference = this.RuntimeClient.InternalGrainFactory
+                var consumerReference = (_grainFactory ?? this.RuntimeClient.InternalGrainFactory)
                     .GetGrain(streamConsumer)
                     .AsReference<IStreamConsumerExtension>();
                 data = streamDataCollection.AddConsumer(subscriptionId, streamId, consumerReference, filterData, _timeProvider.GetUtcNow().UtcDateTime);
@@ -375,27 +378,38 @@ namespace Orleans.Streams
             data.PendingHandshakes++;
             var handshakeRequestId = ++data.HandshakeRequestId;
             data.HasUnresolvedHandshake = true;
-            var handshakeSucceeded = false;
-            try
+            var handshakeTask = RunHandshakeAsync();
+            if (!handshakeTask.IsCompleted)
             {
-                handshakeSucceeded = await DoHandshakeWithConsumer(data, cacheToken, handshakeRequestId);
-                if (handshakeSucceeded && handshakeRequestId == data.HandshakeRequestId)
-                {
-                    data.LastProcessedToken = GetInitialDeliveryProgress(data.LastToken, data.LastProcessedToken);
-                    data.PendingStartToken = null;
-                    data.IsRegistered = true;
-                    StreamingEvents.EmitSubscriptionAttached(streamProviderName, streamId.StreamId, subscriptionId.Guid, streamConsumer, Silo);
-                    if (data.State == StreamConsumerDataState.Inactive)
-                        RunConsumerCursor(data).Ignore(); // Start delivering events if not actively doing so
-                }
+                data.LatestHandshakeTask = handshakeTask;
             }
-            finally
+            await handshakeTask;
+
+            async Task RunHandshakeAsync()
             {
-                if (handshakeRequestId == data.HandshakeRequestId)
+                var handshakeSucceeded = false;
+                try
                 {
-                    data.HasUnresolvedHandshake = !handshakeSucceeded;
+                    handshakeSucceeded = await DoHandshakeWithConsumer(data, cacheToken, handshakeRequestId);
+                    if (handshakeSucceeded && handshakeRequestId == data.HandshakeRequestId)
+                    {
+                        data.LastProcessedToken = GetInitialDeliveryProgress(data.LastToken, data.LastProcessedToken);
+                        data.PendingStartToken = null;
+                        data.IsRegistered = true;
+                        StreamingEvents.EmitSubscriptionAttached(streamProviderName, streamId.StreamId, subscriptionId.Guid, streamConsumer, Silo);
+                        if (data.State == StreamConsumerDataState.Inactive)
+                            RunConsumerCursor(data).Ignore(); // Start delivering events if not actively doing so
+                    }
                 }
-                data.PendingHandshakes--;
+                finally
+                {
+                    if (handshakeRequestId == data.HandshakeRequestId)
+                    {
+                        data.HasUnresolvedHandshake = !handshakeSucceeded;
+                        data.LatestHandshakeTask = null;
+                    }
+                    data.PendingHandshakes--;
+                }
             }
         }
 
@@ -1234,6 +1248,17 @@ namespace Orleans.Streams
                 try
                 {
                     await AddSubscriber_Impl(item.SubscriptionId, item.Stream, item.Consumer, item.FilterData, firstToken);
+
+                    // If a concurrent AddSubscriber notification superseded the initial handshake,
+                    // keep the registration pin alive until the superseding handshake completes
+                    // and establishes the subscriber's cache cursor.
+                    while (!IsShutdown
+                        && streamData.TryGetConsumer(item.SubscriptionId, out var consumer)
+                        && !consumer.IsRegistered
+                        && consumer.LatestHandshakeTask is { IsCompleted: false } latestHandshake)
+                    {
+                        await latestHandshake;
+                    }
                 }
                 catch (Exception exception)
                 {
