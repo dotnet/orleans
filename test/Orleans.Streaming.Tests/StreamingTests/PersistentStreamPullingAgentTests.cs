@@ -5,8 +5,10 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Time.Testing;
 using NSubstitute;
+using Orleans.CodeGeneration;
 using Orleans.Configuration;
 using Orleans.Internal;
+using Orleans.Providers;
 using Orleans.Providers.Streams.Common;
 using Orleans.Providers.Streams.Generator;
 using Orleans.Runtime;
@@ -86,15 +88,15 @@ namespace UnitTests.StreamingTests
 
             Assert.True(await readTask, "ReadFromQueue should return true indicating data was read");
 
-            Assert.False(await testAccessor.ReadFromQueue(queueId, receiver, 1));
-            await receiver.Received(1).GetQueueMessagesAsync(Arg.Any<int>(), Arg.Any<CancellationToken>());
+            Assert.True(await testAccessor.ReadFromQueue(queueId, receiver, 1));
+            await receiver.Received(2).GetQueueMessagesAsync(Arg.Any<int>(), Arg.Any<CancellationToken>());
 
             // Completing registration should resolve the tracked task and clear it.
             registration.SetResult(new HashSet<PubSubSubscriptionState>());
             await registrationTask;
             Assert.True(await testAccessor.ReadFromQueue(queueId, receiver, 1));
             Assert.Null(streamData.RegistrationTask);
-            await receiver.Received(2).GetQueueMessagesAsync(Arg.Any<int>(), Arg.Any<CancellationToken>());
+            await receiver.Received(3).GetQueueMessagesAsync(Arg.Any<int>(), Arg.Any<CancellationToken>());
         }
 
         [TestSuite("BVT")]
@@ -453,6 +455,532 @@ namespace UnitTests.StreamingTests
             }
         }
 
+        [TestSuite("BVT")]
+        [TestProvider("None")]
+        [TestArea("Streaming")]
+        [Fact, TestCategory("BVT"), TestCategory("Streaming")]
+        public async Task ReadFromQueue_PreservesPendingStreamWhileAnotherStreamProgresses()
+        {
+            var cancellationToken = TestContext.Current.CancellationToken;
+            var release = new TaskCompletionSource<ISet<PubSubSubscriptionState>>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var cold = StreamId.Create("cold", Guid.NewGuid());
+            var warm = StreamId.Create("warm", Guid.NewGuid());
+            var coldId = new QualifiedStreamId("provider", cold);
+            var warmId = new QualifiedStreamId("provider", warm);
+            var pubSub = Substitute.For<IStreamPubSub>();
+            pubSub.RegisterProducer(default, default, cancellationToken).ReturnsForAnyArgs(call =>
+            {
+                if (call.ArgAt<QualifiedStreamId>(0).Equals(coldId))
+                {
+                    entered.TrySetResult();
+                    return release.Task;
+                }
+                return Task.FromResult<ISet<PubSubSubscriptionState>>(new HashSet<PubSubSubscriptionState>());
+            });
+            var queueId = QueueId.GetQueueId("queue", 0u, 0u);
+            var coldBatch = new TestBatchContainer(cold, new EventSequenceTokenV2(1));
+            var warmBatch = new TestBatchContainer(warm, new EventSequenceTokenV2(2));
+            var receiver = Substitute.For<IQueueAdapterReceiver>();
+            receiver.GetQueueMessagesAsync(Arg.Any<int>(), Arg.Any<CancellationToken>())
+                .Returns(Task.FromResult<IList<IBatchContainer>>([coldBatch]),
+                    Task.FromResult<IList<IBatchContainer>>([warmBatch]),
+                    Task.FromResult<IList<IBatchContainer>>([]));
+            var queueCache = new SimpleQueueCache(100, NullLogger.Instance);
+            var adapterCache = Substitute.For<IQueueAdapterCache>();
+            adapterCache.CreateQueueCache(Arg.Any<QueueId>()).Returns(queueCache);
+            var clock = new FakeTimeProvider();
+            var options = new StreamPullingAgentOptions { StreamInactivityPeriod = TimeSpan.FromSeconds(10) };
+            var agent = CreateAgent(pubSub, queueId, receiver, adapterCache, clock, options);
+            var accessor = (PersistentStreamPullingAgent.ITestAccessor)agent;
+            await InitializeAgent(agent);
+            await accessor.RegisterStream(warmId, warmBatch.SequenceToken, clock.GetUtcNow().UtcDateTime);
+            var warmData = (await accessor.GetPubSubCache())[warmId];
+            var consumer = new RecordingConsumer();
+            var data = warmData.AddConsumer(GuidId.GetGuidId(Guid.NewGuid()), warmId, consumer, null, clock.GetUtcNow().UtcDateTime);
+            data.IsRegistered = true;
+            data.Cursor = queueCache.GetCacheCursor(warm, warmBatch.SequenceToken);
+            Task? registration = null;
+            try
+            {
+                Assert.True(await accessor.ReadFromQueue(queueId, receiver, 1));
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+                registration = (await accessor.GetPubSubCache())[coldId].RegistrationTask;
+                Assert.NotNull(registration);
+                // Cleanup must not retire a stream which still owns its registration pin.
+                clock.Advance(TimeSpan.FromSeconds(11));
+                warmData.RefreshActivity(clock.GetUtcNow().UtcDateTime);
+                Assert.True(await accessor.ReadFromQueue(queueId, receiver, 1));
+                await consumer.Delivered.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+                Assert.False(registration.IsCompleted);
+                Assert.Equal(warmBatch.SequenceToken, Assert.Single(consumer.DeliveredTokens));
+                Assert.True((await accessor.GetPubSubCache()).ContainsKey(coldId));
+                using var cursor = queueCache.GetCacheCursor(cold, coldBatch.SequenceToken);
+                Assert.True(cursor.MoveNext());
+                Assert.Same(coldBatch, cursor.GetCurrent(out _));
+                release.SetResult(new HashSet<PubSubSubscriptionState>());
+                await registration.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+                var coldData = (await accessor.GetPubSubCache())[coldId];
+                var recoveredConsumer = new RecordingConsumer
+                {
+                    OnDelivery = _ => Task.FromResult<StreamHandshakeToken?>(null),
+                };
+                var recovered = coldData.AddConsumer(GuidId.GetGuidId(Guid.NewGuid()), coldId,
+                    recoveredConsumer, null, clock.GetUtcNow().UtcDateTime);
+                recovered.IsRegistered = true;
+                recovered.Cursor = queueCache.GetCacheCursor(cold, coldBatch.SequenceToken);
+                await accessor.RunConsumerCursor(recovered);
+                Assert.Equal(coldBatch.SequenceToken, Assert.Single(recoveredConsumer.DeliveredTokens));
+            }
+            finally
+            {
+                consumer.ReleaseDelivery();
+                release.TrySetResult(new HashSet<PubSubSubscriptionState>());
+                if (registration is not null) await registration.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+                await accessor.Shutdown();
+            }
+        }
+
+        [TestSuite("BVT")]
+        [TestProvider("None")]
+        [TestArea("Streaming")]
+        [Fact, TestCategory("BVT"), TestCategory("Streaming")]
+        public async Task ReadFromQueue_MemoryPooledCache_PinsBlockedRegistrationAcrossPurgeAndAppliesBackpressure()
+        {
+            var cancellationToken = TestContext.Current.CancellationToken;
+            var release = new TaskCompletionSource<ISet<PubSubSubscriptionState>>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var cold = StreamId.Create("cold", Guid.NewGuid());
+            var warm = StreamId.Create("warm", Guid.NewGuid());
+            var coldId = new QualifiedStreamId("provider", cold);
+            var warmId = new QualifiedStreamId("provider", warm);
+            var pubSub = Substitute.For<IStreamPubSub>();
+            pubSub.RegisterProducer(default, default, cancellationToken).ReturnsForAnyArgs(call =>
+            {
+                if (call.ArgAt<QualifiedStreamId>(0).Equals(coldId))
+                {
+                    entered.TrySetResult();
+                    return release.Task;
+                }
+
+                return Task.FromResult<ISet<PubSubSubscriptionState>>(new HashSet<PubSubSubscriptionState>());
+            });
+
+            var queueId = QueueId.GetQueueId("queue", 0u, 0u);
+            var serializer = new FakeMemoryMessageBodySerializer();
+            var coldBatch = CreateMemoryBatch(cold, sequenceNumber: 1, serializer);
+            var warmBatch = CreateMemoryBatch(warm, sequenceNumber: 2, serializer);
+            var postReleaseBatch = CreateMemoryBatch(warm, sequenceNumber: 3, serializer);
+            var receiver = Substitute.For<IQueueAdapterReceiver>();
+            receiver.GetQueueMessagesAsync(Arg.Any<int>(), Arg.Any<CancellationToken>())
+                .Returns(
+                    Task.FromResult<IList<IBatchContainer>>([coldBatch]),
+                    Task.FromResult<IList<IBatchContainer>>([warmBatch]),
+                    Task.FromResult<IList<IBatchContainer>>([postReleaseBatch]),
+                    Task.FromResult<IList<IBatchContainer>>([]));
+
+            var purgePredicate = new ControllableTimePurgePredicate();
+            var bufferPool = new ObjectPool<FixedSizeBuffer>(() => new FixedSizeBuffer(1 << 12));
+            var queueCache = new MemoryPooledCache<FakeMemoryMessageBodySerializer>(
+                bufferPool,
+                purgePredicate,
+                NullLogger.Instance,
+                serializer,
+                cacheMonitor: null,
+                monitorWriteInterval: null,
+                purgeMetadataInterval: null);
+            var adapterCache = Substitute.For<IQueueAdapterCache>();
+            adapterCache.CreateQueueCache(Arg.Any<QueueId>()).Returns(queueCache);
+            var clock = new FakeTimeProvider();
+            var agent = CreateAgent(pubSub, queueId, receiver, adapterCache, clock);
+            var accessor = (PersistentStreamPullingAgent.ITestAccessor)agent;
+            await InitializeAgent(agent);
+
+            await accessor.RegisterStream(warmId, warmBatch.SequenceToken, clock.GetUtcNow().UtcDateTime);
+            var warmData = (await accessor.GetPubSubCache())[warmId];
+            var warmConsumer = new RecordingConsumer();
+            var warmConsumerData = warmData.AddConsumer(GuidId.GetGuidId(Guid.NewGuid()), warmId, warmConsumer, null, clock.GetUtcNow().UtcDateTime);
+            warmConsumerData.IsRegistered = true;
+            warmConsumerData.Cursor = queueCache.GetCacheCursor(warm, warmBatch.SequenceToken);
+
+            Task? registration = null;
+            try
+            {
+                // Poll 1: reads coldBatch and starts blocked cold-stream registration.
+                Assert.True(await accessor.ReadFromQueue(queueId, receiver, 1));
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+                registration = (await accessor.GetPubSubCache())[coldId].RegistrationTask;
+                Assert.NotNull(registration);
+
+                // Poll 2 (before purge threshold): warm stream keeps progressing while cold registration is blocked.
+                Assert.True(await accessor.ReadFromQueue(queueId, receiver, 1));
+                await warmConsumer.Delivered.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+                Assert.False(registration.IsCompleted);
+                Assert.Equal(warmBatch.SequenceToken.SequenceNumber, Assert.Single(warmConsumer.DeliveredTokens).SequenceNumber);
+                Assert.False(queueCache.IsUnderPressure());
+
+                // Poll 3 (purge threshold crossed): pinned cold batch must NOT be evicted, and backpressure must pause reads.
+                purgePredicate.ShouldPurge = true;
+                Assert.False(await accessor.ReadFromQueue(queueId, receiver, 1));
+                Assert.True(queueCache.IsUnderPressure());
+                await receiver.Received(2).GetQueueMessagesAsync(Arg.Any<int>(), Arg.Any<CancellationToken>());
+
+                // Verify coldBatch is still retained in MemoryPooledCache.
+                var coldCursorResult = ((IQueueCache)queueCache).TryGetCacheCursor(cold, coldBatch.SequenceToken);
+                Assert.Equal(QueueCacheCursorResultKind.Success, coldCursorResult.Kind);
+                using (var coldCursor = coldCursorResult.Cursor!)
+                {
+                    Assert.Equal(QueueCacheCursorMoveResultKind.Success, coldCursor.MoveNextWithResult().Kind);
+                    Assert.Equal(coldBatch.SequenceToken.SequenceNumber, coldCursor.GetCurrent(out _)!.SequenceToken.SequenceNumber);
+                }
+
+                // Release cold registration; pin disposal immediately clears backpressure and cold batch can be delivered.
+                release.SetResult(new HashSet<PubSubSubscriptionState>());
+                await registration.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+                Assert.False(queueCache.IsUnderPressure());
+
+                var coldData = (await accessor.GetPubSubCache())[coldId];
+                var coldConsumer = new RecordingConsumer
+                {
+                    OnDelivery = _ => Task.FromResult<StreamHandshakeToken?>(null),
+                };
+                var coldConsumerData = coldData.AddConsumer(
+                    GuidId.GetGuidId(Guid.NewGuid()), coldId, coldConsumer, null, clock.GetUtcNow().UtcDateTime);
+                coldConsumerData.IsRegistered = true;
+                coldConsumerData.Cursor = queueCache.GetCacheCursor(cold, coldBatch.SequenceToken);
+                await accessor.RunConsumerCursor(coldConsumerData);
+                Assert.Equal(coldBatch.SequenceToken.SequenceNumber, Assert.Single(coldConsumer.DeliveredTokens).SequenceNumber);
+
+                // Next read purges the now-unpinned aged items and resumes pulling from the queue.
+                Assert.True(await accessor.ReadFromQueue(queueId, receiver, 1));
+                await receiver.Received(3).GetQueueMessagesAsync(Arg.Any<int>(), Arg.Any<CancellationToken>());
+            }
+            finally
+            {
+                warmConsumer.ReleaseDelivery();
+                release.TrySetResult(new HashSet<PubSubSubscriptionState>());
+                if (registration is not null) await registration.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+                await accessor.Shutdown();
+            }
+
+            static MemoryBatchContainer<FakeMemoryMessageBodySerializer> CreateMemoryBatch(
+                StreamId streamId,
+                long sequenceNumber,
+                FakeMemoryMessageBodySerializer bodySerializer)
+            {
+                var data = MemoryMessageData.Create(streamId, new ArraySegment<byte>([1, 2, 3, 4]));
+                data.SequenceNumber = sequenceNumber;
+                return new MemoryBatchContainer<FakeMemoryMessageBodySerializer>(data, bodySerializer);
+            }
+        }
+
+        [TestSuite("BVT")]
+        [TestProvider("None")]
+        [TestArea("Streaming")]
+        [Fact, TestCategory("BVT"), TestCategory("Streaming")]
+        public async Task ReadFromQueue_PausesReadsDuringRegistrationForCacheWithoutPinSupport()
+        {
+            var cancellationToken = TestContext.Current.CancellationToken;
+            var registration = new TaskCompletionSource<ISet<PubSubSubscriptionState>>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var pubSub = Substitute.For<IStreamPubSub>();
+            pubSub.RegisterProducer(default, default, cancellationToken)
+                .ReturnsForAnyArgs(_ => registration.Task);
+
+            var queueId = QueueId.GetQueueId("queue", 0u, 0u);
+            var streamId = StreamId.Create("namespace", Guid.NewGuid());
+            var receiver = Substitute.For<IQueueAdapterReceiver>();
+            receiver.GetQueueMessagesAsync(Arg.Any<int>(), Arg.Any<CancellationToken>())
+                .Returns(Task.FromResult<IList<IBatchContainer>>(
+                [
+                    new TestBatchContainer(streamId, new EventSequenceTokenV2(1)),
+                ]));
+
+            // RecordingQueueCache does not implement eviction-protecting registration pins.
+            var adapterCache = Substitute.For<IQueueAdapterCache>();
+            adapterCache.CreateQueueCache(Arg.Any<QueueId>()).Returns(new RecordingQueueCache());
+            var agent = CreateAgent(pubSub, queueId, receiver, adapterCache);
+            var accessor = (PersistentStreamPullingAgent.ITestAccessor)agent;
+            await InitializeAgent(agent);
+
+            Task? registrationTask = null;
+            try
+            {
+                Assert.True(await accessor.ReadFromQueue(queueId, receiver, 1));
+                var cache = await accessor.GetPubSubCache();
+                registrationTask = Assert.Single(cache).Value.RegistrationTask;
+                Assert.NotNull(registrationTask);
+
+                // Without registration-pin support, reads stay paused until registration completes.
+                Assert.False(await accessor.ReadFromQueue(queueId, receiver, 1));
+                await receiver.Received(1).GetQueueMessagesAsync(Arg.Any<int>(), Arg.Any<CancellationToken>());
+
+                registration.SetResult(new HashSet<PubSubSubscriptionState>());
+                await registrationTask.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+
+                Assert.True(await accessor.ReadFromQueue(queueId, receiver, 1));
+                await receiver.Received(2).GetQueueMessagesAsync(Arg.Any<int>(), Arg.Any<CancellationToken>());
+            }
+            finally
+            {
+                registration.TrySetResult(new HashSet<PubSubSubscriptionState>());
+                if (registrationTask is not null) await registrationTask.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+                await accessor.Shutdown();
+            }
+        }
+
+        [TestSuite("BVT")]
+        [TestProvider("None")]
+        [TestArea("Streaming")]
+        [Fact, TestCategory("BVT"), TestCategory("Streaming")]
+        public async Task RemoveSubscriber_PreservesStreamEntryWhileRegistrationIsPending()
+        {
+            var cancellationToken = TestContext.Current.CancellationToken;
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<ISet<PubSubSubscriptionState>>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var registerCalls = 0;
+            var pubSub = Substitute.For<IStreamPubSub>();
+            pubSub.RegisterProducer(default, default, cancellationToken).ReturnsForAnyArgs(_ =>
+            {
+                Interlocked.Increment(ref registerCalls);
+                entered.TrySetResult();
+                return release.Task;
+            });
+
+            var queueId = QueueId.GetQueueId("queue", 0u, 0u);
+            var stream = StreamId.Create("cold", Guid.NewGuid());
+            var streamId = new QualifiedStreamId("provider", stream);
+            var batch1 = new TestBatchContainer(stream, new EventSequenceTokenV2(1));
+            var batch2 = new TestBatchContainer(stream, new EventSequenceTokenV2(2));
+            var receiver = Substitute.For<IQueueAdapterReceiver>();
+            receiver.GetQueueMessagesAsync(Arg.Any<int>(), Arg.Any<CancellationToken>())
+                .Returns(
+                    Task.FromResult<IList<IBatchContainer>>([batch1]),
+                    Task.FromResult<IList<IBatchContainer>>([batch2]));
+
+            var queueCache = new SimpleQueueCache(100, NullLogger.Instance);
+            var adapterCache = Substitute.For<IQueueAdapterCache>();
+            adapterCache.CreateQueueCache(Arg.Any<QueueId>()).Returns(queueCache);
+            var agent = CreateAgent(pubSub, queueId, receiver, adapterCache);
+            var accessor = (PersistentStreamPullingAgent.ITestAccessor)agent;
+            await InitializeAgent(agent);
+
+            Task? registration = null;
+            try
+            {
+                Assert.True(await accessor.ReadFromQueue(queueId, receiver, 1));
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+                var streamData = (await accessor.GetPubSubCache())[streamId];
+                registration = streamData.RegistrationTask;
+                Assert.NotNull(registration);
+
+                // Adding and removing a consumer while registration is still in flight must not
+                // evict the stream entry or trigger duplicate producer registration on the next read.
+                var subscriptionId = GuidId.GetGuidId(Guid.NewGuid());
+                streamData.AddConsumer(subscriptionId, streamId, new RecordingConsumer(), null, DateTime.UtcNow);
+                await agent.RemoveSubscriber(subscriptionId, streamId, cancellationToken);
+
+                Assert.True((await accessor.GetPubSubCache()).ContainsKey(streamId));
+                Assert.True(await accessor.ReadFromQueue(queueId, receiver, 1));
+                Assert.Equal(1, Volatile.Read(ref registerCalls));
+
+                release.SetResult(new HashSet<PubSubSubscriptionState>());
+                await registration.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+            }
+            finally
+            {
+                release.TrySetResult(new HashSet<PubSubSubscriptionState>());
+                if (registration is not null) await registration.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+                await accessor.Shutdown();
+            }
+        }
+
+        [TestSuite("BVT")]
+        [TestProvider("None")]
+        [TestArea("Streaming")]
+        [Fact, TestCategory("BVT"), TestCategory("Streaming")]
+        public async Task ReadFromQueue_MemoryPooledCache_HoldsRegistrationPinThroughSupersededHandshakeAndDeliversFirstBatch()
+        {
+            var cancellationToken = TestContext.Current.CancellationToken;
+            var cold = StreamId.Create("cold", Guid.NewGuid());
+            var warm = StreamId.Create("warm", Guid.NewGuid());
+            var coldId = new QualifiedStreamId("provider", cold);
+            var warmId = new QualifiedStreamId("provider", warm);
+            var coldSubId = GuidId.GetGuidId(Guid.NewGuid());
+            var coldConsumerGrainId = GrainId.Create("test-consumer", Guid.NewGuid().ToString("N"));
+
+            var handshake1Started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var handshake1Release = new TaskCompletionSource<StreamHandshakeToken?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var handshake2Started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var handshake2Release = new TaskCompletionSource<StreamHandshakeToken?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var deliveredTwoColdBatches = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var handshakeCallCount = 0;
+
+            var coldConsumer = new RecordingConsumer
+            {
+                OnHandshake = () =>
+                {
+                    var call = Interlocked.Increment(ref handshakeCallCount);
+                    if (call == 1)
+                    {
+                        handshake1Started.TrySetResult();
+                        return handshake1Release.Task;
+                    }
+
+                    handshake2Started.TrySetResult();
+                    return handshake2Release.Task;
+                },
+            };
+            coldConsumer.OnDelivery = _ =>
+            {
+                if (coldConsumer.DeliveredTokens.Count >= 2)
+                {
+                    deliveredTwoColdBatches.TrySetResult();
+                }
+
+                return Task.FromResult<StreamHandshakeToken?>(null);
+            };
+
+            var grainReferenceRuntime = Substitute.For<IGrainReferenceRuntime>();
+            var sharedRef = new GrainReferenceShared(
+                coldConsumerGrainId.Type,
+                GrainInterfaceType.Create("IStreamConsumerExtension"),
+                interfaceVersion: 0,
+                grainReferenceRuntime,
+                InvokeMethodOptions.None,
+                codecProvider: null!,
+                copyContextPool: null!,
+                serviceProvider: null!);
+            var consumerRef = new TestGrainReference(sharedRef, coldConsumerGrainId.Key);
+            grainReferenceRuntime.Cast(consumerRef, typeof(IStreamConsumerExtension)).Returns(coldConsumer);
+            var internalGrainFactory = Substitute.For<IInternalGrainFactory>();
+            internalGrainFactory.GetGrain(coldConsumerGrainId).Returns(consumerRef);
+
+            var pubSub = Substitute.For<IStreamPubSub>();
+            pubSub.RegisterProducer(default, default, cancellationToken).ReturnsForAnyArgs(call =>
+            {
+                if (call.ArgAt<QualifiedStreamId>(0).Equals(coldId))
+                {
+                    return Task.FromResult<ISet<PubSubSubscriptionState>>(new HashSet<PubSubSubscriptionState>
+                    {
+                        new(coldSubId, coldId, coldConsumerGrainId),
+                    });
+                }
+
+                return Task.FromResult<ISet<PubSubSubscriptionState>>(new HashSet<PubSubSubscriptionState>());
+            });
+
+            var queueId = QueueId.GetQueueId("queue", 0u, 0u);
+            var serializer = new FakeMemoryMessageBodySerializer();
+            var coldBatch1 = CreateMemoryBatch(cold, sequenceNumber: 1, serializer);
+            var warmBatch = CreateMemoryBatch(warm, sequenceNumber: 2, serializer);
+            var coldBatch2 = CreateMemoryBatch(cold, sequenceNumber: 3, serializer);
+            var receiver = Substitute.For<IQueueAdapterReceiver>();
+            receiver.GetQueueMessagesAsync(Arg.Any<int>(), Arg.Any<CancellationToken>())
+                .Returns(
+                    Task.FromResult<IList<IBatchContainer>>([coldBatch1]),
+                    Task.FromResult<IList<IBatchContainer>>([warmBatch, coldBatch2]),
+                    Task.FromResult<IList<IBatchContainer>>([]));
+
+            var purgePredicate = new ControllableTimePurgePredicate();
+            var bufferPool = new ObjectPool<FixedSizeBuffer>(() => new FixedSizeBuffer(1 << 12));
+            var queueCache = new MemoryPooledCache<FakeMemoryMessageBodySerializer>(
+                bufferPool,
+                purgePredicate,
+                NullLogger.Instance,
+                serializer,
+                cacheMonitor: null,
+                monitorWriteInterval: null,
+                purgeMetadataInterval: null);
+            var adapterCache = Substitute.For<IQueueAdapterCache>();
+            adapterCache.CreateQueueCache(Arg.Any<QueueId>()).Returns(queueCache);
+            var clock = new FakeTimeProvider();
+            var agent = CreateAgent(pubSub, queueId, receiver, adapterCache, clock, grainFactory: internalGrainFactory);
+            var accessor = (PersistentStreamPullingAgent.ITestAccessor)agent;
+            await InitializeAgent(agent);
+
+            await accessor.RegisterStream(warmId, warmBatch.SequenceToken, clock.GetUtcNow().UtcDateTime);
+            var warmData = (await accessor.GetPubSubCache())[warmId];
+            var warmConsumer = new RecordingConsumer();
+            var warmConsumerData = warmData.AddConsumer(GuidId.GetGuidId(Guid.NewGuid()), warmId, warmConsumer, null, clock.GetUtcNow().UtcDateTime);
+            warmConsumerData.IsRegistered = true;
+            warmConsumerData.Cursor = queueCache.GetCacheCursor(warm, warmBatch.SequenceToken);
+
+            Task? registration = null;
+            try
+            {
+                // Poll 1: reads coldBatch1, registers cold producer, and blocks inside the initial subscriber handshake.
+                Assert.True(await accessor.ReadFromQueue(queueId, receiver, 2));
+                await handshake1Started.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+                registration = (await accessor.GetPubSubCache())[coldId].RegistrationTask;
+                Assert.NotNull(registration);
+                Assert.False(registration.IsCompleted);
+
+                // Poll 2 (before purge threshold): warm stream delivers and coldBatch2 arrives while cold handshake is blocked.
+                Assert.True(await accessor.ReadFromQueue(queueId, receiver, 2));
+                await warmConsumer.Delivered.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+                Assert.Equal(warmBatch.SequenceToken.SequenceNumber, Assert.Single(warmConsumer.DeliveredTokens).SequenceNumber);
+                Assert.Empty(coldConsumer.DeliveredTokens);
+
+                // A newer AddSubscriber notification (cacheToken: null) supersedes the initial handshake.
+                await agent.RunOrQueueTask(() => agent.AddSubscriber(coldSubId, coldId, coldConsumerGrainId, filterData: null, cancellationToken));
+                await handshake2Started.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+
+                // Even if the superseded initial handshake exits before handshake #2 finishes,
+                // the registration pin must remain active across a purge until handshake #2 attaches its cursor.
+                handshake1Release.SetResult(null);
+                purgePredicate.ShouldPurge = true;
+                Assert.False(await accessor.ReadFromQueue(queueId, receiver, 2));
+                Assert.True(queueCache.IsUnderPressure());
+                Assert.False(registration.IsCompleted);
+
+                // Releasing handshake #2 attaches the cursor automatically at the preserved initial token (seq 1)
+                // and delivers both coldBatch1 and coldBatch2 without manually assigning a cursor.
+                handshake2Release.SetResult(null);
+                await registration.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+                await deliveredTwoColdBatches.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+
+                Assert.False(queueCache.IsUnderPressure());
+                Assert.Equal([1L, 3L], coldConsumer.DeliveredTokens.Select(t => t.SequenceNumber).ToArray());
+                Assert.Empty(coldConsumer.Errors);
+            }
+            finally
+            {
+                warmConsumer.ReleaseDelivery();
+                handshake1Release.TrySetResult(null);
+                handshake2Release.TrySetResult(null);
+                if (registration is not null) await registration.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+                await accessor.Shutdown();
+            }
+
+            static MemoryBatchContainer<FakeMemoryMessageBodySerializer> CreateMemoryBatch(
+                StreamId streamId,
+                long sequenceNumber,
+                FakeMemoryMessageBodySerializer bodySerializer)
+            {
+                var data = MemoryMessageData.Create(streamId, new ArraySegment<byte>([1, 2, 3, 4]));
+                data.SequenceNumber = sequenceNumber;
+                return new MemoryBatchContainer<FakeMemoryMessageBodySerializer>(data, bodySerializer);
+            }
+        }
+
+        private sealed class TestGrainReference(GrainReferenceShared shared, IdSpan key) : GrainReference(shared, key);
+
+        private sealed class ControllableTimePurgePredicate()
+            : TimePurgePredicate(TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(30))
+        {
+            public bool ShouldPurge { get; set; }
+
+            public override bool ShouldPurgeFromTime(TimeSpan timeInCache, TimeSpan relativeAge) => ShouldPurge;
+        }
+
+        private sealed class FakeMemoryMessageBodySerializer : IMemoryMessageBodySerializer
+        {
+            public ArraySegment<byte> Serialize(MemoryMessageBody body) => new([1, 2, 3, 4]);
+
+            public MemoryMessageBody Deserialize(ArraySegment<byte> bodyBytes)
+                => new([1], requestContext: null);
+        }
+
         private static PersistentStreamPullingAgent CreateAgent(
             IStreamPubSub? pubSub,
             QueueId queueId,
@@ -460,7 +988,8 @@ namespace UnitTests.StreamingTests
             IQueueAdapterCache? queueAdapterCache = null,
             TimeProvider? timeProvider = null,
             StreamPullingAgentOptions? options = null,
-            IStreamFailureHandler? failureHandler = null)
+            IStreamFailureHandler? failureHandler = null,
+            IInternalGrainFactory? grainFactory = null)
         {
             var siloAddress = SiloAddress.New(IPAddress.Loopback, 11111, 1);
             var localSiloDetails = Substitute.For<ILocalSiloDetails>();
@@ -506,7 +1035,8 @@ namespace UnitTests.StreamingTests
                 new FixedBackoff(TimeSpan.FromMilliseconds(1)),
                 new FixedBackoff(TimeSpan.FromMilliseconds(1)),
                 timeProvider ?? TimeProvider.System,
-                shared);
+                shared,
+                grainFactory: grainFactory);
         }
 
         private sealed class RecordingSimpleQueueCache()
