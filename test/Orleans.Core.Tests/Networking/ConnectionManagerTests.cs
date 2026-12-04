@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.IO.Pipelines;
 using System.Net;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -99,7 +100,7 @@ public class ConnectionManagerTests
             var rejectedAddress = SiloAddress.New(new IPEndPoint(IPAddress.Loopback, 12346), 1);
             await Assert.ThrowsAsync<OperationCanceledException>(() => rig.Manager.GetConnection(rejectedAddress).AsTask());
 
-            var (connection, context) = rig.CreateSiloConnection();
+            var (connection, context) = rig.CreateSiloConnection(rig.Address);
             await using var peer = new DefaultConnectionContext { Transport = context.PeerTransport };
             attempt.Completion.SetResult(connection);
             await rig.PreambleHelper.Write(peer, new ConnectionPreamble
@@ -199,6 +200,38 @@ public class ConnectionManagerTests
         await rig.Manager.Close(CancellationToken.None).WaitAsync(TestTimeout, TestContext.Current.CancellationToken);
         Assert.Throws<ObjectDisposedException>(() => rig.ShutdownSource.Token);
         Assert.Equal(1, connection.TransportContext.DisposeCount);
+    }
+
+    [Theory]
+    [InlineData("127.0.0.2", 1)]
+    [InlineData("127.0.0.1", 2)]
+    public async Task GetConnection_RejectsLocalSiloAtStaleAddress(string address, int generation)
+    {
+        await using var rig = new TestRig();
+        var requestedAddress = SiloAddress.New(new IPEndPoint(IPAddress.Parse(address), rig.LocalAddress.Endpoint.Port), generation);
+        var (connection, acquisition) = await rig.StartSelfConnection(requestedAddress);
+        var error = await Record.ExceptionAsync(() => acquisition.WaitAsync(TestTimeout, TestContext.Current.CancellationToken));
+        MarkMessageReceived(connection);
+
+        Assert.Null(rig.Manager.GetElapsedSinceLastMessageReceived(requestedAddress));
+        Assert.False(rig.Manager.TryGetConnection(requestedAddress, out _));
+        Assert.Equal(0, rig.Manager.ConnectionCount);
+        Assert.Equal(requestedAddress, connection.RemoteSiloAddress);
+        Assert.IsType<ConnectionAbortedException>(Assert.IsType<ConnectionFailedException>(error).InnerException);
+
+        [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "MarkMessageReceived")]
+        static extern void MarkMessageReceived(Connection connection);
+    }
+
+    [Fact]
+    public async Task GetConnection_AcceptsLocalSiloAtWildcardGeneration()
+    {
+        await using var rig = new TestRig();
+        var requestedAddress = SiloAddress.New(rig.LocalAddress.Endpoint, 0);
+        var (connection, acquisition) = await rig.StartSelfConnection(requestedAddress);
+
+        Assert.Same(connection, await acquisition.WaitAsync(TestTimeout, TestContext.Current.CancellationToken));
+        Assert.Equal(rig.LocalAddress, connection.RemoteSiloAddress);
     }
 
     [Fact]
@@ -371,6 +404,7 @@ public class ConnectionManagerTests
         }
 
         public SiloAddress Address { get; } = SiloAddress.New(new IPEndPoint(IPAddress.Loopback, 12345), 1);
+        public SiloAddress LocalAddress { get; } = SiloAddress.New(new IPEndPoint(IPAddress.Loopback, 12344), 1);
         public ConnectionManager Manager { get; }
         public TestConnectionFactory Factory { get; }
         public CancellationTokenSource ShutdownSource { get; }
@@ -388,13 +422,30 @@ public class ConnectionManagerTests
             return connection;
         }
 
-        public (SiloConnection Connection, TestConnectionContext Context) CreateSiloConnection()
+        public async Task<(SiloConnection Connection, Task<Connection> Acquisition)> StartSelfConnection(SiloAddress requestedAddress)
+        {
+            var acquisition = Manager.GetConnection(requestedAddress).AsTask();
+            var attempt = await Factory.NextAttempt();
+            var (connection, context) = CreateSiloConnection(requestedAddress);
+            await using var peer = new DefaultConnectionContext { Transport = context.PeerTransport };
+            attempt.Completion.SetResult(connection);
+            await PreambleHelper.Write(peer, new ConnectionPreamble
+            {
+                NodeIdentity = Constants.SiloDirectConnectionId,
+                NetworkProtocolVersion = NetworkProtocolVersion.Version1,
+                SiloAddress = LocalAddress,
+                ClusterId = connection.LocalClusterId
+            });
+            return (connection, acquisition);
+        }
+
+        public (SiloConnection Connection, TestConnectionContext Context) CreateSiloConnection(SiloAddress requestedAddress)
         {
             var context = new TestConnectionContext(blockDisposal: false);
             var local = Substitute.For<ILocalSiloDetails>();
-            local.SiloAddress.Returns(SiloAddress.New(new IPEndPoint(IPAddress.Loopback, 12344), 1));
+            local.SiloAddress.Returns(LocalAddress);
             local.ClusterId.Returns("test-cluster");
-            var connection = new SiloConnection(Address, context, _middleware, null!, local, Manager, _options, _shared, null!, PreambleHelper);
+            var connection = new SiloConnection(requestedAddress, context, _middleware, null!, local, Manager, _options, _shared, null!, PreambleHelper);
             _connections.Add((connection, context));
             return (connection, context);
         }
