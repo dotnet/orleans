@@ -4,6 +4,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Threading.Channels;
 using Microsoft.Accordant;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Time.Testing;
 using Orleans.Diagnostics;
 using Orleans.GrainDirectory;
 using Orleans.Metadata;
@@ -12,6 +13,7 @@ using Orleans.Runtime.Diagnostics;
 using Orleans.Runtime.GrainDirectory;
 using Orleans.Runtime.Scheduler;
 using Orleans.TestingHost;
+using Orleans.TestingHost.Diagnostics;
 using TestExtensions;
 using Xunit;
 
@@ -22,6 +24,7 @@ namespace UnitTests.ActivationsLifeCycleTests;
 /// mirror of the last completed setup phase, and a deactivation request during setup is recorded intent rather than a state.
 /// </summary>
 [TestSuite("BVT"), TestProvider("None"), TestCategory("BVT")]
+[Collection(nameof(ActivationAssertionRecorder))]
 public class ActivationStateMachineTests(ActivationStateMachineTests.Fixture fixture) : IClassFixture<ActivationStateMachineTests.Fixture>
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(30);
@@ -56,16 +59,44 @@ public class ActivationStateMachineTests(ActivationStateMachineTests.Fixture fix
         [
             (ActivationState.Constructing, ActivationState.Disposing),
             (ActivationState.Registering, ActivationState.Disposing),
-            (ActivationState.Rehydrating, ActivationState.Unregistering),
             (ActivationState.Starting, ActivationState.Stopping),
             (ActivationState.Activating, ActivationState.Stopping),
         ];
 
         foreach (var (failed, entry) in expected)
         {
+            Assert.True(failed.CanFail());
             Assert.Equal(entry, failed.GetFailureTeardownEntry());
             Assert.True(ActivationStateExtensions.IsValidTransition(failed, entry));
         }
+    }
+
+    [Fact]
+    public void MirrorAndRangePredicates_PartitionStatesSymmetrically()
+    {
+        var states = Enum.GetValues<ActivationState>();
+        Assert.Equal(ActivationState.Active, ActivationState.Active.GetMirror());
+        Assert.Equal((byte)ActivationState.Active, (byte)(ActivationState.Destroyed - ActivationState.Active));
+
+        foreach (var state in states)
+        {
+            var mirror = state.GetMirror();
+            Assert.True(Enum.IsDefined(mirror), $"Mirror of {state} ({mirror}) must be a defined state.");
+            Assert.Equal(state, mirror.GetMirror());
+
+            var buckets = (state.IsSettingUp() ? 1 : 0) + (state is ActivationState.Active ? 1 : 0) + (state.IsTearingDown() ? 1 : 0);
+            Assert.Equal(1, buckets);
+
+            Assert.Equal(state is > ActivationState.Active and < ActivationState.Disposing, state.IsTearingDownBeforeDisposal());
+            Assert.Equal(state is ActivationState.Disposing or ActivationState.Destroyed, state.IsDisposingOrDestroyed());
+
+            if (!state.CanFail())
+            {
+                Assert.Throws<ArgumentOutOfRangeException>(() => state.GetFailureTeardownEntry());
+            }
+        }
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => ActivationState.Destroyed.GetNext());
     }
 
     [Fact]
@@ -94,7 +125,6 @@ public class ActivationStateMachineTests(ActivationStateMachineTests.Fixture fix
             (ActivationState.Registering, ActivationState.Unregistering),
             (ActivationState.Registering, ActivationState.Disposing),
             (ActivationState.Rehydrating, ActivationState.Dehydrating),
-            (ActivationState.Rehydrating, ActivationState.Unregistering),
             (ActivationState.Starting, ActivationState.Stopping),
             (ActivationState.Activating, ActivationState.Deactivating),
             (ActivationState.Activating, ActivationState.Stopping),
@@ -132,8 +162,9 @@ public class ActivationStateMachineTests(ActivationStateMachineTests.Fixture fix
 
         // The generated sequences overlap heavily, so run a subset which still covers every model transition they cover.
         var (cases, transitions) = ActivationLifecycleModel.SelectTransitionCover(generated);
-        Assert.NotEmpty(cases);
-        TestContext.Current.TestOutputHelper?.WriteLine($"Running {cases.Count} of {generated.Count} generated cases, covering {transitions} model transitions.");
+        var reachableTransitions = ActivationLifecycleModel.CountReachableTransitions(initial);
+        Assert.Equal(reachableTransitions, transitions);
+        TestContext.Current.TestOutputHelper?.WriteLine($"Running {cases.Count} of {generated.Count} generated cases, covering all {transitions} reachable model transitions.");
 
         var context = spec.CreateTestingContext();
         context.RequestPrinter = request => request?.ToString() ?? "<null>";
@@ -169,6 +200,7 @@ public class ActivationStateMachineTests(ActivationStateMachineTests.Fixture fix
                         finally
                         {
                             await executor.DisposeAsync();
+                            ActivationAssertionRecorder.AssertNone();
                         }
                     }
                 },
@@ -289,7 +321,8 @@ public class ActivationStateMachineTests(ActivationStateMachineTests.Fixture fix
 
     /// <summary>
     /// A deactivation request which arrives after <c>OnActivateAsync</c> returns and passes its cancellation check, but before the activation
-    /// becomes active, finds activation completed. Teardown therefore starts at Deactivating and runs <c>OnDeactivateAsync</c>.
+    /// becomes active, finds activation committed. Activation emits <see cref="GrainLifecycleEvents.Activated"/>, and teardown starts at
+    /// Deactivating and runs <c>OnDeactivateAsync</c>.
     /// </summary>
     [Fact]
     public async Task DeactivationAfterActivationCompletes_RunsOnDeactivateAsync()
@@ -315,11 +348,202 @@ public class ActivationStateMachineTests(ActivationStateMachineTests.Fixture fix
         Assert.Equal(new ActivationLifecycleObservation(ActivationState.Registering, ActivationState.Registering, false), await executor.Execute(ActivationLifecycleOperation.Activate));
         Assert.Equal(new ActivationLifecycleObservation(ActivationState.Starting, ActivationState.Starting, false), await executor.Execute(ActivationLifecycleOperation.Release));
         Assert.Equal(new ActivationLifecycleObservation(ActivationState.Activating, ActivationState.Activating, false), await executor.Execute(ActivationLifecycleOperation.Release));
-        Assert.Equal(new ActivationLifecycleObservation(ActivationState.Deactivating, ActivationState.Deactivating, true), await executor.Execute(ActivationLifecycleOperation.Release));
+
+        // Activation committed (emitting Activated), then FinishDeactivating immediately enters Deactivating.
+        executor.Gate.Release();
+        Assert.Equal(ActivationState.Active, await executor.Gate.ReadObservation());
+        Assert.Equal(ActivationState.Deactivating, await executor.Gate.ReadObservation());
+        Assert.Equal(ActivationState.Deactivating, executor.Activation!.State);
+        Assert.True(executor.Activation.IsDeactivationRequested);
+
         Assert.Equal(new ActivationLifecycleObservation(ActivationState.Stopping, ActivationState.Stopping, true), await executor.Execute(ActivationLifecycleOperation.Release));
         Assert.Equal(new ActivationLifecycleObservation(ActivationState.Unregistering, ActivationState.Unregistering, true), await executor.Execute(ActivationLifecycleOperation.Release));
         Assert.Equal(new ActivationLifecycleObservation(ActivationState.Destroyed, ActivationState.Destroyed, true), await executor.Execute(ActivationLifecycleOperation.Release));
         executor.AssertQuiescent();
+    }
+
+    [Fact]
+    public async Task Deactivate_WithDisposedCancellationToken_LeavesActivationStateUnchanged()
+    {
+        await using var executor = new ActivationLifecycleExecutor(fixture);
+        await executor.Execute(ActivationLifecycleOperation.Activate);
+        await executor.Execute(ActivationLifecycleOperation.Release);
+        await executor.Execute(ActivationLifecycleOperation.Release);
+        await executor.Execute(ActivationLifecycleOperation.Release);
+        var activation = executor.Activation!;
+        Assert.Equal(ActivationState.Active, activation.State);
+
+        var disposedCts = new CancellationTokenSource();
+        disposedCts.Dispose();
+        Assert.Throws<ObjectDisposedException>(() =>
+            activation.Deactivate(new(DeactivationReasonCode.ApplicationRequested, "Disposed token."), disposedCts.Token));
+
+        Assert.Equal(ActivationState.Active, activation.State);
+        Assert.False(activation.IsDeactivationRequested);
+
+        // Verify a subsequent valid deactivation records its own reason (the failed call did not mutate DeactivationReason).
+        using var events = new DiagnosticEventCollector(GrainLifecycleEvents.ListenerName);
+        var deactivating = events.WaitForEventAsync(nameof(GrainLifecycleEvents.Deactivating),
+            e => e.Payload is GrainLifecycleEvents.Deactivating d && ReferenceEquals(d.GrainContext, activation), Timeout, Cancellation);
+        activation.Deactivate(new(DeactivationReasonCode.ActivationIdle, "Valid deactivation."), Cancellation);
+        var recordedReason = Assert.IsType<GrainLifecycleEvents.Deactivating>((await deactivating).Payload).Reason;
+        Assert.Equal(DeactivationReasonCode.ActivationIdle, recordedReason.ReasonCode);
+
+        Assert.Equal(ActivationState.Deactivating, await executor.Gate.ReadObservation());
+        Assert.Equal(new ActivationLifecycleObservation(ActivationState.Stopping, ActivationState.Stopping, true), await executor.Execute(ActivationLifecycleOperation.Release));
+        Assert.Equal(new ActivationLifecycleObservation(ActivationState.Unregistering, ActivationState.Unregistering, true), await executor.Execute(ActivationLifecycleOperation.Release));
+        Assert.Equal(new ActivationLifecycleObservation(ActivationState.Destroyed, ActivationState.Destroyed, true), await executor.Execute(ActivationLifecycleOperation.Release));
+        executor.AssertQuiescent();
+    }
+
+    [Fact]
+    public async Task DeactivatingObserverThrowing_AfterRegisterFailure_StillUnregisters()
+    {
+        await using var executor = new ActivationLifecycleExecutor(fixture);
+        await executor.Execute(ActivationLifecycleOperation.Activate);
+        var activation = executor.Activation!;
+        Assert.Equal(ActivationState.Registering, activation.State);
+
+        using (GrainLifecycleEvents.AllEvents.Subscribe(new ThrowingLifecycleObserver(activation, onDeactivating: true, onDeactivated: false)))
+        {
+            Assert.Equal(new ActivationLifecycleObservation(ActivationState.Unregistering, ActivationState.Unregistering, true), await executor.Execute(ActivationLifecycleOperation.Fail));
+        }
+
+        Assert.Equal(new ActivationLifecycleObservation(ActivationState.Destroyed, ActivationState.Destroyed, true), await executor.Execute(ActivationLifecycleOperation.Release));
+        executor.AssertQuiescent();
+    }
+
+    [Fact]
+    public async Task DeactivatedObserverThrowing_StillTransitionsToDestroyedAndRemovesFromCatalog()
+    {
+        await using var executor = new ActivationLifecycleExecutor(fixture);
+        await executor.Execute(ActivationLifecycleOperation.Activate);
+        await executor.Execute(ActivationLifecycleOperation.Release);
+        await executor.Execute(ActivationLifecycleOperation.Release);
+        await executor.Execute(ActivationLifecycleOperation.Release);
+        var activation = executor.Activation!;
+
+        using (GrainLifecycleEvents.AllEvents.Subscribe(new ThrowingLifecycleObserver(activation, onDeactivating: false, onDeactivated: true)))
+        {
+            await executor.Execute(ActivationLifecycleOperation.Deactivate);
+            await executor.Execute(ActivationLifecycleOperation.Release);
+            await executor.Execute(ActivationLifecycleOperation.Release);
+            Assert.Equal(new ActivationLifecycleObservation(ActivationState.Destroyed, ActivationState.Destroyed, true), await executor.Execute(ActivationLifecycleOperation.Release));
+        }
+
+        Assert.Equal(ActivationState.Destroyed, activation.State);
+        Assert.True(activation.Deactivated.IsCompletedSuccessfully);
+        Assert.False(fixture.HostedCluster.TryGetGrainContext(activation.GrainId, out _));
+        executor.AssertQuiescent();
+    }
+
+    [Fact]
+    public async Task TeardownBeforeDisposal_AllowsLocalRequestsAndCheckRuntimeContext_AndSettlesActivationReadyOnDestroyed()
+    {
+        // Part 1: WaitForActivationReadyAsync stays pending through Unregistering and settles only on Destroyed after catalog removal.
+        await using (var executor = new ActivationLifecycleExecutor(fixture))
+        {
+            await executor.Execute(ActivationLifecycleOperation.Activate);
+            var activation = executor.Activation!;
+
+            var readyTask = activation.WaitForActivationReadyAsync(Cancellation).AsTask();
+            Assert.False(readyTask.IsCompleted);
+
+            await executor.Execute(ActivationLifecycleOperation.Deactivate);
+            Assert.True(activation.IsTerminating);
+            Assert.Equal(ActivationState.Registering, activation.State);
+
+            await executor.Execute(ActivationLifecycleOperation.Release);
+            Assert.Equal(ActivationState.Unregistering, activation.State);
+            Assert.False(readyTask.IsCompleted);
+
+            // GrainRuntime.CheckRuntimeContext succeeds during teardown before disposal.
+            GrainRuntime.CheckRuntimeContext(activation);
+
+            // Release Unregistering -> Disposing -> Destroyed; WaitForActivationReadyAsync settles only after catalog removal.
+            await executor.Execute(ActivationLifecycleOperation.Release);
+            await readyTask.WaitAsync(Timeout, Cancellation);
+            Assert.Equal(ActivationState.Destroyed, activation.State);
+            Assert.False(fixture.HostedCluster.TryGetGrainContext(activation.GrainId, out _));
+
+            // Once Destroyed, CheckRuntimeContext throws and local-only requests are rejected.
+            Assert.Throws<InvalidOperationException>(() => GrainRuntime.CheckRuntimeContext(activation));
+            var grain = Assert.IsAssignableFrom<IGrainBase>(activation.GrainInstance);
+            await Assert.ThrowsAnyAsync<Exception>(() => grain.RunRequestAsync(_ => Task.CompletedTask, Cancellation).WaitAsync(Timeout, Cancellation));
+            executor.AssertQuiescent();
+        }
+
+        // Part 2: While Deactivating with an in-flight turn, local-only system requests still execute via ProcessPendingRequests.
+        await using (var executor = new ActivationLifecycleExecutor(fixture))
+        {
+            await executor.Execute(ActivationLifecycleOperation.Activate);
+            await executor.Execute(ActivationLifecycleOperation.Release);
+            await executor.Execute(ActivationLifecycleOperation.Release);
+            await executor.Execute(ActivationLifecycleOperation.Release);
+            var activation = executor.Activation!;
+            var grain = Assert.IsAssignableFrom<IGrainBase>(activation.GrainInstance);
+            Assert.Equal(ActivationState.Active, activation.State);
+
+            var turnEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var turnRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var inFlightTurn = grain.RunRequestAsync(async _ =>
+            {
+                turnEntered.TrySetResult();
+                await turnRelease.Task;
+            }, Cancellation);
+            await turnEntered.Task.WaitAsync(Timeout, Cancellation);
+
+            // Request deactivation while the turn is running: State enters Deactivating immediately while FinishDeactivating waits for the turn.
+            activation.Deactivate(new(DeactivationReasonCode.ApplicationRequested, "Deactivate during turn."), Cancellation);
+            Assert.Equal(ActivationState.Deactivating, activation.State);
+
+            // A local-only always-interleave request executes while State is Deactivating.
+            var localExecuted = false;
+            await grain.RunRequestAsync(_ =>
+            {
+                localExecuted = true;
+                return Task.CompletedTask;
+            }, new LocalRequestOptions { Interleave = true }, Cancellation).WaitAsync(Timeout, Cancellation);
+            Assert.True(localExecuted);
+
+            turnRelease.TrySetResult();
+            await inFlightTurn.WaitAsync(Timeout, Cancellation);
+            Assert.Equal(ActivationState.Deactivating, await executor.Gate.ReadObservation());
+            await executor.Execute(ActivationLifecycleOperation.Release);
+            await executor.Execute(ActivationLifecycleOperation.Release);
+            await executor.Execute(ActivationLifecycleOperation.Release);
+            executor.AssertQuiescent();
+        }
+    }
+
+    private sealed class ThrowingLifecycleObserver(ActivationData target, bool onDeactivating, bool onDeactivated)
+        : IObserver<GrainLifecycleEvents.LifecycleEvent>
+    {
+        public void OnCompleted()
+        {
+        }
+
+        public void OnError(Exception error)
+        {
+        }
+
+        public void OnNext(GrainLifecycleEvents.LifecycleEvent value)
+        {
+            if (!ReferenceEquals(value.GrainContext, target))
+            {
+                return;
+            }
+
+            if (onDeactivating && value is GrainLifecycleEvents.Deactivating)
+            {
+                throw new InvalidOperationException("Injected Deactivating observer failure.");
+            }
+
+            if (onDeactivated && value is GrainLifecycleEvents.Deactivated)
+            {
+                throw new InvalidOperationException("Injected Deactivated observer failure.");
+            }
+        }
     }
 
     public sealed class Fixture : BaseInProcessTestClusterFixture
@@ -333,6 +557,8 @@ public class ActivationStateMachineTests(ActivationStateMachineTests.Fixture fix
             builder.Options.InitialSilosCount = 1;
             builder.ConfigureSilo((_, silo) =>
             {
+                silo.Services.AddKeyedSingleton<TimeProvider>(TimeProviderNames.SystemTimers, new FakeTimeProvider());
+                silo.Services.AddKeyedSingleton<TimeProvider>(TimeProviderNames.ActivationManagement, new FakeTimeProvider());
                 silo.Services.AddSingleton<PhaseGateRegistry>();
                 silo.Services.AddSingleton<PhaseGateDirectory>();
                 silo.Services.AddSingleton<IGrainDirectoryResolver, PhaseGateDirectoryResolver>();
@@ -388,11 +614,17 @@ public class ActivationStateMachineTests(ActivationStateMachineTests.Fixture fix
                         _phase = await Gate.ReadObservation();
                         break;
                     case ActivationLifecycleOperation.Deactivate:
-                        var wasActive = Activation!.State is ActivationState.Active;
+                        var stateBeforeDeactivate = Activation!.State;
                         Activation.Deactivate(new(DeactivationReasonCode.ApplicationRequested, "Activation state machine test."), Cancellation);
 
+                        // A deactivation request during a gated setup phase must cancel that phase's setup token.
+                        if (stateBeforeDeactivate.IsSettingUp() && ActivationLifecycleModel.IsGated(stateBeforeDeactivate))
+                        {
+                            Assert.True(Gate.IsCurrentTokenCanceled, $"Deactivate during {stateBeforeDeactivate} did not cancel the setup token.");
+                        }
+
                         // Only an active activation changes state. During setup, the request is recorded intent.
-                        if (wasActive)
+                        if (stateBeforeDeactivate is ActivationState.Active)
                         {
                             _phase = await Gate.ReadObservation();
                         }
@@ -410,7 +642,13 @@ public class ActivationStateMachineTests(ActivationStateMachineTests.Fixture fix
 
                         break;
                     case ActivationLifecycleOperation.Dispose:
-                        await Activation!.DisposeAsync().AsTask().WaitAsync(Timeout, Cancellation);
+                        var stateBeforeDispose = Activation!.State;
+                        await Activation.DisposeAsync().AsTask().WaitAsync(Timeout, Cancellation);
+                        if (stateBeforeDispose.IsSettingUp() && ActivationLifecycleModel.IsGated(stateBeforeDispose))
+                        {
+                            Assert.True(Gate.IsCurrentTokenCanceled, $"Dispose during {stateBeforeDispose} did not cancel the setup token.");
+                        }
+
                         if (Activation.IsDeactivationRequested)
                         {
                             // The deactivation operation resumes once its pending callback completes. Later callbacks are recorded without
@@ -423,6 +661,8 @@ public class ActivationStateMachineTests(ActivationStateMachineTests.Fixture fix
                         {
                             // Forced disposal disposes resources only. Its caller removes the activation from the catalog, as ActivationDirectory disposal does.
                             _fixture.Catalog.UnregisterMessageTarget(Activation);
+                            Gate.ReleaseAll();
+                            await DrainActivationScheduler();
                             _phase = Activation.State;
                         }
 
@@ -464,10 +704,17 @@ public class ActivationStateMachineTests(ActivationStateMachineTests.Fixture fix
         public async ValueTask DisposeAsync()
         {
             Gate.ReleaseAll();
-            if (Activation is { } activation && !activation.State.IsDisposingOrDestroyed())
+            if (Activation is { } activation)
             {
-                activation.Deactivate(new(DeactivationReasonCode.ApplicationRequested, "Activation state machine test cleanup."), Cancellation);
-                await activation.Deactivated.WaitAsync(Timeout, Cancellation);
+                if (!activation.State.IsDisposingOrDestroyed())
+                {
+                    activation.Deactivate(new(DeactivationReasonCode.ApplicationRequested, "Activation state machine test cleanup."), Cancellation);
+                    await activation.Deactivated.WaitAsync(Timeout, Cancellation);
+                }
+                else
+                {
+                    await DrainActivationScheduler();
+                }
             }
         }
     }
@@ -512,6 +759,12 @@ internal partial class ActivationLifecycleModelState : State
     public ActivationState Phase { get; set; }
 
     public bool DeactivationRequested { get; set; }
+
+    public bool CompletedActivation { get; set; }
+
+    public bool MigrationRequested { get; set; }
+
+    public bool TeardownError { get; set; }
 }
 
 /// <summary>
@@ -531,17 +784,20 @@ internal static class ActivationLifecycleModel
     };
 
     /// <summary>
-    /// Gets whether a migration request is accepted: from the start of the grain lifecycle until teardown decides whether to migrate.
+    /// Gets whether a migration request is accepted: only while Active, or idempotently while already migrating before Dehydrating.
     /// </summary>
-    public static bool AcceptsMigration(ActivationState phase) => phase is >= ActivationState.Starting and < ActivationState.Dehydrating;
+    public static bool AcceptsMigration(ActivationLifecycleModelState state) =>
+        state.Phase is ActivationState.Active
+        || (state.Phase is ActivationState.Deactivating or ActivationState.Stopping && state.MigrationRequested);
 
     public static void Apply(ActivationLifecycleOperation kind, ActivationLifecycleModelState state)
     {
         var phase = state.Phase;
         var requested = state.DeactivationRequested;
+        var acceptsMigration = kind is ActivationLifecycleOperation.Migrate && AcceptsMigration(state);
         // A destroyed activation ignores deactivation requests.
         var requests = kind is ActivationLifecycleOperation.Deactivate && phase is not ActivationState.Destroyed
-            || kind is ActivationLifecycleOperation.Migrate && AcceptsMigration(phase);
+            || acceptsMigration;
         state.Phase = (kind, phase) switch
         {
             (ActivationLifecycleOperation.Activate, _) => ActivationState.Registering,
@@ -564,8 +820,7 @@ internal static class ActivationLifecycleModel
             (ActivationLifecycleOperation.Release, ActivationState.Activating) => requested ? ActivationState.Stopping : ActivationState.Active,
             (ActivationLifecycleOperation.Fail, ActivationState.Starting or ActivationState.Activating) => ActivationState.Stopping,
 
-            // Teardown continues past failures. Dehydrating does not migrate: the activation is the only placement candidate, and a
-            // migration requested during setup is discarded.
+            // Teardown continues past failures. Dehydrating does not migrate: the activation is the only placement candidate.
             (_, ActivationState.Deactivating) => ActivationState.Stopping,
             (_, ActivationState.Stopping) => ActivationState.Unregistering,
             (_, ActivationState.Unregistering) => ActivationState.Destroyed,
@@ -575,7 +830,68 @@ internal static class ActivationLifecycleModel
         state.DeactivationRequested = requested
             || requests
             || kind is ActivationLifecycleOperation.Fail && phase.IsSettingUp();
+
+        if (state.Phase is ActivationState.Active)
+        {
+            state.CompletedActivation = true;
+        }
+
+        if (acceptsMigration && phase is ActivationState.Active)
+        {
+            state.MigrationRequested = true;
+        }
+
+        if (kind is ActivationLifecycleOperation.Fail && phase is ActivationState.Deactivating or ActivationState.Stopping)
+        {
+            state.TeardownError = true;
+        }
     }
+
+    private static (ActivationState Phase, bool DeactivationRequested, bool CompletedActivation, bool MigrationRequested, bool TeardownError) ToKey(ActivationLifecycleModelState state) =>
+        (state.Phase, state.DeactivationRequested, state.CompletedActivation, state.MigrationRequested, state.TeardownError);
+
+    /// <summary>
+    /// Counts all reachable (state, operation) transitions of the model from <paramref name="initial"/>.
+    /// </summary>
+    public static int CountReachableTransitions(ActivationLifecycleModelState initial)
+    {
+        var visited = new HashSet<(ActivationState, bool, bool, bool, bool)>();
+        var queue = new Queue<ActivationLifecycleModelState>();
+        visited.Add(ToKey(initial));
+        queue.Enqueue(Clone(initial));
+        var transitions = 0;
+
+        while (queue.Count > 0)
+        {
+            var current = queue.Dequeue();
+            foreach (var kind in Enum.GetValues<ActivationLifecycleOperation>())
+            {
+                if (!CanApply(kind, current))
+                {
+                    continue;
+                }
+
+                transitions++;
+                var next = Clone(current);
+                Apply(kind, next);
+                if (visited.Add(ToKey(next)))
+                {
+                    queue.Enqueue(next);
+                }
+            }
+        }
+
+        return transitions;
+    }
+
+    private static ActivationLifecycleModelState Clone(ActivationLifecycleModelState state) => new()
+    {
+        Phase = state.Phase,
+        DeactivationRequested = state.DeactivationRequested,
+        CompletedActivation = state.CompletedActivation,
+        MigrationRequested = state.MigrationRequested,
+        TeardownError = state.TeardownError,
+    };
 
     /// <summary>
     /// Selects test cases which together cover every model transition which <paramref name="cases"/> cover, greedily taking the case which
@@ -586,12 +902,12 @@ internal static class ActivationLifecycleModel
     {
         var caseTransitions = cases.Select(static testCase =>
         {
-            var transitions = new HashSet<(ActivationState, bool, ActivationLifecycleOperation)>();
+            var transitions = new HashSet<(ActivationState, bool, bool, bool, bool, ActivationLifecycleOperation)>();
             var state = new ActivationLifecycleModelState();
             foreach (var call in testCase.OperationCalls)
             {
                 var kind = ((ActivationLifecycleRequest)call.OperationInput.Request).Kind;
-                transitions.Add((state.Phase, state.DeactivationRequested, kind));
+                transitions.Add((state.Phase, state.DeactivationRequested, state.CompletedActivation, state.MigrationRequested, state.TeardownError, kind));
                 Apply(kind, state);
             }
 
@@ -655,9 +971,16 @@ internal sealed class ActivationLifecycleModelOperation(ActivationLifecycleOpera
 {
     public override ExpectedOutcomes Apply(ActivationLifecycleRequest request, ActivationLifecycleModelState state)
     {
-        var expected = new ActivationLifecycleModelState { Phase = state.Phase, DeactivationRequested = state.DeactivationRequested };
+        var expected = new ActivationLifecycleModelState
+        {
+            Phase = state.Phase,
+            DeactivationRequested = state.DeactivationRequested,
+            CompletedActivation = state.CompletedActivation,
+            MigrationRequested = state.MigrationRequested,
+            TeardownError = state.TeardownError,
+        };
         ActivationLifecycleModel.Apply(request.Kind, expected);
-        bool? migrationAccepted = request.Kind is ActivationLifecycleOperation.Migrate ? ActivationLifecycleModel.AcceptsMigration(state.Phase) : null;
+        bool? migrationAccepted = request.Kind is ActivationLifecycleOperation.Migrate ? ActivationLifecycleModel.AcceptsMigration(state) : null;
         return Expect.That((ActivationLifecycleObservation observation) => Validate(expected, migrationAccepted, observation))
             .ThenState(next => ActivationLifecycleModel.Apply(request.Kind, next));
     }
@@ -695,7 +1018,7 @@ public sealed class PhaseGateDirectory(PhaseGateRegistry registry) : IGrainDirec
     public async Task<GrainAddress?> Register(GrainAddress address, GrainAddress? previousAddress, CancellationToken cancellationToken)
     {
         // The directory call completes only when the test completes or fails it, regardless of cancellation.
-        await registry.Get(address.GrainId).Enter(ActivationState.Registering);
+        await registry.Get(address.GrainId).Enter(ActivationState.Registering, cancellationToken);
         return address;
     }
 
@@ -770,13 +1093,21 @@ internal sealed class PhaseGate
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(30);
     private readonly Channel<ActivationState> _observations = Channel.CreateUnbounded<ActivationState>();
-#if NET10_0_OR_GREATER
     private readonly Lock _lock = new();
-#else
-    private readonly object _lock = new();
-#endif
     private TaskCompletionSource? _pending;
+    private CancellationToken _currentToken;
     private bool _releaseAll;
+
+    public bool IsCurrentTokenCanceled
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _currentToken.IsCancellationRequested;
+            }
+        }
+    }
 
     /// <summary>
     /// Gets violations of the gate protocol, which are recorded rather than thrown into grain callbacks.
@@ -794,7 +1125,7 @@ internal sealed class PhaseGate
     public void ObserveDeactivation(ActivationData activation) =>
         activation.Deactivated.ContinueWith(_ => Observe(ActivationState.Destroyed), TaskScheduler.Default);
 
-    public Task Enter(ActivationState phase)
+    public Task Enter(ActivationState phase, CancellationToken cancellationToken = default)
     {
         TaskCompletionSource? pending = null;
         lock (_lock)
@@ -806,6 +1137,7 @@ internal sealed class PhaseGate
                     Violations.Enqueue($"{phase} entered while another callback waits.");
                 }
 
+                _currentToken = cancellationToken;
                 _pending = pending = new(TaskCreationOptions.RunContinuationsAsynchronously);
             }
         }
@@ -866,10 +1198,10 @@ public sealed class PhaseGateGrain(PhaseGateRegistry registry) : Grain, IPhaseGa
     public void Participate(IGrainLifecycle lifecycle) =>
         lifecycle.Subscribe<PhaseGateGrain>(
             GrainLifecycleStage.SetupState,
-            _ => Gate.Enter(ActivationState.Starting),
-            _ => Gate.Enter(ActivationState.Stopping));
+            ct => Gate.Enter(ActivationState.Starting, ct),
+            ct => Gate.Enter(ActivationState.Stopping, ct));
 
-    public override Task OnActivateAsync(CancellationToken cancellationToken) => Gate.Enter(ActivationState.Activating);
+    public override Task OnActivateAsync(CancellationToken cancellationToken) => Gate.Enter(ActivationState.Activating, cancellationToken);
 
-    public override Task OnDeactivateAsync(DeactivationReason reason, CancellationToken cancellationToken) => Gate.Enter(ActivationState.Deactivating);
+    public override Task OnDeactivateAsync(DeactivationReason reason, CancellationToken cancellationToken) => Gate.Enter(ActivationState.Deactivating, cancellationToken);
 }

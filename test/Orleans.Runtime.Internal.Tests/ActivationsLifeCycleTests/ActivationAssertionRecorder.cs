@@ -1,8 +1,15 @@
+using System.Collections;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using Xunit;
 
 namespace UnitTests.ActivationsLifeCycleTests;
+
+/// <summary>
+/// Serializes test classes which observe process-wide activation assertion failures through <see cref="ActivationAssertionRecorder"/>.
+/// </summary>
+[CollectionDefinition(nameof(ActivationAssertionRecorder), DisableParallelization = true)]
+public sealed class ActivationAssertionRecorderCollection;
 
 /// <summary>
 /// Records assertion failures raised by activation code, which the activation's operation loop otherwise swallows, so that tests can fail on them.
@@ -17,9 +24,18 @@ internal static class ActivationAssertionRecorder
     /// </summary>
     public static void Install()
     {
-        lock (Trace.Listeners)
+        lock (((ICollection)Trace.Listeners).SyncRoot)
         {
-            Trace.Listeners.Remove(Listener);
+            if (Trace.Listeners.Count > 0 && ReferenceEquals(Trace.Listeners[0], Listener))
+            {
+                return;
+            }
+
+            if (Trace.Listeners.Contains(Listener))
+            {
+                Trace.Listeners.Remove(Listener);
+            }
+
             Trace.Listeners.Insert(0, Listener);
         }
     }
@@ -43,7 +59,7 @@ internal static class ActivationAssertionRecorder
         public override void Fail(string? message, string? detailMessage)
         {
             var stackTrace = Environment.StackTrace;
-            if (stackTrace.Contains("Orleans.Runtime.ActivationData", StringComparison.Ordinal))
+            if (stackTrace.Contains("Orleans.Runtime.Activation", StringComparison.Ordinal))
             {
                 Failures.Enqueue($"{message} {detailMessage}{Environment.NewLine}{stackTrace}");
             }

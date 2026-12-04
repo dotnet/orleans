@@ -59,10 +59,28 @@ internal sealed partial class ActivationData :
     // chain, start. See IGrainRequestAdmission.EnterExclusiveSectionAsync.
     private bool _exclusiveSectionOpen;
     private bool _isInWorkingSet = true;
+    private byte _state;
+    private byte _flags;
     private CoarseStopwatch _busyDuration;
     private CoarseStopwatch _idleDuration;
     private GrainReference? _selfReference;
     private IActivationCollectionRegistration? _collectionRegistration;
+
+    private const byte IsStuckProcessingMessageFlag = 1 << 0;
+    private const byte IsStuckDeactivatingFlag = 1 << 1;
+    private const byte IsDeactivationRequestedFlag = 1 << 2;
+    private const byte IsDisposalClaimedFlag = 1 << 3;
+    private const byte IsResourcesDisposedFlag = 1 << 4;
+    private const byte SkipDirectoryUnregisterFlag = 1 << 5;
+    private const byte HasRehydrationContextFlag = 1 << 6;
+    private const byte HasTimersFlag = 1 << 7;
+
+    // Tracks the activation currently executing DisposeResourcesAsync on this async flow so reentrant DisposeAsync calls
+    // (such as _serviceScope.DisposeAsync disposing ActivationData when resolved as scoped IGrainContext) do not self-deadlock.
+    private static readonly AsyncLocal<ActivationData?> s_disposingActivation = new();
+
+    // Bound best-effort unregistration after an ambiguous registration failure so a degraded directory cannot pin a doomed activation in the catalog for a full DeactivationTimeout.
+    private static readonly TimeSpan DirectoryFailureUnregisterTimeout = TimeSpan.FromSeconds(5);
 
     // Values which are needed less frequently and do not warrant living directly on activation for object size reasons.
     // The values in this field are typically used to represent termination state of an activation or features which are not
@@ -127,27 +145,38 @@ internal sealed partial class ActivationData :
     public void Start(IGrainActivator grainActivator)
     {
         Debug.Assert(Equals(ActivationTaskScheduler, TaskScheduler.Current));
-        lock (_lock)
+        Exception? constructionError = null;
+        try
         {
-            // An activation which was deactivated or disposed before it started has nothing to construct. Its teardown starts at Disposing.
-            if (State is ActivationState.None && !IsDeactivationRequested)
+            lock (_lock)
             {
-                SetState(ActivationState.Constructing);
-                try
+                // An activation which was deactivated or disposed before it started has nothing to construct. Its teardown starts at Disposing.
+                if (State is ActivationState.None && !IsDeactivationRequested)
                 {
-                    var instance = grainActivator.CreateInstance(this);
-                    SetGrainInstance(instance);
-                    _activationActivity?.AddEvent(new ActivityEvent("instance-created"));
+                    SetState(ActivationState.Constructing);
+                    try
+                    {
+                        var instance = grainActivator.CreateInstance(this);
+                        SetGrainInstance(instance);
+                        _activationActivity?.AddEvent(new ActivityEvent("instance-created"));
 
-                    GrainLifecycleEvents.EmitCreated(this);
-                }
-                catch (Exception exception)
-                {
-                    SetActivityError(_activationActivity, exception, ActivityErrorEvents.InstanceCreateFailed);
-                    FailSetup(new(DeactivationReasonCode.ActivationFailed, exception, "Error constructing grain instance."), _activationActivity?.Context);
+                        GrainLifecycleEvents.EmitCreated(this);
+                    }
+                    catch (Exception exception)
+                    {
+                        constructionError = exception;
+                    }
                 }
             }
 
+            if (constructionError is not null)
+            {
+                SetActivityError(_activationActivity, constructionError, ActivityErrorEvents.InstanceCreateFailed);
+                FailSetup(new(DeactivationReasonCode.ActivationFailed, constructionError, "Error constructing grain instance."), _activationActivity?.Context);
+            }
+        }
+        finally
+        {
             _messageLoopTask = RunMessageLoop();
         }
     }
@@ -157,7 +186,7 @@ internal sealed partial class ActivationData :
     public object? GrainInstance { get; private set; }
     public GrainAddress Address { get; private set; }
     public GrainReference GrainReference => _selfReference ??= _shared.GrainReferenceActivator.CreateReference(GrainId, default);
-    public ActivationState State { get; private set; }
+    public ActivationState State => (ActivationState)Volatile.Read(ref _state);
     public PlacementStrategy PlacementStrategy => _shared.PlacementStrategy;
 
     public IServiceProvider ActivationServices => _serviceScope.ServiceProvider;
@@ -187,21 +216,20 @@ internal sealed partial class ActivationData :
     /// deactivation operation then enters teardown at the mirror of the last completed phase.
     /// Every teardown state before <see cref="ActivationState.Disposing"/> follows a request.
     /// </remarks>
-    internal bool IsDeactivationRequested => _extras?.IsDeactivationRequested ?? false;
-
+    internal bool IsDeactivationRequested => GetFlag(IsDeactivationRequestedFlag);
 
     /// <summary>
     /// Gets whether this activation is going away: deactivation was requested or it is disposing.
     /// </summary>
     internal bool IsTerminating => IsDeactivationRequested || State.IsDisposingOrDestroyed();
 
-    private void MarkDeactivationRequested()
+    private bool GetFlag(byte flag) => (Volatile.Read(ref _flags) & flag) != 0;
+
+    private void SetFlag(byte flag, bool value)
     {
-        lock (_lock)
-        {
-            _extras ??= new();
-            _extras.IsDeactivationRequested = true;
-        }
+        Debug.Assert(_lock.IsHeldByCurrentThread);
+        var flags = _flags;
+        Volatile.Write(ref _flags, value ? (byte)(flags | flag) : (byte)(flags & ~flag));
     }
 
     IActivationCollectionRegistration ICollectibleGrainContext.GetOrSetCollectionRegistration(IActivationCollectionRegistration registration)
@@ -324,6 +352,12 @@ internal sealed partial class ActivationData :
         {
             lock (_lock)
             {
+                SetFlag(HasTimersFlag, value is not null);
+                if (value is null && _extras is null)
+                {
+                    return;
+                }
+
                 _extras ??= new();
                 _extras.Timers = value;
             }
@@ -345,26 +379,24 @@ internal sealed partial class ActivationData :
 
     private bool IsStuckDeactivating
     {
-        get => _extras?.IsStuckDeactivating ?? false;
+        get => GetFlag(IsStuckDeactivatingFlag);
         set
         {
             lock (_lock)
             {
-                _extras ??= new();
-                _extras.IsStuckDeactivating = value;
+                SetFlag(IsStuckDeactivatingFlag, value);
             }
         }
     }
 
     private bool IsStuckProcessingMessage
     {
-        get => _extras?.IsStuckProcessingMessage ?? false;
+        get => GetFlag(IsStuckProcessingMessageFlag);
         set
         {
             lock (_lock)
             {
-                _extras ??= new();
-                _extras.IsStuckProcessingMessage = value;
+                SetFlag(IsStuckProcessingMessageFlag, value);
             }
         }
     }
@@ -513,23 +545,27 @@ internal sealed partial class ActivationData :
         Debug.Assert(
             forced ? state is ActivationState.Disposing && State < ActivationState.Disposing : ActivationStateExtensions.IsValidTransition(State, state),
             $"Invalid activation state transition from {State} to {state} (forced: {forced}).");
-        State = state;
+        Volatile.Write(ref _state, (byte)state);
         if (IsSetupSettled(state))
         {
-            var activationReady = _extras?.ActivationReady;
-            if (_extras is not null)
-            {
-                _extras.ActivationReady = null;
-            }
+            CompleteActivationReadyLocked();
+        }
+    }
 
-            activationReady?.TrySetResult();
+    private void CompleteActivationReadyLocked()
+    {
+        var activationReady = _extras?.ActivationReady;
+        if (activationReady is not null)
+        {
+            _extras!.ActivationReady = null;
+            activationReady.TrySetResult();
         }
     }
 
     /// <summary>
-    /// Gets whether an activation in <paramref name="state"/> has either completed setup or been abandoned, so that it has a final directory registration outcome.
+    /// Gets whether an activation in <paramref name="state"/> has either completed setup or finished tearing down and left the catalog.
     /// </summary>
-    private static bool IsSetupSettled(ActivationState state) => state is ActivationState.Active || state.IsDisposingOrDestroyed();
+    private static bool IsSetupSettled(ActivationState state) => state is ActivationState.Active or ActivationState.Destroyed;
 
     /// <summary>
     /// Advances setup past the completed phase <paramref name="completed"/>.
@@ -541,25 +577,53 @@ internal sealed partial class ActivationData :
     /// <returns><see langword="true"/> if setup continues; otherwise, <see langword="false"/>.</returns>
     private bool TryAdvanceSetup(ActivationState completed)
     {
-        Debug.Assert(completed is > ActivationState.None and < ActivationState.Active);
+        Debug.Assert(completed is > ActivationState.None and < ActivationState.Activating);
         lock (_lock)
         {
             // Only forced disposal changes the state while setup runs. A deactivation requested before the activation starts skips construction,
             // so an activation operation which was queued before that request finds the activation in None.
-            Debug.Assert(State == completed || State.IsDisposingOrDestroyed() || State is ActivationState.None && IsDeactivationRequested);
+            Debug.Assert(State == completed || State.IsDisposingOrDestroyed() || completed is ActivationState.Constructing && State is ActivationState.None && IsDeactivationRequested);
             if (State != completed || IsDeactivationRequested)
             {
                 return false;
             }
 
             SetState(completed.GetNext());
-            if (State is ActivationState.Active)
+            return true;
+        }
+    }
+
+    private enum ActivationCompletionOutcome : byte
+    {
+        Active,
+        Deactivating,
+        PreemptedByDisposal,
+    }
+
+    /// <summary>
+    /// Commits a completed <see cref="ActivationState.Activating"/> phase.
+    /// </summary>
+    private ActivationCompletionOutcome TryCompleteActivation()
+    {
+        lock (_lock)
+        {
+            Debug.Assert(State is ActivationState.Activating || State.IsDisposingOrDestroyed());
+            if (State.IsDisposingOrDestroyed())
             {
-                _idleDuration = CoarseStopwatch.StartNew();
-                _shared.InternalRuntime.ActivationWorkingSet.OnActivated(this);
+                return ActivationCompletionOutcome.PreemptedByDisposal;
             }
 
-            return true;
+            if (IsDeactivationRequested)
+            {
+                // Deactivation arrived after OnActivateAsync returned and passed its cancellation check.
+                // Activation committed, so FinishDeactivating enters teardown at Deactivating.
+                return ActivationCompletionOutcome.Deactivating;
+            }
+
+            SetState(ActivationState.Active);
+            _idleDuration = CoarseStopwatch.StartNew();
+            _shared.InternalRuntime.ActivationWorkingSet.OnActivated(this);
+            return ActivationCompletionOutcome.Active;
         }
     }
 
@@ -570,47 +634,69 @@ internal sealed partial class ActivationData :
         RequestDeactivation(reason, activityContext ?? Activity.Current?.Context, CancellationToken.None, setupFailed: true);
 
     /// <summary>
-    /// Advances teardown past the completed phase <paramref name="completed"/>.
+    /// Advances teardown past the completed phase <paramref name="completed"/> and returns the resulting state.
     /// </summary>
-    private void AdvanceTeardown(ActivationState completed)
+    private ActivationState AdvanceTeardown(ActivationState completed)
     {
-        Debug.Assert(completed is > ActivationState.Active and < ActivationState.Disposing);
+        Debug.Assert(completed.IsTearingDownBeforeDisposal());
         lock (_lock)
         {
             if (State == completed)
             {
-                SetState(completed.GetNext());
+                var next = completed.GetNext();
+                SetState(next);
+                return next;
             }
-            else
-            {
-                // Only forced disposal changes the state while teardown runs.
-                Debug.Assert(State.IsDisposingOrDestroyed());
-            }
+
+            // Only forced disposal changes the state while teardown runs.
+            Debug.Assert(State.IsDisposingOrDestroyed());
+            return State;
         }
     }
 
     /// <summary>
     /// Claims disposal of this activation's resources, entering <see cref="ActivationState.Disposing"/> if the activation has not reached it.
     /// </summary>
+    /// <param name="existingDisposal">When returning <see langword="false"/>, a task which completes once the claiming caller finishes disposing resources, or <see langword="null"/> if disposal already finished.</param>
     /// <returns><see langword="true"/> if the caller disposes the activation; <see langword="false"/> if disposal was already claimed.</returns>
-    private bool TryClaimDisposal()
+    private bool TryClaimDisposal(out Task? existingDisposal)
     {
         lock (_lock)
         {
-            _extras ??= new();
-            if (_extras.IsDisposalClaimed)
+            if (!GetFlag(IsDisposalClaimedFlag))
             {
+                SetFlag(IsDisposalClaimedFlag, true);
+                if (State < ActivationState.Disposing)
+                {
+                    // Disposal preempts the phases which have not run: setup, or teardown which an error interrupted.
+                    SetState(ActivationState.Disposing, forced: true);
+                }
+
+                existingDisposal = null;
+                return true;
+            }
+
+            if (GetFlag(IsResourcesDisposedFlag))
+            {
+                existingDisposal = null;
                 return false;
             }
 
-            _extras.IsDisposalClaimed = true;
-            if (State < ActivationState.Disposing)
-            {
-                // Disposal preempts the phases which have not run: setup, or teardown which an error interrupted.
-                SetState(ActivationState.Disposing, forced: true);
-            }
+            _extras ??= new();
+            var completion = _extras.DisposalCompletion ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
+            existingDisposal = completion.Task;
+            return false;
+        }
+    }
 
-            return true;
+    private void CompleteDisposalWaitersLocked()
+    {
+        SetFlag(IsResourcesDisposedFlag, true);
+        var completion = _extras?.DisposalCompletion;
+        if (completion is not null)
+        {
+            _extras!.DisposalCompletion = null;
+            completion.TrySetResult();
         }
     }
 
@@ -788,49 +874,59 @@ internal sealed partial class ActivationData :
 
     private void CancelPendingOperations()
     {
+        (object[]? Buffer, int Count) snapshot;
         lock (_lock)
         {
-            // If the grain is currently activating, cancel that operation.
-            if (_pendingOperations is not { Count: > 0 } operations)
+            snapshot = SnapshotPendingOperationsLocked();
+        }
+
+        CancelSnapshot(snapshot.Buffer, snapshot.Count);
+    }
+
+    private (object[]? Buffer, int Count) SnapshotPendingOperationsLocked()
+    {
+        if (_pendingOperations is not { Count: > 0 } operations)
+        {
+            return (null, 0);
+        }
+
+        var count = operations.Count;
+        // Note: CopyTo does not use the queue's enumerator, so it is safe to take a snapshot this way.
+        var buffer = ArrayPool<object>.Shared.Rent(count);
+        operations.CopyTo(buffer, 0);
+        return (buffer, count);
+    }
+
+    private void CancelSnapshot(object[]? buffer, int count)
+    {
+        if (buffer is null)
+        {
+            return;
+        }
+
+        try
+        {
+            for (var i = 0; i < count; i++)
             {
-                return;
-            }
-
-            var opCount = operations.Count;
-            // We could be using an ArrayPool<Command> here, but we would need to filter out the
-            // non-command types, which means we would need to loop over _pendingOperations, which
-            // defeats the purpose of making a snapshot.
-            // Note: CopyTo does not use the queue's enumerator, so its safe to take a snapshot this way.
-            var array = ArrayPool<object>.Shared.Rent(opCount);
-
-            operations.CopyTo(array, 0);
-
-            var snapshot = new Span<object>(array, 0, opCount);
-
-            try
-            {
-                foreach (var op in snapshot)
+                if (buffer[i] is Command cmd)
                 {
-                    if (op is Command cmd)
+                    try
                     {
-                        try
+                        cmd.Cancel();
+                    }
+                    catch (Exception exception)
+                    {
+                        if (exception is not ObjectDisposedException)
                         {
-                            cmd.Cancel();
-                        }
-                        catch (Exception exception)
-                        {
-                            if (exception is not ObjectDisposedException)
-                            {
-                                LogErrorCancellingOperation(_shared.Logger, exception, cmd);
-                            }
+                            LogErrorCancellingOperation(_shared.Logger, exception, cmd);
                         }
                     }
                 }
             }
-            finally
-            {
-                ArrayPool<object>.Shared.Return(array, true);
-            }
+        }
+        finally
+        {
+            ArrayPool<object>.Shared.Return(buffer, clearArray: true);
         }
     }
 
@@ -839,30 +935,74 @@ internal sealed partial class ActivationData :
 
     internal bool TryStartMigration(Dictionary<string, object>? requestContext, CancellationToken cancellationToken = default)
     {
-        lock (_lock)
+        var currentActivity = Activity.Current;
+        Activity? deactivateActivity = null;
+        (object[]? Buffer, int Count) pendingToCancel = default;
+        DeactivationReason deactivationReason = default;
+        var scheduled = false;
+
+        try
         {
-            // Migration can be requested once the grain lifecycle starts, until teardown reaches Dehydrating, which decides whether the activation
-            // migrates. Only an activation which completed activation migrates, so a request during setup only deactivates the activation.
-            if (State is < ActivationState.Starting or >= ActivationState.Dehydrating)
+            lock (_lock)
             {
-                return false;
+                // Only an active activation (or one already deactivating for migration before Dehydrating) accepts a migration request.
+                if (State is ActivationState.Active)
+                {
+                    var parentContext = currentActivity?.Context;
+                    deactivateActivity = parentContext is { } parent
+                        ? ActivitySources.LifecycleGrainSource.StartActivity(ActivityNames.DeactivateGrain, ActivityKind.Internal, parentContext: parent)
+                        : ActivitySources.LifecycleGrainSource.StartActivity(ActivityNames.DeactivateGrain);
+
+                    var reason = new DeactivationReason(DeactivationReasonCode.Migrating, "Migrating to a new location.");
+                    scheduled = RecordDeactivationLocked(
+                        reason,
+                        deactivateActivity,
+                        cancellationToken,
+                        setupFailed: false,
+                        skipDirectoryUnregister: false,
+                        out pendingToCancel,
+                        out deactivationReason);
+
+                    // Record the dehydration context atomically with deactivation so DehydrateAsync sees it.
+                    DehydrationContext ??= new(_shared.SerializerSessionPool, requestContext);
+                }
+                else if (State is ActivationState.Deactivating or ActivationState.Stopping && DeactivationReason.ReasonCode == DeactivationReasonCode.Migrating)
+                {
+                    return true;
+                }
+                else
+                {
+                    return false;
+                }
             }
 
-            // If migration has not already been started, set a migration context to capture any state which should be transferred.
-            // Doing this signals to the deactivation process that a migration is occurring, so it is important that this happens before we begin deactivation.
-            DehydrationContext ??= new(_shared.SerializerSessionPool, requestContext);
-
-            if (!IsDeactivationRequested)
+            if (scheduled)
             {
-                // Start deactivating the grain to prepare for migration.
-                Deactivate(new DeactivationReason(DeactivationReasonCode.Migrating, "Migrating to a new location."), cancellationToken);
+                InvokeDeactivationCallouts(pendingToCancel, deactivationReason);
             }
 
             return true;
         }
+        catch (Exception ex) when (!scheduled)
+        {
+            SetActivityError(deactivateActivity, ex, "Error deactivating grain");
+            deactivateActivity?.Stop();
+            throw;
+        }
+        finally
+        {
+            Activity.Current = currentActivity;
+        }
     }
+
     public void Deactivate(DeactivationReason reason, ActivityContext? activityContext, CancellationToken cancellationToken = default) =>
-        RequestDeactivation(reason, activityContext, cancellationToken, setupFailed: false);
+        RequestDeactivation(reason, activityContext, cancellationToken, setupFailed: false, skipDirectoryUnregister: false);
+
+    /// <summary>
+    /// Deactivates this activation because its legacy DHT directory partition owner terminated, skipping remote directory unregistration.
+    /// </summary>
+    internal void DeactivateForDirectoryPartitionLoss(DeactivationReason reason) =>
+        RequestDeactivation(reason, Activity.Current?.Context, CancellationToken.None, setupFailed: false, skipDirectoryUnregister: true);
 
     /// <summary>
     /// Requests deactivation and, if the current setup phase failed, enters teardown at its failure entry.
@@ -871,88 +1011,159 @@ internal sealed partial class ActivationData :
     /// The request, the transition into teardown, and the operation which carries the request out are recorded before any callout, so
     /// that a callout which requests deactivation again finds the request, and a recorded request always completes.
     /// </remarks>
-    private void RequestDeactivation(DeactivationReason reason, ActivityContext? activityContext, CancellationToken cancellationToken, bool setupFailed)
+    private void RequestDeactivation(
+        DeactivationReason reason,
+        ActivityContext? activityContext,
+        CancellationToken cancellationToken,
+        bool setupFailed,
+        bool skipDirectoryUnregister = false)
     {
         var currentActivity = Activity.Current;
         var deactivateActivity = activityContext is { } parent
             ? ActivitySources.LifecycleGrainSource.StartActivity(ActivityNames.DeactivateGrain, ActivityKind.Internal, parentContext: parent)
             : ActivitySources.LifecycleGrainSource.StartActivity(ActivityNames.DeactivateGrain);
-        lock (_lock)
+        (object[]? Buffer, int Count) pendingToCancel = default;
+        DeactivationReason deactivationReason = default;
+        var scheduled = false;
+
+        try
         {
+            lock (_lock)
+            {
+                scheduled = RecordDeactivationLocked(
+                    reason,
+                    deactivateActivity,
+                    cancellationToken,
+                    setupFailed,
+                    skipDirectoryUnregister,
+                    out pendingToCancel,
+                    out deactivationReason);
+            }
+
+            if (scheduled)
+            {
+                InvokeDeactivationCallouts(pendingToCancel, deactivationReason);
+            }
+        }
+        catch (Exception ex) when (!scheduled)
+        {
+            SetActivityError(deactivateActivity, ex, "Error deactivating grain");
+            deactivateActivity?.Stop();
+            throw;
+        }
+        finally
+        {
+            Activity.Current = currentActivity;
+        }
+    }
+
+    private bool RecordDeactivationLocked(
+        DeactivationReason reason,
+        Activity? deactivateActivity,
+        CancellationToken cancellationToken,
+        bool setupFailed,
+        bool skipDirectoryUnregister,
+        out (object[]? Buffer, int Count) pendingToCancel,
+        out DeactivationReason deactivationReason)
+    {
+        pendingToCancel = default;
+        deactivationReason = default;
+
+        var state = State;
+        if (deactivateActivity is { IsAllDataRequested: true })
+        {
+            deactivateActivity.SetTag(ActivityTagKeys.GrainState, state);
+        }
+
+        if (state.IsDisposingOrDestroyed())
+        {
+            deactivateActivity?.Stop();
+            return false;
+        }
+
+        var requested = IsDeactivationRequested;
+        Debug.Assert(requested || !state.IsTearingDown(), "Teardown before Disposing follows a deactivation request.");
+        Debug.Assert(!setupFailed || state.CanFail(), $"Setup failure cannot happen in {state}.");
+
+        // Create the linked cancellation token before mutating any state so an invalid/disposed caller token leaves the activation unchanged.
+        Command.Deactivate? command = null;
+        if (!requested)
+        {
+            var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            cts.CancelAfter(_shared.InternalRuntime.CollectionOptions.Value.DeactivationTimeout);
+            command = new Command.Deactivate(cts, deactivateActivity);
+        }
+
+        if (skipDirectoryUnregister)
+        {
+            SetFlag(SkipDirectoryUnregisterFlag, true);
+        }
+
+        if (DeactivationReason.ReasonCode == DeactivationReasonCode.None)
+        {
+            DeactivationReason = reason;
+        }
+
+        deactivationReason = DeactivationReason;
+        if (deactivateActivity is { IsAllDataRequested: true })
+        {
+            deactivateActivity.SetTag(ActivityTagKeys.DeactivationReason, deactivationReason);
+        }
+
+        if (!DeactivationStartTime.HasValue)
+        {
+            DeactivationStartTime = GrainRuntime.TimeProvider.GetUtcNow().UtcDateTime;
+        }
+
+        if (!requested)
+        {
+            SetFlag(IsDeactivationRequestedFlag, true);
+        }
+
+        // An active activation enters teardown now, and a failed setup phase enters teardown at its failure entry. Otherwise, during
+        // setup, the request is recorded intent: setup stops at its next phase boundary, and the deactivation operation, which runs
+        // after setup, enters teardown at the mirror of the last completed phase.
+        if (setupFailed && state.CanFail())
+        {
+            SetState(state.GetFailureTeardownEntry());
+        }
+        else if (!requested && state is ActivationState.Active)
+        {
+            SetState(ActivationState.Deactivating);
+        }
+
+        if (command is null)
+        {
+            deactivateActivity?.Stop();
+            return false;
+        }
+
+        // Snapshot earlier operations to cancel outside the lock, then enqueue the deactivation operation before any callout runs
+        // so forced disposal from a callout finds and cancels it, and signaling waits until observers have been notified.
+        pendingToCancel = SnapshotPendingOperationsLocked();
+        _pendingOperations ??= new();
+        _pendingOperations.Enqueue(command);
+        return true;
+    }
+
+    private void InvokeDeactivationCallouts((object[]? Buffer, int Count) pendingToCancel, DeactivationReason deactivationReason)
+    {
+        try
+        {
+            CancelSnapshot(pendingToCancel.Buffer, pendingToCancel.Count);
             try
             {
-                var state = State;
-                if (deactivateActivity is { IsAllDataRequested: true })
-                {
-                    deactivateActivity.SetTag(ActivityTagKeys.GrainState, state);
-                }
-
-                if (state.IsDisposingOrDestroyed())
-                {
-                    deactivateActivity?.Stop();
-                    return;
-                }
-
-                if (DeactivationReason.ReasonCode == DeactivationReasonCode.None)
-                {
-                    DeactivationReason = reason;
-                }
-
-                if (deactivateActivity is { IsAllDataRequested: true })
-                {
-                    deactivateActivity.SetTag(ActivityTagKeys.DeactivationReason, DeactivationReason);
-                }
-
-                if (!DeactivationStartTime.HasValue)
-                {
-                    DeactivationStartTime = GrainRuntime.TimeProvider.GetUtcNow().UtcDateTime;
-                }
-
-                var requested = IsDeactivationRequested;
-                Debug.Assert(requested || !state.IsTearingDown(), "Teardown before Disposing follows a deactivation request.");
-                Command.Deactivate? command = null;
-                if (!requested)
-                {
-                    var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                    cts.CancelAfter(_shared.InternalRuntime.CollectionOptions.Value.DeactivationTimeout);
-                    command = new Command.Deactivate(cts, deactivateActivity);
-                    MarkDeactivationRequested();
-                }
-
-                // An active activation enters teardown now, and a failed setup phase enters teardown at its failure entry. Otherwise, during
-                // setup, the request is recorded intent: setup stops at its next phase boundary, and the deactivation operation, which runs
-                // after setup, enters teardown at the mirror of the last completed phase.
-                if (setupFailed && state.IsSettingUp())
-                {
-                    SetState(state.GetFailureTeardownEntry());
-                }
-                else if (!requested && state is ActivationState.Active)
-                {
-                    SetState(ActivationState.Deactivating);
-                }
-
-                if (command is null)
-                {
-                    deactivateActivity?.Stop();
-                    return;
-                }
-
-                // Callouts follow. Cancel setup and any earlier operations before scheduling teardown, which must not be canceled with them.
-                CancelPendingOperations();
-                ScheduleOperation(command);
                 _shared.InternalRuntime.ActivationWorkingSet.OnDeactivating(this);
-                GrainLifecycleEvents.EmitDeactivating(this, DeactivationReason);
+                GrainLifecycleEvents.EmitDeactivating(this, deactivationReason);
             }
             catch (Exception ex)
             {
-                SetActivityError(deactivateActivity, ex, "Error deactivating grain");
-                deactivateActivity?.Stop();
-                throw;
+                LogErrorDeactivating(_shared.Logger, ex, this);
             }
-            finally
-            {
-                Activity.Current = currentActivity;
-            }
+        }
+        finally
+        {
+            _workSignal.Signal();
         }
     }
 
@@ -999,6 +1210,11 @@ internal sealed partial class ActivationData :
 
     private void DisposeTimers()
     {
+        if (!GetFlag(HasTimersFlag))
+        {
+            return;
+        }
+
         lock (_lock)
         {
             if (Timers is null)
@@ -1160,12 +1376,23 @@ internal sealed partial class ActivationData :
     /// Disposes this activation, forcing it into <see cref="ActivationState.Disposing"/> if it has not reached that state.
     /// </summary>
     /// <remarks>
-    /// Forced disposal, for example when the activation directory is disposed, preempts setup and teardown. Phases which have not run are skipped.
+    /// Forced disposal is reserved for terminal silo/DI container teardown (such as <see cref="ActivationDirectory"/> disposal).
+    /// It preempts setup and teardown, skips phases which have not run, and awaits any in-flight resource disposal claimed by another caller.
     /// </remarks>
     public async ValueTask DisposeAsync()
     {
-        if (!TryClaimDisposal())
+        if (ReferenceEquals(s_disposingActivation.Value, this))
         {
+            return;
+        }
+
+        if (!TryClaimDisposal(out var existingDisposal))
+        {
+            if (existingDisposal is not null)
+            {
+                await existingDisposal;
+            }
+
             return;
         }
 
@@ -1178,6 +1405,7 @@ internal sealed partial class ActivationData :
             lock (_lock)
             {
                 SetState(ActivationState.Destroyed);
+                CompleteDisposalWaitersLocked();
             }
         }
     }
@@ -1188,53 +1416,67 @@ internal sealed partial class ActivationData :
     private async ValueTask DisposeResourcesAsync()
     {
         Debug.Assert(State is ActivationState.Disposing);
-        CancelPendingOperations();
-
-        lock (_lock)
-        {
-            _shared.InternalRuntime.ActivationWorkingSet.OnDeactivated(this);
-        }
-
-        DisposeTimers();
-
+        var previousDisposing = s_disposingActivation.Value;
+        s_disposingActivation.Value = this;
         try
         {
+            CancelPendingOperations();
+
+            lock (_lock)
+            {
+                _shared.InternalRuntime.ActivationWorkingSet.OnDeactivated(this);
+            }
+
+            DisposeTimers();
+
             try
             {
-                var activator = _shared.GetComponent(typeof(IGrainActivator)) as IGrainActivator;
-                if (activator != null && GrainInstance is { } instance)
+                try
                 {
-                    await activator.DisposeInstance(this, instance);
+                    var activator = _shared.GetComponent(typeof(IGrainActivator)) as IGrainActivator;
+                    if (activator != null && GrainInstance is { } instance)
+                    {
+                        await activator.DisposeInstance(this, instance);
+                    }
+                }
+                catch (ObjectDisposedException)
+                {
                 }
             }
-            catch (ObjectDisposedException)
+            finally
             {
+                try
+                {
+                    if (GrainInstance is not null)
+                    {
+                        _shared.OnDestroyActivation(this);
+                    }
+
+                    GetComponent<IActivationLifecycleObserver>()?.OnDestroyActivation(this);
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+                finally
+                {
+                    // Release any unconsumed migration contexts. Their disposal, like the scope's, cannot fail disposal.
+                    if (TakeRehydrationContext() is { } rehydrationContext)
+                    {
+                        await DisposeAsync(rehydrationContext);
+                    }
+
+                    if (TakeDehydrationContext() is { } dehydrationContext)
+                    {
+                        await DisposeAsync(dehydrationContext.MigrationContext);
+                    }
+
+                    await DisposeAsync(_serviceScope);
+                }
             }
         }
         finally
         {
-            try
-            {
-                if (GrainInstance is not null)
-                {
-                    _shared.OnDestroyActivation(this);
-                }
-
-                GetComponent<IActivationLifecycleObserver>()?.OnDestroyActivation(this);
-            }
-            catch (ObjectDisposedException)
-            {
-            }
-            finally
-            {
-                // Setup stopped before rehydration consumed the migration context. Its disposal, like the scope's, cannot fail disposal.
-                if (TakeRehydrationContext() is { } rehydrationContext)
-                {
-                    await DisposeAsync(rehydrationContext);
-                }
-
-                await DisposeAsync(_serviceScope);
-            }
+            s_disposingActivation.Value = previousDisposing;
         }
     }
 
@@ -1360,6 +1602,7 @@ internal sealed partial class ActivationData :
             // after it is released, since that can deliver messages to other activations and complete local requests, which can
             // queue further requests on this activation.
             List<Message>? unprocessableRequests = null;
+            (DeactivationReason Reason, ActivityContext? ActivityContext)? incompatibleDeactivation = null;
             var i = 0;
             GrainInterfaceType cachedInterfaceType = default;
             ICompatibilityDirector? cachedCompatibilityDirector = null;
@@ -1380,7 +1623,7 @@ internal sealed partial class ActivationData :
 
                     // If the activation is not active, reject all pending messages except for local-only messages.
                     // Local-only messages are used for internal system operations and are processed while the activation tears down, until it disposes.
-                    if (State != ActivationState.Active && !(message.IsLocalOnly && State is > ActivationState.Active and < ActivationState.Disposing))
+                    if (!CanProcessRequest(message))
                     {
                         unprocessableRequests = DequeueUnprocessableRequests();
                         break;
@@ -1408,8 +1651,8 @@ internal sealed partial class ActivationData :
                                 continue;
                             }
 
-                            DeactivateForIncompatibleRequest(message, currentVersion);
-                            return;
+                            incompatibleDeactivation = PrepareIncompatibleDeactivationLocked(message, currentVersion);
+                            break;
                         }
 
                         if (!MayInvokeRequest(message, canInterleave))
@@ -1435,8 +1678,8 @@ internal sealed partial class ActivationData :
                                 continue;
                             }
 
-                            DeactivateForIncompatibleRequest(message, currentVersion);
-                            return;
+                            incompatibleDeactivation = PrepareIncompatibleDeactivationLocked(message, currentVersion);
+                            break;
                         }
                     }
                     catch (Exception exception)
@@ -1465,6 +1708,12 @@ internal sealed partial class ActivationData :
             }
             while (true);
 
+            if (incompatibleDeactivation is { } incompatibility)
+            {
+                Deactivate(incompatibility.Reason, incompatibility.ActivityContext, cancellationToken: default);
+                return;
+            }
+
             if (unprocessableRequests is not null)
             {
                 RejectOrForwardRequests(unprocessableRequests);
@@ -1489,18 +1738,16 @@ internal sealed partial class ActivationData :
                 return cachedCompatibilityDirector.IsCompatible(msg.InterfaceVersion, currentVersion);
             }
 
-            void DeactivateForIncompatibleRequest(Message incompatibleMessage, ushort currentVersion)
+            (DeactivationReason Reason, ActivityContext? ActivityContext) PrepareIncompatibleDeactivationLocked(Message incompatibleMessage, ushort currentVersion)
             {
-                // Add this activation to cache invalidation headers.
+                // Add this activation to cache invalidation headers while the message is still owned by _waitingRequests.
                 incompatibleMessage.AddToCacheInvalidationHeader(Address, validAddress: null);
 
                 var reason = new DeactivationReason(
                     DeactivationReasonCode.IncompatibleRequest,
                     $"Received incompatible request for interface {incompatibleMessage.InterfaceType} version {incompatibleMessage.InterfaceVersion}. This activation supports interface version {currentVersion}.");
 
-                var activityContext = incompatibleMessage.RequestContextData.TryGetActivityContext();
-
-                Deactivate(reason, activityContext, cancellationToken: default);
+                return (reason, incompatibleMessage.RequestContextData.TryGetActivityContext());
             }
 
             void CheckForStuckBlockingRequest(Message waitingMessage)
@@ -1527,6 +1774,9 @@ internal sealed partial class ActivationData :
                 }
             }
         }
+
+        bool CanProcessRequest(Message message) =>
+            State is ActivationState.Active || message.IsLocalOnly && State.IsTearingDownBeforeDisposal();
 
         void RecordRunning(Message message, bool isAlwaysInterleave)
         {
@@ -1559,7 +1809,7 @@ internal sealed partial class ActivationData :
                 return null;
             }
 
-            if (State < ActivationState.Disposing)
+            if (State.IsTearingDownBeforeDisposal())
             {
                 // Determine whether to declare this activation as stuck
                 var deactivatingTime = GrainRuntime.TimeProvider.GetUtcNow().UtcDateTime - DeactivationStartTime!.Value;
@@ -1591,12 +1841,13 @@ internal sealed partial class ActivationData :
             var forwardingAddress = ForwardingAddress;
             LogWarningAbandoningStuckDeactivatingActivation(_shared.Logger, this, forwardingAddress);
 
-            // The migration target is not proven until deactivation reaches StartMigrationAsync.
+            // The migration target is not proven until deactivation reaches DehydrateAsync.
             // If deactivation is stuck before then, re-address messages instead of forwarding to a
             // target which may not have a valid replacement activation.
             ForwardingAddress = null;
             UnregisterMessageTarget();
             _shared.InternalRuntime.GrainLocator.Unregister(Address, UnregistrationCause.Force).Ignore();
+            CompleteActivationReadyLocked();
             GetDeactivationCompletionSource().TrySetResult(true);
         }
 
@@ -1748,24 +1999,28 @@ internal sealed partial class ActivationData :
     /// </remarks>
     private void AcceptRehydrationContext(Command.Rehydrate command)
     {
-        var context = command.Context;
         try
         {
             lock (_lock)
             {
                 if (State != ActivationState.Constructing || IsDeactivationRequested)
                 {
-                    LogIgnoringRehydrateAttempt(_shared.Logger, this, State);
+                    var ignoredReason = State != ActivationState.Constructing ? $"State is {State}" : "Deactivation requested";
+                    LogIgnoringRehydrateAttempt(_shared.Logger, this, ignoredReason);
                     if (GrainInstance is IGrainMigrationParticipant)
                     {
                         using var rehydrateSpan = StartRehydrateSpan();
-                        rehydrateSpan?.SetTag(ActivityTagKeys.RehydrateIgnored, true);
-                        rehydrateSpan?.SetTag(ActivityTagKeys.RehydrateIgnoredReason, $"State is {State}");
+                        if (rehydrateSpan is { IsAllDataRequested: true })
+                        {
+                            rehydrateSpan.SetTag(ActivityTagKeys.RehydrateIgnored, true);
+                            rehydrateSpan.SetTag(ActivityTagKeys.RehydrateIgnoredReason, ignoredReason);
+                        }
                     }
 
                     return;
                 }
 
+                var context = command.Context;
                 if (context.TryGetValue(GrainAddressMigrationContextKey, out GrainAddress? previousRegistration) &&
                     previousRegistration is not null)
                 {
@@ -1786,6 +2041,7 @@ internal sealed partial class ActivationData :
                 // The activation owns the context until it rehydrates or disposes.
                 _extras ??= new();
                 _extras.RehydrationContext = command.TakeContext();
+                SetFlag(HasRehydrationContextFlag, true);
             }
         }
         catch (Exception exception)
@@ -1813,9 +2069,9 @@ internal sealed partial class ActivationData :
             if (grainMigrationParticipant is not null)
             {
                 rehydrateSpan = StartRehydrateSpan();
-                if (PreviousRegistration is { } previousRegistration)
+                if (rehydrateSpan is { IsAllDataRequested: true } && PreviousRegistration is { } previousRegistration)
                 {
-                    rehydrateSpan?.SetTag(ActivityTagKeys.RehydratePreviousRegistration, previousRegistration.ToFullString());
+                    rehydrateSpan.SetTag(ActivityTagKeys.RehydratePreviousRegistration, previousRegistration.ToFullString());
                 }
             }
 
@@ -1824,14 +2080,27 @@ internal sealed partial class ActivationData :
                 // Forced disposal enters Disposing under this lock before it disposes the grain and its services. The lock is reentrant, so a
                 // participant can also force disposal, and each participant rehydrates only while the activation is still Rehydrating.
                 // The context is released below either way.
-                foreach (var participant in GetMigrationParticipants(grainMigrationParticipant))
+                if (_lifecycle is { } lifecycle)
+                {
+                    foreach (var participant in lifecycle.GetMigrationParticipants())
+                    {
+                        if (State is not ActivationState.Rehydrating)
+                        {
+                            return;
+                        }
+
+                        participant.OnRehydrate(context);
+                    }
+                }
+
+                if (grainMigrationParticipant is not null)
                 {
                     if (State is not ActivationState.Rehydrating)
                     {
                         return;
                     }
 
-                    participant.OnRehydrate(context);
+                    grainMigrationParticipant.OnRehydrate(context);
                 }
             }
 
@@ -1859,31 +2128,18 @@ internal sealed partial class ActivationData :
     }
 
     /// <summary>
-    /// Gets the migration participants in rehydration order: lifecycle participants, then the grain.
-    /// </summary>
-    private IEnumerable<IGrainMigrationParticipant> GetMigrationParticipants(IGrainMigrationParticipant? grainMigrationParticipant)
-    {
-        if (_lifecycle is { } lifecycle)
-        {
-            foreach (var participant in lifecycle.GetMigrationParticipants())
-            {
-                yield return participant;
-            }
-        }
-
-        if (grainMigrationParticipant is not null)
-        {
-            yield return grainMigrationParticipant;
-        }
-    }
-
-    /// <summary>
     /// Takes ownership of the accepted migration context, if there is one.
     /// </summary>
     private IRehydrationContext? TakeRehydrationContext()
     {
+        if (!GetFlag(HasRehydrationContextFlag))
+        {
+            return null;
+        }
+
         lock (_lock)
         {
+            SetFlag(HasRehydrationContextFlag, false);
             if (_extras?.RehydrationContext is not { } context)
             {
                 return null;
@@ -1894,25 +2150,61 @@ internal sealed partial class ActivationData :
         }
     }
 
+    /// <summary>
+    /// Takes ownership of the pending dehydration context, if there is one.
+    /// </summary>
+    private DehydrationContextHolder? TakeDehydrationContext()
+    {
+        if (_extras is null)
+        {
+            return null;
+        }
+
+        lock (_lock)
+        {
+            if (_extras?.DehydrationContext is not { } context)
+            {
+                return null;
+            }
+
+            _extras.DehydrationContext = null;
+            return context;
+        }
+    }
+
     private Activity? StartRehydrateSpan()
     {
         var rehydrateSpan = _activationActivity is not null
             ? ActivitySources.LifecycleGrainSource.StartActivity(ActivityNames.ActivationRehydrate, ActivityKind.Internal, _activationActivity.Context)
             : ActivitySources.LifecycleGrainSource.StartActivity(ActivityNames.ActivationRehydrate, ActivityKind.Internal);
-        rehydrateSpan?.SetTag(ActivityTagKeys.GrainId, GrainId.ToString());
-        rehydrateSpan?.SetTag(ActivityTagKeys.GrainType, _shared.GrainTypeName);
-        rehydrateSpan?.SetTag(ActivityTagKeys.SiloId, _shared.Runtime.SiloAddress.ToString());
-        rehydrateSpan?.SetTag(ActivityTagKeys.ActivationId, ActivationId.ToString());
+        if (rehydrateSpan is { IsAllDataRequested: true })
+        {
+            rehydrateSpan.SetTag(ActivityTagKeys.GrainId, GrainId.ToString());
+            rehydrateSpan.SetTag(ActivityTagKeys.GrainType, _shared.GrainTypeName);
+            rehydrateSpan.SetTag(ActivityTagKeys.SiloId, _shared.Runtime.SiloAddress.ToString());
+            rehydrateSpan.SetTag(ActivityTagKeys.ActivationId, ActivationId.ToString());
+        }
+
         return rehydrateSpan;
     }
 
-    private void OnDehydrate(IDehydrationContext context)
+    /// <summary>
+    /// Runs migration participants' <see cref="IGrainMigrationParticipant.OnDehydrate"/> callbacks while the activation remains in
+    /// <see cref="ActivationState.Dehydrating"/>.
+    /// </summary>
+    /// <returns><see langword="true"/> if dehydration completed without forced disposal preempting it; otherwise, <see langword="false"/>.</returns>
+    private bool OnDehydrate(DehydrationContextHolder holder)
     {
+        var context = holder.MigrationContext;
         LogDehydratingActivation(_shared.Logger);
 
         lock (_lock)
         {
             Debug.Assert(context is not null);
+            if (State is not ActivationState.Dehydrating)
+            {
+                return false;
+            }
 
             if (IsUsingGrainDirectory)
             {
@@ -1922,14 +2214,12 @@ internal sealed partial class ActivationData :
             Activity? dehydrateSpan = null;
             try
             {
-                // Get the parent activity context from the dehydration context holder (captured when migration was initiated)
-                var parentContext = DehydrationContext?.MigrationActivityContext;
-
                 var grainMigrationParticipant = GrainInstance as IGrainMigrationParticipant;
 
                 if (grainMigrationParticipant is not null)
                 {
-                    // Start a span for dehydration, parented to the migration request that triggered it
+                    // Start a span for dehydration, parented to the migration request that triggered it.
+                    var parentContext = holder.MigrationActivityContext;
                     dehydrateSpan = parentContext.HasValue
                         ? ActivitySources.LifecycleGrainSource.StartActivity(ActivityNames.ActivationDehydrate,
                             ActivityKind.Internal, parentContext.Value)
@@ -1948,13 +2238,28 @@ internal sealed partial class ActivationData :
                     }
                 }
 
+                // Forced disposal enters Disposing under this lock before it disposes the grain and its services. The lock is reentrant, so
+                // a participant or activity listener can also force disposal, and each participant dehydrates only while Dehydrating.
                 // Note that these calls are in reverse order from Rehydrate, not for any particular reason other than symmetry.
-                grainMigrationParticipant?.OnDehydrate(context);
+                if (grainMigrationParticipant is not null)
+                {
+                    if (State is not ActivationState.Dehydrating)
+                    {
+                        return false;
+                    }
+
+                    grainMigrationParticipant.OnDehydrate(context);
+                }
 
                 if (_lifecycle is { } lifecycle)
                 {
                     foreach (var participant in lifecycle.GetMigrationParticipants())
                     {
+                        if (State is not ActivationState.Dehydrating)
+                        {
+                            return false;
+                        }
+
                         participant.OnDehydrate(context);
                     }
                 }
@@ -1963,14 +2268,21 @@ internal sealed partial class ActivationData :
             {
                 LogErrorDehydratingActivation(_shared.Logger, exception);
                 SetActivityError(dehydrateSpan, exception, ActivityErrorEvents.DehydrateError);
+                throw;
             }
             finally
             {
                 dehydrateSpan?.Dispose();
             }
+
+            if (State is not ActivationState.Dehydrating)
+            {
+                return false;
+            }
         }
 
         LogDehydratedActivation(_shared.Logger);
+        return true;
     }
 
 
@@ -2389,7 +2701,8 @@ internal sealed partial class ActivationData :
         // An activation which was deactivated or disposed before registration has nothing to register. The deactivation operation or disposal tears it down.
         if (!TryAdvanceSetup(ActivationState.Constructing))
         {
-            LogIgnoringActivateAttempt(_shared.Logger, this, State);
+            var ignoredReason = State != ActivationState.Constructing ? $"State is {State}" : "Deactivation requested";
+            LogIgnoringActivateAttempt(_shared.Logger, this, ignoredReason);
             SetActivityError(_activationActivity, ActivityErrorEvents.ActivationCancelled);
             _activationActivity?.Dispose();
             _activationActivity = null;
@@ -2397,29 +2710,17 @@ internal sealed partial class ActivationData :
         }
 
         _activationActivity?.AddEvent(new ActivityEvent("activation-start"));
+        RegistrationOutcome? failedRegistration = null;
         try
         {
             if (IsUsingGrainDirectory)
             {
-                var (registered, registrationException) = await RegisterAsync(cancellationToken);
-                if (!registered)
+                var registration = await RegisterAsync(cancellationToken);
+                if (registration.Outcome is not RegistrationOutcome.Kind.Succeeded)
                 {
-                    // Deactivation cancels the activation token, so capture the directory outcome first.
-                    activationMetrics.DirectoryRegistrationFailed(registrationException, cancellationToken.IsCancellationRequested);
-                    var reason = new DeactivationReason(DeactivationReasonCode.DirectoryFailure, registrationException, "Failed to register activation in grain directory.");
-                    if (registrationException is null)
-                    {
-                        // A competing registration means that this activation never registered.
-                        FailSetup(reason);
-                        SetActivityError(_activationActivity, ActivityErrorEvents.ActivationCancelled);
-                    }
-                    else
-                    {
-                        // A registration which threw may have committed, so teardown treats registration as completed and unregisters.
-                        Deactivate(reason, CancellationToken.None);
-                        SetActivityError(_activationActivity, registrationException, ActivityErrorEvents.ActivationCancelled);
-                    }
-
+                    // Capture the directory outcome before leaving the setup try block so teardown handling cannot be misclassified as a setup exception.
+                    activationMetrics.DirectoryRegistrationFailed(registration.Exception, cancellationToken.IsCancellationRequested);
+                    failedRegistration = registration;
                     return;
                 }
             }
@@ -2435,15 +2736,20 @@ internal sealed partial class ActivationData :
                 return;
             }
 
-            _activationActivity?.AddEvent(new ActivityEvent("state-activating"));
+            _activationActivity?.AddEvent(new ActivityEvent("state-starting"));
             LogActivatingGrain(_shared.Logger, this);
             RequestContextExtensions.Import(requestContextData);
-            await StartLifecycleAsync(cancellationToken);
+            if (_lifecycle is not null)
+            {
+                await StartLifecycleAsync(cancellationToken);
+            }
+
             if (!Advance(ActivationState.Starting))
             {
                 return;
             }
 
+            _activationActivity?.AddEvent(new ActivityEvent("state-activating"));
             if (await RunOnActivateAsync(cancellationToken) is { } observedCancellation)
             {
                 // User code observed activation cancellation, so activation was canceled rather than failed.
@@ -2454,9 +2760,19 @@ internal sealed partial class ActivationData :
                 return;
             }
 
-            if (!Advance(ActivationState.Activating))
+            switch (TryCompleteActivation())
             {
-                return;
+                case ActivationCompletionOutcome.Active:
+                    _activationActivity?.AddEvent(new ActivityEvent("state-active"));
+                    activationMetrics.Succeeded();
+                    break;
+                case ActivationCompletionOutcome.Deactivating:
+                    // OnActivateAsync completed and passed its cancellation check before deactivation arrived, so activation committed.
+                    activationMetrics.Succeeded();
+                    break;
+                case ActivationCompletionOutcome.PreemptedByDisposal:
+                    RecordSetupCanceled();
+                    return;
             }
         }
         catch (Exception exception)
@@ -2476,13 +2792,18 @@ internal sealed partial class ActivationData :
         }
         finally
         {
+            if (failedRegistration is { } failure)
+            {
+                HandleFailedRegistration(failure);
+            }
+
             _activationActivity?.Dispose();
             _activationActivity = null;
             activationMetrics.Record();
             _workSignal.Signal();
         }
 
-        // The activation is active, so a failure from here on deactivates it rather than failing setup.
+        // The activation committed, so a failure from here on deactivates it rather than failing setup.
         try
         {
             GrainLifecycleEvents.EmitActivated(this);
@@ -2494,22 +2815,43 @@ internal sealed partial class ActivationData :
             Deactivate(new(DeactivationReasonCode.ApplicationError, exception, "Failed to activate grain."), CancellationToken.None);
         }
 
-        // Advances setup past the completed phase, recording that setup stopped if deactivation was requested or the activation was disposed.
         bool Advance(ActivationState completed)
         {
             if (TryAdvanceSetup(completed))
             {
-                if (completed is ActivationState.Activating)
-                {
-                    _activationActivity?.AddEvent(new ActivityEvent("state-valid"));
-                    activationMetrics.Succeeded();
-                }
-
                 return true;
             }
 
             RecordSetupCanceled();
             return false;
+        }
+
+        void HandleFailedRegistration(RegistrationOutcome registration)
+        {
+            if (registration.Outcome is RegistrationOutcome.Kind.CompetingRegistration)
+            {
+                // A competing registration means that this activation never registered.
+                var reason = registration.CompetingSilo is { } competingSilo
+                    ? new DeactivationReason(DeactivationReasonCode.DuplicateActivation, $"This grain is active on another host ({competingSilo}).")
+                    : new DeactivationReason(DeactivationReasonCode.DirectoryFailure, "Failed to register activation in grain directory.");
+                FailSetup(reason);
+                SetActivityError(_activationActivity, ActivityErrorEvents.ActivationCancelled);
+                return;
+            }
+
+            var directoryReason = new DeactivationReason(DeactivationReasonCode.DirectoryFailure, registration.Exception, "Failed to register activation in grain directory.");
+            if (!registration.Attempted)
+            {
+                // Cancellation occurred before any registration RPC was dispatched, so nothing could have been registered.
+                FailSetup(directoryReason);
+            }
+            else
+            {
+                // A registration which threw may have committed, so teardown treats registration as completed and unregisters.
+                Deactivate(directoryReason, CancellationToken.None);
+            }
+
+            SetActivityError(_activationActivity, registration.Exception!, ActivityErrorEvents.ActivationCancelled);
         }
 
         void RecordSetupCanceled(Exception? exception = null)
@@ -2530,6 +2872,33 @@ internal sealed partial class ActivationData :
         }
     }
 
+    private readonly struct RegistrationOutcome
+    {
+        public enum Kind : byte
+        {
+            Succeeded,
+            CompetingRegistration,
+            Failed,
+        }
+
+        private RegistrationOutcome(Kind outcome, SiloAddress? competingSilo, Exception? exception, bool attempted)
+        {
+            Outcome = outcome;
+            CompetingSilo = competingSilo;
+            Exception = exception;
+            Attempted = attempted;
+        }
+
+        public Kind Outcome { get; }
+        public SiloAddress? CompetingSilo { get; }
+        public Exception? Exception { get; }
+        public bool Attempted { get; }
+
+        public static RegistrationOutcome Succeeded => new(Kind.Succeeded, competingSilo: null, exception: null, attempted: true);
+        public static RegistrationOutcome Competing(SiloAddress? competingSilo) => new(Kind.CompetingRegistration, competingSilo, exception: null, attempted: true);
+        public static RegistrationOutcome Failed(Exception exception, bool attempted) => new(Kind.Failed, competingSilo: null, exception, attempted);
+    }
+
     /// <summary>
     /// Gets whether user code observed activation cancellation, either by throwing <see cref="OperationCanceledException"/> or by accessing an
     /// object which was disposed because of cancellation.
@@ -2540,24 +2909,30 @@ internal sealed partial class ActivationData :
     /// <summary>
     /// Registers this activation in the grain directory, replacing its previous registration.
     /// </summary>
-    /// <returns>Whether the activation registered, and the exception which prevented registration. A registration which failed without an
-    /// exception found a competing registration, whose silo becomes the <see cref="ForwardingAddress"/>.</returns>
-    private async Task<(bool Registered, Exception? Exception)> RegisterAsync(CancellationToken cancellationToken)
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<RegistrationOutcome> RegisterAsync(CancellationToken cancellationToken)
     {
         using var registerSpan = _activationActivity is not null
             ? ActivitySources.LifecycleGrainSource.StartActivity(ActivityNames.RegisterDirectoryEntry, ActivityKind.Internal, _activationActivity.Context)
             : ActivitySources.LifecycleGrainSource.StartActivity(ActivityNames.RegisterDirectoryEntry, ActivityKind.Internal);
-        registerSpan?.SetTag(ActivityTagKeys.GrainId, GrainId.ToString());
-        registerSpan?.SetTag(ActivityTagKeys.SiloId, _shared.Runtime.SiloAddress.ToString());
-        registerSpan?.SetTag(ActivityTagKeys.ActivationId, ActivationId.ToString());
-        registerSpan?.SetTag(ActivityTagKeys.DirectoryPreviousRegistrationPresent, PreviousRegistration is not null);
+        if (registerSpan is { IsAllDataRequested: true })
+        {
+            registerSpan.SetTag(ActivityTagKeys.GrainId, GrainId.ToString());
+            registerSpan.SetTag(ActivityTagKeys.SiloId, _shared.Runtime.SiloAddress.ToString());
+            registerSpan.SetTag(ActivityTagKeys.ActivationId, ActivationId.ToString());
+            registerSpan.SetTag(ActivityTagKeys.DirectoryPreviousRegistrationPresent, PreviousRegistration is not null);
+        }
+
         var previousRegistration = PreviousRegistration;
         var verifiedRecoveryMembershipVersion = 0L;
+        var attempted = false;
 
         try
         {
             while (true)
             {
+                cancellationToken.ThrowIfCancellationRequested();
+                attempted = true;
                 LogRegisteringGrain(_shared.Logger, this, previousRegistration);
 
                 var result = await _shared.InternalRuntime.GrainLocator.Register(Address, previousRegistration, cancellationToken);
@@ -2566,7 +2941,7 @@ internal sealed partial class ActivationData :
                     Address = result;
 
                     // If DGD recovery advanced while this registration was being committed, re-register
-                    // against the recovered view before this activation can become valid.
+                    // against the recovered view before this activation can become active.
                     if (_shared.GrainDirectory is DistributedGrainDirectory distributedGrainDirectory)
                     {
                         var recoveryMembershipVersion = distributedGrainDirectory.RecoveryMembershipVersion;
@@ -2583,8 +2958,12 @@ internal sealed partial class ActivationData :
 
                     _activationActivity?.AddEvent(new ActivityEvent("directory-register-success"));
                     registerSpan?.AddEvent(new ActivityEvent("success"));
-                    registerSpan?.SetTag(ActivityTagKeys.DirectoryRegisteredAddress, result.ToFullString());
-                    return (true, null);
+                    if (registerSpan is { IsAllDataRequested: true })
+                    {
+                        registerSpan.SetTag(ActivityTagKeys.DirectoryRegisteredAddress, result.ToFullString());
+                    }
+
+                    return RegistrationOutcome.Succeeded;
                 }
 
                 if (result?.SiloAddress is { } registeredSilo && registeredSilo.Equals(Address.SiloAddress))
@@ -2597,17 +2976,16 @@ internal sealed partial class ActivationData :
                 }
 
                 ForwardingAddress = result?.SiloAddress;
-                if (ForwardingAddress is { } address)
+                if (registerSpan is { IsAllDataRequested: true } && ForwardingAddress is { } address)
                 {
-                    DeactivationReason = new(DeactivationReasonCode.DuplicateActivation, $"This grain is active on another host ({address}).");
-                    registerSpan?.SetTag(ActivityTagKeys.DirectoryForwardingAddress, address.ToString());
+                    registerSpan.SetTag(ActivityTagKeys.DirectoryForwardingAddress, address.ToString());
                 }
 
                 _shared.CatalogInstruments.OnActivationConcurrentRegistrationAttempt(_shared.GrainTypeMetricName);
                 LogDuplicateActivation(_shared.Logger, Address, ForwardingAddress, GrainInstance?.GetType(), new(Address), WaitingCount);
                 _activationActivity?.AddEvent(new ActivityEvent("duplicate-activation"));
                 registerSpan?.AddEvent(new ActivityEvent("duplicate"));
-                return (false, null);
+                return RegistrationOutcome.Competing(ForwardingAddress);
             }
         }
         catch (Exception exception)
@@ -2619,11 +2997,12 @@ internal sealed partial class ActivationData :
 
             _activationActivity?.AddEvent(new ActivityEvent("directory-register-failed"));
             SetActivityError(registerSpan, exception, ActivityErrorEvents.DirectoryRegisterFailed);
-            return (false, exception);
+            return RegistrationOutcome.Failed(exception, attempted);
         }
     }
 
-    private async Task StartLifecycleAsync(CancellationToken cancellationToken)
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask StartLifecycleAsync(CancellationToken cancellationToken)
     {
         if (_lifecycle is not { } lifecycle)
         {
@@ -2652,11 +3031,13 @@ internal sealed partial class ActivationData :
     /// Runs <see cref="IGrainBase.OnActivateAsync"/>.
     /// </summary>
     /// <returns>The exception through which user code observed activation cancellation, or <see langword="null"/> if activation completed.</returns>
-    private async Task<Exception?> RunOnActivateAsync(CancellationToken cancellationToken)
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<Exception?> RunOnActivateAsync(CancellationToken cancellationToken)
     {
         if (GrainInstance is not IGrainBase grainBase)
         {
-            return null;
+            // Non-IGrainBase grains observe activation cancellation symmetrically at the Activating phase.
+            return cancellationToken.IsCancellationRequested ? new OperationCanceledException(cancellationToken) : null;
         }
 
         using var onActivateSpan = _activationActivity is not null
@@ -2728,17 +3109,20 @@ internal sealed partial class ActivationData :
         ActivationMigration? migration = null;
         try
         {
+            ActivationState phase;
             bool completedActivation;
             lock (_lock)
             {
                 // Operations run one at a time, so setup has stopped. Unless the phase which it was running failed, which entered teardown,
                 // the activation is in the last phase which completed.
+                Debug.Assert(State is not ActivationState.Active, "FinishDeactivating must not start in Active.");
                 if (State.IsSettingUp())
                 {
                     SetState(State.GetTeardownEntry());
                 }
 
-                completedActivation = State is ActivationState.Deactivating;
+                phase = State;
+                completedActivation = phase is ActivationState.Deactivating;
             }
 
             try
@@ -2753,18 +3137,22 @@ internal sealed partial class ActivationData :
 
                 // Teardown continues past errors in grain code, but an activation whose grain code failed does not migrate its state.
                 var encounteredError = false;
-                for (var phase = State; phase is > ActivationState.Active and < ActivationState.Disposing; phase = State)
+                while (phase.IsTearingDownBeforeDisposal())
                 {
                     switch (phase)
                     {
                         case ActivationState.Deactivating:
-                            encounteredError |= !await RunOnDeactivateAsync(deactivateCommand.Activity, cancellationToken);
+                            encounteredError |= !await TryRunOnDeactivateAsync(deactivateCommand.Activity, cancellationToken);
                             break;
                         case ActivationState.Stopping:
-                            encounteredError |= !await StopLifecycleAsync(cancellationToken);
+                            if (_lifecycle is not null)
+                            {
+                                encounteredError |= !await TryStopLifecycleAsync(cancellationToken);
+                            }
+
                             break;
-                        case ActivationState.Dehydrating when !encounteredError:
-                            migration = await DehydrateAsync(completedActivation, cancellationToken);
+                        case ActivationState.Dehydrating when completedActivation && !encounteredError:
+                            migration = await DehydrateAsync(cancellationToken);
                             break;
                         case ActivationState.Unregistering when migration is not { Completion.IsCompletedSuccessfully: true }:
                             // A migrated activation's registration is replaced by the migration target.
@@ -2772,7 +3160,7 @@ internal sealed partial class ActivationData :
                             break;
                     }
 
-                    AdvanceTeardown(phase);
+                    phase = AdvanceTeardown(phase);
                 }
             }
             catch (Exception ex)
@@ -2783,67 +3171,47 @@ internal sealed partial class ActivationData :
 
             deactivationMetrics = RecordShutdownCause(deactivationMetrics, migrated: migration is { Completion.IsCompletedSuccessfully: true });
 
-            // Forced disposal may have disposed this activation already, in which case teardown completes its remaining steps without disposing again.
-            var ownsDisposal = TryClaimDisposal();
-            if (ownsDisposal)
-            {
-                try
-                {
-                    await DisposeResourcesAsync();
-                }
-                catch (Exception exception)
-                {
-                    SetActivityError(deactivateCommand.Activity, exception, "Error in FinishDeactivating");
-                    LogExceptionDisposing(_shared.Logger, exception, this);
-                }
-            }
-
-            if (DeactivationStartTime is not null)
-            {
-                GrainLifecycleEvents.EmitDeactivated(this, DeactivationReason);
-            }
-
-            deactivationMetrics = deactivationMetrics.Record();
-
-            // The activation leaves the catalog only now, so the catalog awaits all of its deactivation, and no new local activation of the grain is created before it completes.
-            // Leaving, forwarding queued requests, and signaling deactivation are synchronous, and forwarding follows leaving so that forwarded requests do not return to this activation.
-            UnregisterMessageTarget();
+            // Forced disposal may have claimed disposal already, in which case teardown awaits its completion before finishing catalog removal and request forwarding.
+            var ownsDisposal = TryClaimDisposal(out var existingDisposal);
             try
             {
-                if (migration is not null)
+                if (ownsDisposal)
                 {
-                    _shared.InternalRuntime.GrainLocator.InvalidateCache(Address);
-                    migration.Deliver();
-                }
-            }
-            finally
-            {
-                try
-                {
-                    // Requests outside the original handoff remain owned by this activation.
-                    List<Message>? queued;
-                    lock (_lock)
+                    try
                     {
-                        queued = TakeWaitingRequests();
+                        await DisposeResourcesAsync();
                     }
-
-                    if (queued is not null)
+                    catch (Exception exception)
                     {
-                        RejectOrForwardRequests(queued);
+                        SetActivityError(deactivateCommand.Activity, exception, "Error in FinishDeactivating");
+                        LogExceptionDisposing(_shared.Logger, exception, this);
                     }
-                }
-                finally
-                {
-                    if (ownsDisposal)
+                    finally
                     {
                         lock (_lock)
                         {
-                            SetState(ActivationState.Destroyed);
+                            CompleteDisposalWaitersLocked();
                         }
                     }
-
-                    GetDeactivationCompletionSource().TrySetResult(true);
                 }
+                else if (existingDisposal is not null)
+                {
+                    await existingDisposal;
+                }
+
+                CompleteDeactivationAfterDisposal(ref deactivationMetrics, migration);
+            }
+            finally
+            {
+                if (ownsDisposal)
+                {
+                    lock (_lock)
+                    {
+                        SetState(ActivationState.Destroyed);
+                    }
+                }
+
+                GetDeactivationCompletionSource().TrySetResult(true);
             }
 
             _workSignal.Signal();
@@ -2854,11 +3222,55 @@ internal sealed partial class ActivationData :
         }
     }
 
+    private void CompleteDeactivationAfterDisposal(ref CatalogInstruments.DeactivationMetricTracker deactivationMetrics, ActivationMigration? migration)
+    {
+        if (DeactivationStartTime is not null)
+        {
+            try
+            {
+                GrainLifecycleEvents.EmitDeactivated(this, DeactivationReason);
+            }
+            catch (Exception ex)
+            {
+                LogErrorDeactivating(_shared.Logger, ex, this);
+            }
+        }
+
+        deactivationMetrics = deactivationMetrics.Record();
+
+        // The activation leaves the catalog only now, so the catalog awaits all of its deactivation, and no new local activation of the grain is created before it completes.
+        // Leaving, forwarding queued requests, and signaling deactivation are synchronous, and forwarding follows leaving so that forwarded requests do not return to this activation.
+        UnregisterMessageTarget();
+        try
+        {
+            if (migration is not null)
+            {
+                _shared.InternalRuntime.GrainLocator.InvalidateCache(Address);
+                migration.Deliver();
+            }
+        }
+        finally
+        {
+            // Requests outside the original handoff remain owned by this activation.
+            List<Message>? queued;
+            lock (_lock)
+            {
+                queued = TakeWaitingRequests();
+            }
+
+            if (queued is not null)
+            {
+                RejectOrForwardRequests(queued);
+            }
+        }
+    }
+
     /// <summary>
     /// Runs <see cref="IGrainBase.OnDeactivateAsync"/>.
     /// </summary>
     /// <returns><see langword="false"/> if it threw; otherwise, <see langword="true"/>.</returns>
-    private async Task<bool> RunOnDeactivateAsync(Activity? deactivateActivity, CancellationToken cancellationToken)
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<bool> TryRunOnDeactivateAsync(Activity? deactivateActivity, CancellationToken cancellationToken)
     {
         if (GrainInstance is not IGrainBase grainBase)
         {
@@ -2900,7 +3312,8 @@ internal sealed partial class ActivationData :
     /// Stops the grain lifecycle stages which started. Stages which never started are ignored.
     /// </summary>
     /// <returns><see langword="false"/> if stopping threw; otherwise, <see langword="true"/>.</returns>
-    private async Task<bool> StopLifecycleAsync(CancellationToken cancellationToken)
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<bool> TryStopLifecycleAsync(CancellationToken cancellationToken)
     {
         if (_lifecycle is not { } lifecycle)
         {
@@ -2922,31 +3335,20 @@ internal sealed partial class ActivationData :
     /// <summary>
     /// Migrates this activation if migration was requested or its silo is retiring.
     /// </summary>
-    /// <param name="completedActivation">Whether the activation completed activation. Only an activation which completed activation migrates,
-    /// since an interrupted activation may hold partially initialized state, such as grain state which storage never loaded.</param>
     /// <param name="cancellationToken">The token which cancels a migration which has not been sent.</param>
     /// <returns>The migration, which completes successfully once the target accepts it, or <see langword="null"/> if none was sent.</returns>
-    private async Task<ActivationMigration?> DehydrateAsync(bool completedActivation, CancellationToken cancellationToken)
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<ActivationMigration?> DehydrateAsync(CancellationToken cancellationToken)
     {
-        if (!completedActivation)
-        {
-            // Setup stopped, so a migration requested during setup is discarded. The activation deactivates, and its requests are forwarded.
-            if (DehydrationContext is { } discarded)
-            {
-                DehydrationContext = null;
-                discarded.MigrationContext.Dispose();
-            }
-
-            return null;
-        }
+        var context = TakeDehydrationContext();
 
         // When its silo retires, an activation which still has queued requests migrates, carrying the requests with it.
-        if (DehydrationContext is null && WaitingCount > 0 && MigratesOnRetirement())
+        if (context is null && WaitingCount > 0 && MigratesOnRetirement())
         {
-            DehydrationContext = new(_shared.SerializerSessionPool, requestContext: null);
+            context = new(_shared.SerializerSessionPool, requestContext: null);
         }
 
-        if (DehydrationContext is not { } context || _shared.MigrationManager is not { } migrationManager || cancellationToken.IsCancellationRequested)
+        if (context is null)
         {
             return null;
         }
@@ -2954,6 +3356,11 @@ internal sealed partial class ActivationData :
         ActivationMigration? migration = null;
         try
         {
+            if (_shared.MigrationManager is not { } migrationManager || cancellationToken.IsCancellationRequested || State is not ActivationState.Dehydrating)
+            {
+                return null;
+            }
+
             if (ForwardingAddress is null)
             {
                 var selectedAddress = await PlaceMigratingGrainAsync(context.RequestContext, cancellationToken);
@@ -2962,7 +3369,15 @@ internal sealed partial class ActivationData :
                     return null;
                 }
 
-                ForwardingAddress = selectedAddress;
+                lock (_lock)
+                {
+                    if (State is not ActivationState.Dehydrating)
+                    {
+                        return null;
+                    }
+
+                    ForwardingAddress = selectedAddress;
+                }
             }
 
             // Populate the dehydration context.
@@ -2971,18 +3386,40 @@ internal sealed partial class ActivationData :
                 RequestContextExtensions.Import(requestContext);
             }
 
-            OnDehydrate(context.MigrationContext);
+            if (!OnDehydrate(context))
+            {
+                return null;
+            }
+
+            List<Message>? requests;
+            lock (_lock)
+            {
+                if (State is not ActivationState.Dehydrating)
+                {
+                    return null;
+                }
+
+                requests = TakeRequestsForMigration();
+            }
 
             // Send the dehydration context and queued requests to the target host, which admits them through its ordinary request queue.
             // This activation remains in the catalog until the migration completes, so that the requests which reach this silo for the grain reach it.
             // Cancellation stops a migration which has not been sent. One which has been sent completes when the target responds.
-            migration = migrationManager.StartMigration(ForwardingAddress, Address, context.MigrationContext, TakeRequestsForMigration(), cancellationToken);
+            migration = migrationManager.StartMigration(ForwardingAddress!, Address, context.MigrationContext, requests, cancellationToken);
             await migration.Completion;
-            _shared.InternalRuntime.GrainLocator.UpdateCache(GrainId, ForwardingAddress);
+            _shared.InternalRuntime.GrainLocator.UpdateCache(GrainId, ForwardingAddress!);
         }
         catch (Exception exception)
         {
             LogFailedToMigrateActivation(_shared.Logger, exception, this);
+        }
+        finally
+        {
+            // Once StartMigration returns, ActivationMigration owns and disposes MigrationContext.
+            if (migration is null)
+            {
+                context.MigrationContext.Dispose();
+            }
         }
 
         return migration;
@@ -2992,16 +3429,27 @@ internal sealed partial class ActivationData :
     /// Removes the registration which <see cref="ActivationState.Registering"/> created, or which it may have created if registration threw.
     /// Unregistration is conditional on this activation's identity, so it is harmless when the directory no longer holds the registration.
     /// </summary>
-    private async Task UnregisterAsync(CancellationToken cancellationToken)
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask UnregisterAsync(CancellationToken cancellationToken)
     {
-        if (!IsUsingGrainDirectory || cancellationToken.IsCancellationRequested)
+        if (!IsUsingGrainDirectory || GetFlag(SkipDirectoryUnregisterFlag) || cancellationToken.IsCancellationRequested)
         {
             return;
         }
 
+        CancellationTokenSource? directoryFailureTimeoutCts = null;
+        CancellationTokenSource? linkedCts = null;
         try
         {
-            await _shared.InternalRuntime.GrainLocator.Unregister(Address, UnregistrationCause.Force).WaitAsync(cancellationToken);
+            var effectiveToken = cancellationToken;
+            if (DeactivationReason.ReasonCode == DeactivationReasonCode.DirectoryFailure)
+            {
+                directoryFailureTimeoutCts = new CancellationTokenSource(DirectoryFailureUnregisterTimeout, GrainRuntime.TimeProvider);
+                linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, directoryFailureTimeoutCts.Token);
+                effectiveToken = linkedCts.Token;
+            }
+
+            await _shared.InternalRuntime.GrainLocator.Unregister(Address, UnregistrationCause.Force, effectiveToken);
         }
         catch (Exception exception)
         {
@@ -3009,6 +3457,11 @@ internal sealed partial class ActivationData :
             {
                 LogFailedToUnregisterActivation(_shared.Logger, exception, this);
             }
+        }
+        finally
+        {
+            linkedCts?.Dispose();
+            directoryFailureTimeoutCts?.Dispose();
         }
     }
 
@@ -3275,13 +3728,6 @@ internal sealed partial class ActivationData :
     /// </summary>
     private class ActivationDataExtra : Dictionary<object, object>
     {
-        private const int IsStuckProcessingMessageFlag = 1 << 0;
-        private const int IsStuckDeactivatingFlag = 1 << 1;
-        private const int IsDisposalClaimedFlag = 1 << 2;
-        private const int IsDeactivationRequestedFlag = 1 << 3;
-
-        private byte _flags;
-
         /// <summary>
         /// The number of <see cref="IActivationKeepAlive"/> holds which prevent idle collection.
         /// </summary>
@@ -3310,6 +3756,11 @@ internal sealed partial class ActivationData :
         public TaskCompletionSource<bool>? DeactivationTask { get => GetDeactivationInfoOrDefault()?.DeactivationTask; set => EnsureDeactivationInfo().DeactivationTask = value; }
 
         public TaskCompletionSource? ActivationReady { get => GetValueOrDefault<TaskCompletionSource>(nameof(ActivationReady)); set => SetOrRemoveValue(nameof(ActivationReady), value); }
+
+        /// <summary>
+        /// A <see cref="TaskCompletionSource"/> created on contention when another caller awaits an in-flight <see cref="DisposeResourcesAsync"/>.
+        /// </summary>
+        public TaskCompletionSource? DisposalCompletion { get => GetValueOrDefault<TaskCompletionSource>(nameof(DisposalCompletion)); set => SetOrRemoveValue(nameof(DisposalCompletion), value); }
 
         public DateTime? DeactivationStartTime { get => GetDeactivationInfoOrDefault()?.DeactivationStartTime; set => EnsureDeactivationInfo().DeactivationStartTime = value; }
 
@@ -3343,29 +3794,6 @@ internal sealed partial class ActivationData :
             return (DeactivationInfo)info;
         }
 
-        public bool IsStuckProcessingMessage { get => GetFlag(IsStuckProcessingMessageFlag); set => SetFlag(IsStuckProcessingMessageFlag, value); }
-        public bool IsStuckDeactivating { get => GetFlag(IsStuckDeactivatingFlag); set => SetFlag(IsStuckDeactivatingFlag, value); }
-        /// <summary>
-        /// Gets or sets whether an operation has claimed disposal of the activation's resources. Teardown can enter
-        /// <see cref="ActivationState.Disposing"/> before the deactivation operation claims disposal, so the state does not imply a claim.
-        /// </summary>
-        public bool IsDisposalClaimed { get => GetFlag(IsDisposalClaimedFlag); set => SetFlag(IsDisposalClaimedFlag, value); }
-        public bool IsDeactivationRequested { get => GetFlag(IsDeactivationRequestedFlag); set => SetFlag(IsDeactivationRequestedFlag, value); }
-
-
-        private void SetFlag(int flag, bool value)
-        {
-            if (value)
-            {
-                _flags |= (byte)flag;
-            }
-            else
-            {
-                _flags &= (byte)~flag;
-            }
-        }
-
-        private bool GetFlag(int flag) => (_flags & flag) != 0;
         private T? GetValueOrDefault<T>(object key)
         {
             TryGetValue(key, out var result);
@@ -3576,9 +4004,9 @@ internal sealed partial class ActivationData :
 
     [LoggerMessage(
         Level = LogLevel.Warning,
-        Message = "Ignoring attempt to rehydrate grain '{GrainContext}' in the '{State}' state."
+        Message = "Ignoring attempt to rehydrate grain '{GrainContext}': {Reason}."
     )]
-    private static partial void LogIgnoringRehydrateAttempt(ILogger logger, ActivationData grainContext, ActivationState state);
+    private static partial void LogIgnoringRehydrateAttempt(ILogger logger, ActivationData grainContext, string reason);
 
     [LoggerMessage(
         Level = LogLevel.Debug,
@@ -3666,8 +4094,9 @@ internal sealed partial class ActivationData :
 
     [LoggerMessage(
         Level = LogLevel.Debug,
-        Message = "Ignoring activation request for {Grain} because this grain is in the '{State}' state")]
-    private static partial void LogIgnoringActivateAttempt(ILogger logger, ActivationData grain, ActivationState state);
+        Message = "Ignoring activation request for {Grain}: {Reason}"
+    )]
+    private static partial void LogIgnoringActivateAttempt(ILogger logger, ActivationData grain, string reason);
 
     [LoggerMessage(
         EventId = (int)ErrorCode.Catalog_BeforeCallingActivate,

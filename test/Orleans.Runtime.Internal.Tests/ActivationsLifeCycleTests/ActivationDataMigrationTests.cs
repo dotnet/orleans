@@ -253,6 +253,7 @@ public class ActivationDataMigrationTests(ActivationDataMigrationTests.Fixture f
 [TestSuite("BVT")]
 [TestProvider("None")]
 [TestCategory("BVT"), TestCategory("Migration")]
+[Collection(nameof(ActivationAssertionRecorder))]
 public class ActivationDataMigrationTestsRuntimeMetrics
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(30);
@@ -515,9 +516,10 @@ public class ActivationDataMigrationTestsRuntimeMetrics
         var secondDisposal = activation.DisposeAsync().AsTask();
         try
         {
-            // The first caller is suspended inside user disposal. A second joined caller must
-            // neither invoke that disposer again nor decrement object accounting early.
-            await secondDisposal.WaitAsync(Timeout, TestCancellation);
+            // The first caller is suspended inside user disposal. A second caller waits for the in-flight disposal
+            // rather than returning early, invoking the disposer again, or decrementing object accounting early.
+            await Task.Delay(50, TestCancellation);
+            Assert.False(secondDisposal.IsCompleted);
             Assert.Equal(1, control.DisposeInvocations);
             Assert.Equal(0, control.ScopeDisposed);
             Assert.Equal([1d], metrics.For(InstrumentNames.GRAIN_COUNTS, activation.Shared.GrainTypeMetricName).Select(s => s.Value));
@@ -1053,7 +1055,9 @@ public class ActivationDataMigrationTestsRuntimeMetrics
         {
             control.DirectoryResponse.TrySetResult(await control.DirectoryEntered.Task.WaitAsync(Timeout, TestCancellation));
 
-            // Rehydration and the setup boundary after it run in the activation's turn, which completes before this one.
+            // Wait until forced disposal inside the migration participant finishes destroying the activation,
+            // then drain the activation scheduler to verify setup stopped without continuing.
+            await activation.WaitForActivationReadyAsync(TestCancellation).AsTask().WaitAsync(Timeout, TestCancellation);
             await activation.RunOrQueueTask(() => Task.CompletedTask).WaitAsync(Timeout, TestCancellation);
             await Assert.IsAssignableFrom<Task>(control.Disposal).WaitAsync(Timeout, TestCancellation);
             Assert.Equal(ActivationState.Destroyed, activation.State);
@@ -1069,11 +1073,11 @@ public class ActivationDataMigrationTestsRuntimeMetrics
     }
 
     /// <summary>
-    /// Only an activation which completed activation migrates. A migration requested during setup stops setup and is discarded, so the
-    /// activation's partially initialized state does not reach the migration target.
+    /// Only an active activation (or one already migrating before Dehydrating) accepts migration requests. A migration requested during setup
+    /// is rejected without aborting setup, so the activation finishes activating normally and never migrates.
     /// </summary>
     [Fact]
-    public async Task Runtime_MigrationRequestedDuringSetup_IsDiscarded()
+    public async Task Runtime_MigrationRequestedDuringSetup_IsRejected()
     {
         await using var fixture = new MetricsFixture("directory-rehydrate-migrate-during-start", siloCount: 2);
         await fixture.InitializeAsync();
@@ -1086,22 +1090,15 @@ public class ActivationDataMigrationTestsRuntimeMetrics
         {
             var registration = await control.DirectoryEntered.Task.WaitAsync(Timeout, TestCancellation);
             control.DirectoryResponse.TrySetResult(registration);
+            await activation.WaitForActivationReadyAsync(TestCancellation).AsTask().WaitAsync(Timeout, TestCancellation);
 
-            // A migration which was wrongly sent waits for the target's directory registration, which this test never completes.
-            try
-            {
-                await activation.Deactivated.WaitAsync(Timeout, TestCancellation);
-            }
-            catch (TimeoutException exception)
-            {
-                throw new TimeoutException($"Deactivation did not complete. Events: [{string.Join(", ", control.Events)}]", exception);
-            }
+            Assert.False(control.MigrationAccepted);
+            Assert.Equal(ActivationState.Active, activation.State);
+            Assert.Equal(["register", "start", "activate"], control.Events);
+            Assert.Equal(1, control.ActivationInvocations);
 
-            // The grain lifecycle requested migration while it was starting.
-            Assert.True(control.MigrationAccepted);
-            Assert.Equal(ActivationState.Destroyed, activation.State);
-            Assert.Equal(["register", "start", "stop", "unregister"], control.Events);
-            Assert.Equal(0, control.ActivationInvocations);
+            activation.Deactivate(new(DeactivationReasonCode.ApplicationRequested, "Cleanup after rejected setup migration."), TestCancellation);
+            await activation.Deactivated.WaitAsync(Timeout, TestCancellation);
         }
         finally
         {
@@ -1123,7 +1120,7 @@ public class ActivationDataMigrationTestsRuntimeMetrics
         await fixture.InitializeAsync();
         var services = fixture.PrimaryServices;
         var control = services.GetRequiredService<LifecycleControl>();
-        var id = GetCall(fixture.GrainFactory, "ordinary", 704).Reference.GrainId;
+        var id = GetCall(fixture.GrainFactory, "ordinary", Random.Shared.Next(100_000, int.MaxValue)).Reference.GrainId;
         var activationSpanStopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var listener = new ActivityListener
         {
@@ -1179,6 +1176,341 @@ public class ActivationDataMigrationTestsRuntimeMetrics
             Assert.Equal(ActivationState.Destroyed, activation.State);
             Assert.Equal(["register", "rehydrate", "unregister"], control.Events);
             Assert.Equal(1, control.ScopeDisposed);
+            Assert.Equal(ActivationState.Dehydrating, ActivationState.Rehydrating.GetTeardownEntry());
+        }
+        finally
+        {
+            control.DirectoryResponse.TrySetResult(null);
+            await activation.DisposeAsync();
+        }
+    }
+
+    /// <summary>
+    /// Concurrent disposal between <c>FinishDeactivating</c> and forced <c>DisposeAsync</c> coordinates on a single disposal completion:
+    /// whichever caller loses the claim awaits resource disposal before returning or completing teardown.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Runtime_ConcurrentDisposal_CoordinatesCompletionAndBlocksCheckRuntimeContext(bool forcedWins)
+    {
+        await using var fixture = new MetricsFixture("dispose-wait");
+        await fixture.InitializeAsync();
+        var services = fixture.PrimaryServices;
+        var control = services.GetRequiredService<LifecycleControl>();
+        var call = GetCall(fixture.GrainFactory, "ordinary", Random.Shared.Next(100_000, int.MaxValue));
+        await call.Invoke();
+        var activation = Assert.IsType<ActivationData>(services.GetRequiredService<ActivationDirectory>().FindTarget(call.Reference.GrainId));
+        var readyBeforeDispose = activation.WaitForActivationReadyAsync(TestCancellation);
+        Assert.True(readyBeforeDispose.IsCompletedSuccessfully);
+
+        Task? forcedDisposal = null;
+        if (forcedWins)
+        {
+            using (GrainLifecycleEvents.AllEvents.Subscribe(new ForcedDisposalOnDeactivatingObserver(activation, task => forcedDisposal = task)))
+            {
+                activation.Deactivate(new(DeactivationReasonCode.ApplicationRequested, "Deactivate with concurrent forced disposal."), TestCancellation);
+            }
+
+            Assert.NotNull(forcedDisposal);
+            await control.DisposalEntered.Task.WaitAsync(Timeout, TestCancellation);
+            // Drain the activation scheduler so FinishDeactivating has reached TryClaimDisposal and awaited existingDisposal.
+            await activation.RunOrQueueTask(() => Task.CompletedTask).WaitAsync(Timeout, TestCancellation);
+            Assert.Equal(ActivationState.Disposing, activation.State);
+            Assert.Throws<InvalidOperationException>(() => GrainRuntime.CheckRuntimeContext(activation));
+
+            // FinishDeactivating must wait for the in-flight forced disposal before completing Deactivated or leaving the catalog.
+            Assert.False(activation.Deactivated.IsCompleted);
+            Assert.NotNull(services.GetRequiredService<ActivationDirectory>().FindTarget(activation.GrainId));
+        }
+        else
+        {
+            activation.Deactivate(new(DeactivationReasonCode.ApplicationRequested, "Normal deactivation."), TestCancellation);
+            await control.DisposalEntered.Task.WaitAsync(Timeout, TestCancellation);
+            Assert.Equal(ActivationState.Disposing, activation.State);
+            Assert.Throws<InvalidOperationException>(() => GrainRuntime.CheckRuntimeContext(activation));
+
+            // Forced DisposeAsync must await the in-flight FinishDeactivating resource disposal instead of returning early.
+            forcedDisposal = activation.DisposeAsync().AsTask();
+            await Task.Delay(50, TestCancellation);
+            Assert.False(forcedDisposal.IsCompleted);
+            Assert.False(activation.Deactivated.IsCompleted);
+        }
+
+        control.DisposalRelease.TrySetResult();
+        await forcedDisposal.WaitAsync(Timeout, TestCancellation);
+        await activation.Deactivated.WaitAsync(Timeout, TestCancellation);
+        Assert.Equal(ActivationState.Destroyed, activation.State);
+        Assert.Equal(1, control.DisposeInvocations);
+        Assert.Equal(1, control.ScopeDisposed);
+        Assert.Null(services.GetRequiredService<ActivationDirectory>().FindTarget(activation.GrainId));
+    }
+
+    private sealed class ForcedDisposalOnDeactivatingObserver(ActivationData target, Action<Task> onDisposal)
+        : IObserver<GrainLifecycleEvents.LifecycleEvent>
+    {
+        public void OnCompleted()
+        {
+        }
+
+        public void OnError(Exception error)
+        {
+        }
+
+        public void OnNext(GrainLifecycleEvents.LifecycleEvent value)
+        {
+            if (value is GrainLifecycleEvents.Deactivating && ReferenceEquals(value.GrainContext, target))
+            {
+                onDisposal(target.DisposeAsync().AsTask());
+            }
+        }
+    }
+
+    /// <summary>
+    /// Forced disposal during dehydration preempts remaining migration participants and aborts starting the migration.
+    /// </summary>
+    [Fact]
+    public async Task Runtime_ForcedDisposalDuringDehydration_SkipsParticipantsAndMigration()
+    {
+        await using var fixture = new MetricsFixture("directory-rehydrate-dehydrate-dispose", siloCount: 2);
+        await fixture.InitializeAsync();
+        var services = fixture.PrimaryServices;
+        var control = services.GetRequiredService<LifecycleControl>();
+        var targetSilo = Assert.Single(fixture.HostedCluster.SecondarySilos).SiloAddress;
+        var id = GetCall(fixture.GrainFactory, "ordinary", Random.Shared.Next(100_000, int.MaxValue)).Reference.GrainId;
+        var activation = Assert.IsType<ActivationData>(services.GetRequiredService<Catalog>().GetOrCreateActivation(id, null));
+        try
+        {
+            var registration = await control.DirectoryEntered.Task.WaitAsync(Timeout, TestCancellation);
+            control.DirectoryResponse.TrySetResult(registration);
+            await activation.WaitForActivationReadyAsync(TestCancellation).AsTask().WaitAsync(Timeout, TestCancellation);
+
+            activation.ForwardingAddress = targetSilo;
+            Assert.True(activation.TryStartMigration(requestContext: null, TestCancellation));
+            await activation.Deactivated.WaitAsync(Timeout, TestCancellation);
+            await Assert.IsAssignableFrom<Task>(control.Disposal).WaitAsync(Timeout, TestCancellation);
+
+            Assert.Equal(ActivationState.Destroyed, activation.State);
+            // Grain OnDehydrate forced disposal, so lifecycle participant OnDehydrate and Unregister never ran, and migration was not sent.
+            Assert.Equal(["register", "start", "activate", "deactivate", "stop", "dehydrate"], control.Events);
+            Assert.DoesNotContain("dehydrate-participant", control.Events);
+            Assert.DoesNotContain("unregister", control.Events);
+        }
+        finally
+        {
+            control.DirectoryResponse.TrySetResult(null);
+            await activation.DisposeAsync();
+        }
+    }
+
+    /// <summary>
+    /// A successful migration hands off its directory registration and skips <c>Unregister</c>, while dehydration failure or a teardown error
+    /// before <c>Dehydrating</c> falls back to running <c>Unregister</c>.
+    /// </summary>
+    [Theory]
+    [InlineData("directory-rehydrate-migrate-ok", true, true)]
+    [InlineData("directory-rehydrate-dehydrate-error", true, false)]
+    [InlineData("directory-rehydrate-deactivate-error", false, false)]
+    public async Task Runtime_MigrationHandoff_UnregistersOnlyWhenHandoffDoesNotSucceed(string mode, bool expectsDehydrate, bool expectsHandoffSuccess)
+    {
+        await using var fixture = new MetricsFixture(mode, siloCount: 2);
+        await fixture.InitializeAsync();
+        var primaryServices = fixture.PrimaryServices;
+        var secondaryServices = ((InProcessSiloHandle)Assert.Single(fixture.HostedCluster.SecondarySilos)).SiloHost.Services;
+        var primaryControl = primaryServices.GetRequiredService<LifecycleControl>();
+        var secondaryControl = secondaryServices.GetRequiredService<LifecycleControl>();
+        var targetSilo = Assert.Single(fixture.HostedCluster.SecondarySilos).SiloAddress;
+        var id = GetCall(fixture.GrainFactory, "ordinary", Random.Shared.Next(100_000, int.MaxValue)).Reference.GrainId;
+        var activation = Assert.IsType<ActivationData>(primaryServices.GetRequiredService<Catalog>().GetOrCreateActivation(id, null));
+        try
+        {
+            var registration = await primaryControl.DirectoryEntered.Task.WaitAsync(Timeout, TestCancellation);
+            primaryControl.DirectoryResponse.TrySetResult(registration);
+            await activation.WaitForActivationReadyAsync(TestCancellation).AsTask().WaitAsync(Timeout, TestCancellation);
+
+            activation.ForwardingAddress = targetSilo;
+            Assert.True(activation.TryStartMigration(requestContext: null, TestCancellation));
+
+            if (expectsHandoffSuccess)
+            {
+                var targetRegistration = await secondaryControl.DirectoryEntered.Task.WaitAsync(Timeout, TestCancellation);
+                secondaryControl.DirectoryResponse.TrySetResult(targetRegistration);
+            }
+
+            await activation.Deactivated.WaitAsync(Timeout, TestCancellation);
+            Assert.Equal(ActivationState.Destroyed, activation.State);
+
+            var events = primaryControl.Events.ToArray();
+            Assert.Equal(expectsDehydrate, events.Contains("dehydrate"));
+            Assert.Equal(!expectsHandoffSuccess, events.Contains("unregister"));
+        }
+        finally
+        {
+            primaryControl.DirectoryResponse.TrySetResult(null);
+            secondaryControl.DirectoryResponse.TrySetResult(null);
+            await activation.DisposeAsync();
+        }
+    }
+
+    /// <summary>
+    /// Legacy DHT partition-owner loss deactivates the activation without issuing a remote directory <c>Unregister</c>.
+    /// </summary>
+    [Fact]
+    public async Task Runtime_DeactivateForDirectoryPartitionLoss_SkipsUnregister()
+    {
+        await using var fixture = new MetricsFixture("directory-rehydrate");
+        await fixture.InitializeAsync();
+        var services = fixture.PrimaryServices;
+        var control = services.GetRequiredService<LifecycleControl>();
+        var id = GetCall(fixture.GrainFactory, "ordinary", Random.Shared.Next(100_000, int.MaxValue)).Reference.GrainId;
+        var activation = Assert.IsType<ActivationData>(services.GetRequiredService<Catalog>().GetOrCreateActivation(id, null));
+        try
+        {
+            var registration = await control.DirectoryEntered.Task.WaitAsync(Timeout, TestCancellation);
+            control.DirectoryResponse.TrySetResult(registration);
+            await activation.WaitForActivationReadyAsync(TestCancellation).AsTask().WaitAsync(Timeout, TestCancellation);
+
+            activation.DeactivateForDirectoryPartitionLoss(new(DeactivationReasonCode.DirectoryFailure, "Partition owner died."));
+            await activation.Deactivated.WaitAsync(Timeout, TestCancellation);
+
+            Assert.Equal(ActivationState.Destroyed, activation.State);
+            Assert.Equal(["register", "start", "activate", "deactivate", "stop"], control.Events);
+        }
+        finally
+        {
+            control.DirectoryResponse.TrySetResult(null);
+            await activation.DisposeAsync();
+        }
+    }
+
+    /// <summary>
+    /// A deactivation request during <c>Registering</c> followed by a competing registration enters teardown at <c>Disposing</c>
+    /// and skips <c>Unregister</c>, leaving the competing registration intact.
+    /// </summary>
+    [Fact]
+    public async Task Runtime_DeactivateDuringRegistrationFollowedByCompetingRegistration_SkipsUnregister()
+    {
+        await using var fixture = new MetricsFixture("directory-rehydrate", siloCount: 2);
+        await fixture.InitializeAsync();
+        var services = fixture.PrimaryServices;
+        var control = services.GetRequiredService<LifecycleControl>();
+        var otherSilo = Assert.Single(fixture.HostedCluster.SecondarySilos).SiloAddress;
+        var id = GetCall(fixture.GrainFactory, "ordinary", Random.Shared.Next(100_000, int.MaxValue)).Reference.GrainId;
+        var activation = Assert.IsType<ActivationData>(services.GetRequiredService<Catalog>().GetOrCreateActivation(id, null));
+        try
+        {
+            var registration = await control.DirectoryEntered.Task.WaitAsync(Timeout, TestCancellation);
+            activation.Deactivate(new(DeactivationReasonCode.ApplicationRequested, "Deactivated before competing registration returned."), TestCancellation);
+
+            // Return a competing registration on another silo.
+            control.DirectoryResponse.TrySetResult(new GrainAddress
+            {
+                GrainId = registration.GrainId,
+                ActivationId = ActivationId.NewId(),
+                SiloAddress = otherSilo,
+            });
+
+            await activation.Deactivated.WaitAsync(Timeout, TestCancellation);
+            Assert.Equal(ActivationState.Destroyed, activation.State);
+            Assert.Equal(["register"], control.Events);
+            Assert.Equal(otherSilo, activation.ForwardingAddress);
+        }
+        finally
+        {
+            control.DirectoryResponse.TrySetResult(null);
+            await activation.DisposeAsync();
+        }
+    }
+
+    /// <summary>
+    /// A consumed rehydration context whose <c>Dispose()</c> throws does not fail activation.
+    /// </summary>
+    [Fact]
+    public async Task Runtime_ConsumedRehydrationContextDisposalFailure_StillActivates()
+    {
+        await using var fixture = new MetricsFixture("directory-rehydrate");
+        await fixture.InitializeAsync();
+        var services = fixture.PrimaryServices;
+        var control = services.GetRequiredService<LifecycleControl>();
+        var id = GetCall(fixture.GrainFactory, "ordinary", Random.Shared.Next(100_000, int.MaxValue)).Reference.GrainId;
+        var activation = Assert.IsType<ActivationData>(services.GetRequiredService<GrainContextActivator>().CreateInstance(
+            new GrainAddress { GrainId = id, ActivationId = ActivationId.NewId(), SiloAddress = fixture.HostedCluster.Primary!.SiloAddress }));
+        var context = new CountingRehydrationContext(throwOnDispose: true);
+        try
+        {
+            activation.Rehydrate(context);
+            activation.Activate(null, CancellationToken.None);
+            var registration = await control.DirectoryEntered.Task.WaitAsync(Timeout, TestCancellation);
+            control.DirectoryResponse.TrySetResult(registration);
+            await activation.WaitForActivationReadyAsync(TestCancellation).AsTask().WaitAsync(Timeout, TestCancellation);
+
+            Assert.Equal(ActivationState.Active, activation.State);
+            Assert.Equal(1, context.Disposals);
+            Assert.Equal(["register", "rehydrate", "start", "activate"], control.Events);
+        }
+        finally
+        {
+            control.DirectoryResponse.TrySetResult(null);
+            await activation.DisposeAsync();
+        }
+    }
+
+    /// <summary>
+    /// When a multi-stage grain lifecycle fails in stage 2, teardown enters <c>Stopping</c> and stops only stage 1 (the stage which started).
+    /// </summary>
+    [Fact]
+    public async Task Runtime_PartialLifecycleStartFailure_StopsOnlyStartedStages()
+    {
+        await using var fixture = new MetricsFixture("directory-rehydrate-partial-start-error");
+        await fixture.InitializeAsync();
+        var services = fixture.PrimaryServices;
+        var control = services.GetRequiredService<LifecycleControl>();
+        var id = GetCall(fixture.GrainFactory, "ordinary", Random.Shared.Next(100_000, int.MaxValue)).Reference.GrainId;
+        var activation = Assert.IsType<ActivationData>(services.GetRequiredService<Catalog>().GetOrCreateActivation(id, null));
+        try
+        {
+            var registration = await control.DirectoryEntered.Task.WaitAsync(Timeout, TestCancellation);
+            control.DirectoryResponse.TrySetResult(registration);
+            await activation.Deactivated.WaitAsync(Timeout, TestCancellation);
+
+            Assert.Equal(ActivationState.Destroyed, activation.State);
+            Assert.Equal(["register", "start", "start-stage2", "stop-stage2", "stop", "unregister"], control.Events);
+            Assert.DoesNotContain("start-stage3", control.Events);
+            Assert.DoesNotContain("stop-stage3", control.Events);
+            Assert.Equal(0, control.ActivationInvocations);
+        }
+        finally
+        {
+            control.DirectoryResponse.TrySetResult(null);
+            await activation.DisposeAsync();
+        }
+    }
+
+    /// <summary>
+    /// <c>TryStartMigration</c> returns <c>false</c> when an activation is already deactivating for a non-migration reason.
+    /// </summary>
+    [Fact]
+    public async Task Runtime_TryStartMigrationDuringNonMigrationTeardown_IsRejected()
+    {
+        await using var fixture = new MetricsFixture("directory-rehydrate-migrate-during-deactivate", siloCount: 2);
+        await fixture.InitializeAsync();
+        var services = fixture.PrimaryServices;
+        var control = services.GetRequiredService<LifecycleControl>();
+        control.MigrationTarget = Assert.Single(fixture.HostedCluster.SecondarySilos).SiloAddress;
+        var id = GetCall(fixture.GrainFactory, "ordinary", Random.Shared.Next(100_000, int.MaxValue)).Reference.GrainId;
+        var activation = Assert.IsType<ActivationData>(services.GetRequiredService<Catalog>().GetOrCreateActivation(id, null));
+        try
+        {
+            var registration = await control.DirectoryEntered.Task.WaitAsync(Timeout, TestCancellation);
+            control.DirectoryResponse.TrySetResult(registration);
+            await activation.WaitForActivationReadyAsync(TestCancellation).AsTask().WaitAsync(Timeout, TestCancellation);
+
+            activation.Deactivate(new(DeactivationReasonCode.ApplicationRequested, "Normal deactivation."), TestCancellation);
+            await activation.Deactivated.WaitAsync(Timeout, TestCancellation);
+
+            Assert.False(control.MigrationAccepted);
+            Assert.Equal(ActivationState.Destroyed, activation.State);
+            Assert.Equal(["register", "start", "activate", "deactivate", "stop", "unregister"], control.Events);
         }
         finally
         {
@@ -2132,7 +2464,7 @@ public class ActivationDataMigrationTestsRuntimeMetrics
 
         public void Participate(IGrainLifecycle lifecycle)
         {
-            if (control.Mode == "directory-rehydrate-dispose")
+            if (control.Mode is "directory-rehydrate-dispose" or "directory-rehydrate-dehydrate-dispose")
             {
                 lifecycle.AddMigrationParticipant(new DisposingMigrationParticipant(context, control));
             }
@@ -2156,6 +2488,34 @@ public class ActivationDataMigrationTestsRuntimeMetrics
                     control.Events.Enqueue("stop");
                     return Task.CompletedTask;
                 });
+
+            if (control.Mode == "directory-rehydrate-partial-start-error")
+            {
+                lifecycle.Subscribe<RehydrationProbe>(
+                    GrainLifecycleStage.Activate - 2,
+                    _ =>
+                    {
+                        control.Events.Enqueue("start-stage2");
+                        throw control.Failure;
+                    },
+                    _ =>
+                    {
+                        control.Events.Enqueue("stop-stage2");
+                        return Task.CompletedTask;
+                    });
+                lifecycle.Subscribe<RehydrationProbe>(
+                    GrainLifecycleStage.Activate - 1,
+                    _ =>
+                    {
+                        control.Events.Enqueue("start-stage3");
+                        return Task.CompletedTask;
+                    },
+                    _ =>
+                    {
+                        control.Events.Enqueue("stop-stage3");
+                        return Task.CompletedTask;
+                    });
+            }
         }
 
         public Task OnActivateAsync(CancellationToken token)
@@ -2168,6 +2528,18 @@ public class ActivationDataMigrationTestsRuntimeMetrics
         public Task OnDeactivateAsync(DeactivationReason reason, CancellationToken token)
         {
             control.Events.Enqueue("deactivate");
+            if (control.Mode == "directory-rehydrate-deactivate-error")
+            {
+                throw control.Failure;
+            }
+
+            if (control.Mode == "directory-rehydrate-migrate-during-deactivate")
+            {
+                var activation = (ActivationData)context;
+                activation.ForwardingAddress = control.MigrationTarget;
+                control.MigrationAccepted = activation.TryStartMigration(requestContext: null, CancellationToken.None);
+            }
+
             return Task.CompletedTask;
         }
 
@@ -2180,7 +2552,18 @@ public class ActivationDataMigrationTestsRuntimeMetrics
             }
         }
 
-        public void OnDehydrate(IDehydrationContext dehydrationContext) => control.Events.Enqueue("dehydrate");
+        public void OnDehydrate(IDehydrationContext dehydrationContext)
+        {
+            control.Events.Enqueue("dehydrate");
+            if (control.Mode == "directory-rehydrate-dehydrate-dispose")
+            {
+                control.Disposal = ((ActivationData)context).DisposeAsync().AsTask();
+            }
+            else if (control.Mode == "directory-rehydrate-dehydrate-error")
+            {
+                throw control.Failure;
+            }
+        }
     }
 
     private sealed class DisposingMigrationParticipant(IGrainContext context, LifecycleControl control) : IGrainMigrationParticipant
@@ -2188,11 +2571,15 @@ public class ActivationDataMigrationTestsRuntimeMetrics
         public void OnRehydrate(IRehydrationContext rehydrationContext)
         {
             control.Events.Enqueue("rehydrate-participant");
-            control.Disposal = ((ActivationData)context).DisposeAsync().AsTask();
+            if (control.Mode == "directory-rehydrate-dispose")
+            {
+                control.Disposal = ((ActivationData)context).DisposeAsync().AsTask();
+            }
         }
 
         public void OnDehydrate(IDehydrationContext dehydrationContext)
         {
+            control.Events.Enqueue("dehydrate-participant");
         }
     }
 

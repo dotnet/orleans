@@ -19,11 +19,10 @@ namespace Orleans.Runtime;
 /// Two ordering dependencies fix the positions of the directory and migration phases. Migrated state is installed only once the activation
 /// holds its directory registration, so <see cref="Registering"/> precedes <see cref="Rehydrating"/>. A migrating activation hands its
 /// registration to the migration target, and unregisters only if that handoff fails, so <see cref="Dehydrating"/> precedes
-/// <see cref="Unregistering"/>. Only an activation which completed activation migrates, so <see cref="Dehydrating"/> discards a migration
-/// requested during setup.
+/// <see cref="Unregistering"/>. Only an activation which completed activation migrates.
 /// </para>
 /// <para>
-/// An activation advances one state at a time. Teardown starts at the mirror of the last completed setup phase and runs every later
+/// During normal setup and teardown, an activation advances one state at a time. Teardown starts at the mirror of the last completed setup phase and runs every later
 /// teardown phase. A deactivation request during setup is recorded intent rather than a state: it cancels setup, setup stops at its next
 /// phase boundary, and the deactivation operation enters teardown. Forced disposal moves an activation from any earlier state directly to <see cref="Disposing"/>,
 /// skipping the phases which have not run.
@@ -119,9 +118,22 @@ internal static class ActivationStateExtensions
     public static bool IsTearingDown(this ActivationState state) => state > ActivationState.Active;
 
     /// <summary>
+    /// Gets whether the activation is tearing down before it starts disposing its grain instance and services.
+    /// </summary>
+    public static bool IsTearingDownBeforeDisposal(this ActivationState state) => state is > ActivationState.Active and < ActivationState.Disposing;
+
+    /// <summary>
     /// Gets whether the activation has started disposing, so it no longer holds a usable grain instance.
     /// </summary>
     public static bool IsDisposingOrDestroyed(this ActivationState state) => state >= ActivationState.Disposing;
+
+    /// <summary>
+    /// Gets whether <paramref name="state"/> is a setup phase which can fail and enter teardown at <see cref="GetFailureTeardownEntry"/>.
+    /// </summary>
+    public static bool CanFail(this ActivationState state) => state is ActivationState.Constructing
+        or ActivationState.Registering
+        or ActivationState.Starting
+        or ActivationState.Activating;
 
     /// <summary>
     /// Gets the state which is paired with <paramref name="state"/>.
@@ -171,9 +183,8 @@ internal static class ActivationStateExtensions
     public static ActivationState GetFailureTeardownEntry(this ActivationState failed) => failed switch
     {
         ActivationState.Constructing or ActivationState.Registering => ActivationState.Disposing,
-        ActivationState.Rehydrating => ActivationState.Unregistering,
         ActivationState.Starting or ActivationState.Activating => ActivationState.Stopping,
-        _ => throw new ArgumentOutOfRangeException(nameof(failed), failed, "Only a setup phase can fail."),
+        _ => throw new ArgumentOutOfRangeException(nameof(failed), failed, "Only a failable setup phase can fail."),
     };
 
     /// <summary>
@@ -201,6 +212,6 @@ internal static class ActivationStateExtensions
             return true;
         }
 
-        return from > ActivationState.None && to == from.GetFailureTeardownEntry();
+        return from.CanFail() && to == from.GetFailureTeardownEntry();
     }
 }
