@@ -627,8 +627,11 @@ namespace Orleans.Runtime
         {
             if (member is ICollectibleGrainContext activation)
             {
-                Interlocked.Increment(ref _activationCount);
-                ScheduleCollection(activation, activation.CollectionAgeLimit, _timeProvider.GetUtcNow().UtcDateTime);
+                var registration = GetOrCreateCollectionRegistration(activation);
+                if (registration.TryCountActivation(ref _activationCount))
+                {
+                    ScheduleCollection(activation, activation.CollectionAgeLimit, _timeProvider.GetUtcNow().UtcDateTime);
+                }
             }
         }
 
@@ -657,13 +660,10 @@ namespace Orleans.Runtime
 
         void IActivationWorkingSetObserver.OnDeactivated(IActivationWorkingSetMember member)
         {
-            Interlocked.Decrement(ref _activationCount);
-            if (member is ICollectibleGrainContext activation)
+            if (member is ICollectibleGrainContext activation
+                && GetCollectionRegistration(activation) is { } registration)
             {
-                if (GetCollectionRegistration(activation) is { } registration)
-                {
-                    registration.Retire();
-                }
+                registration.CompleteDeactivation(ref _activationCount);
             }
         }
 
@@ -879,8 +879,24 @@ namespace Orleans.Runtime
 #endif
             private Bucket? _bucket;
             private CollectionRegistrationState _state;
+            private bool _isCounted;
 
             public ICollectibleGrainContext Context { get; } = context;
+
+            public bool TryCountActivation(ref int activationCount)
+            {
+                lock (_lock)
+                {
+                    if (_isCounted || _state is CollectionRegistrationState.Retired)
+                    {
+                        return false;
+                    }
+
+                    _isCounted = true;
+                    Interlocked.Increment(ref activationCount);
+                    return true;
+                }
+            }
 
             public bool IsScheduled
             {
@@ -998,6 +1014,19 @@ namespace Orleans.Runtime
                     _bucket?.TryRemove(this);
                     _bucket = null;
                     _state = CollectionRegistrationState.Retired;
+                }
+            }
+
+            public void CompleteDeactivation(ref int activationCount)
+            {
+                lock (_lock)
+                {
+                    Retire();
+                    if (_isCounted)
+                    {
+                        _isCounted = false;
+                        Interlocked.Decrement(ref activationCount);
+                    }
                 }
             }
 
