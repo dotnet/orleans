@@ -47,21 +47,19 @@ namespace Orleans.Runtime
 
         protected static async Task Process(IGrainCallContext context, Activity activity)
         {
-            if (activity is not null)
+            // Tags are only consumed when a listener requested all data; don't compute them for propagation-only activities.
+            if (activity is not null && activity.IsAllDataRequested)
             {
                 // RPC attributes from https://opentelemetry.io/docs/specs/semconv/rpc/
                 activity.SetTag(ActivityTagKeys.RpcSystem, RpcSystem);
                 activity.SetTag(ActivityTagKeys.RpcService, context.InterfaceName);
                 activity.SetTag(ActivityTagKeys.RpcMethod, $"{context.InterfaceName}/{context.MethodName}");
 
-                if (activity.IsAllDataRequested)
+                // Custom attributes
+                activity.SetTag(ActivityTagKeys.RpcOrleansTargetId, context.TargetId.ToString());
+                if (context.SourceId is GrainId sourceId)
                 {
-                    // Custom attributes
-                    activity.SetTag(ActivityTagKeys.RpcOrleansTargetId, context.TargetId.ToString());
-                    if (context.SourceId is GrainId sourceId)
-                    {
-                        activity.SetTag(ActivityTagKeys.RpcOrleansSourceId, sourceId.ToString());
-                    }
+                    activity.SetTag(ActivityTagKeys.RpcOrleansSourceId, sourceId.ToString());
                 }
             }
 
