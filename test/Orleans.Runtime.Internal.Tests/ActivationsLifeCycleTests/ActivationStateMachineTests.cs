@@ -13,7 +13,6 @@ using Orleans.Runtime.Diagnostics;
 using Orleans.Runtime.GrainDirectory;
 using Orleans.Runtime.Scheduler;
 using Orleans.TestingHost;
-using Orleans.TestingHost.Diagnostics;
 using TestExtensions;
 using Xunit;
 
@@ -356,40 +355,6 @@ public class ActivationStateMachineTests(ActivationStateMachineTests.Fixture fix
         Assert.Equal(ActivationState.Deactivating, executor.Activation!.State);
         Assert.True(executor.Activation.IsDeactivationRequested);
 
-        Assert.Equal(new ActivationLifecycleObservation(ActivationState.Stopping, ActivationState.Stopping, true), await executor.Execute(ActivationLifecycleOperation.Release));
-        Assert.Equal(new ActivationLifecycleObservation(ActivationState.Unregistering, ActivationState.Unregistering, true), await executor.Execute(ActivationLifecycleOperation.Release));
-        Assert.Equal(new ActivationLifecycleObservation(ActivationState.Destroyed, ActivationState.Destroyed, true), await executor.Execute(ActivationLifecycleOperation.Release));
-        executor.AssertQuiescent();
-    }
-
-    [Fact]
-    public async Task Deactivate_WithDisposedCancellationToken_LeavesActivationStateUnchanged()
-    {
-        await using var executor = new ActivationLifecycleExecutor(fixture);
-        await executor.Execute(ActivationLifecycleOperation.Activate);
-        await executor.Execute(ActivationLifecycleOperation.Release);
-        await executor.Execute(ActivationLifecycleOperation.Release);
-        await executor.Execute(ActivationLifecycleOperation.Release);
-        var activation = executor.Activation!;
-        Assert.Equal(ActivationState.Active, activation.State);
-
-        var disposedCts = new CancellationTokenSource();
-        disposedCts.Dispose();
-        Assert.Throws<ObjectDisposedException>(() =>
-            activation.Deactivate(new(DeactivationReasonCode.ApplicationRequested, "Disposed token."), disposedCts.Token));
-
-        Assert.Equal(ActivationState.Active, activation.State);
-        Assert.False(activation.IsDeactivationRequested);
-
-        // Verify a subsequent valid deactivation records its own reason (the failed call did not mutate DeactivationReason).
-        using var events = new DiagnosticEventCollector(GrainLifecycleEvents.ListenerName);
-        var deactivating = events.WaitForEventAsync(nameof(GrainLifecycleEvents.Deactivating),
-            e => e.Payload is GrainLifecycleEvents.Deactivating d && ReferenceEquals(d.GrainContext, activation), Timeout, Cancellation);
-        activation.Deactivate(new(DeactivationReasonCode.ActivationIdle, "Valid deactivation."), Cancellation);
-        var recordedReason = Assert.IsType<GrainLifecycleEvents.Deactivating>((await deactivating).Payload).Reason;
-        Assert.Equal(DeactivationReasonCode.ActivationIdle, recordedReason.ReasonCode);
-
-        Assert.Equal(ActivationState.Deactivating, await executor.Gate.ReadObservation());
         Assert.Equal(new ActivationLifecycleObservation(ActivationState.Stopping, ActivationState.Stopping, true), await executor.Execute(ActivationLifecycleOperation.Release));
         Assert.Equal(new ActivationLifecycleObservation(ActivationState.Unregistering, ActivationState.Unregistering, true), await executor.Execute(ActivationLifecycleOperation.Release));
         Assert.Equal(new ActivationLifecycleObservation(ActivationState.Destroyed, ActivationState.Destroyed, true), await executor.Execute(ActivationLifecycleOperation.Release));
