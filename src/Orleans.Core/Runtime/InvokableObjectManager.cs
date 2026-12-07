@@ -23,16 +23,12 @@ internal sealed partial class InvokableObjectManager
     private readonly AdmissionGate _cancellations = new();
     private List<IIncomingGrainCallFilter>? _grainCallFilters;
 
-#if NET10_0_OR_GREATER
     // This lock serializes lifecycle transitions such as: register, deregister, stopping, so that
     // _isStopping and _observerDisposals stay consistent with localObjects across multi-step sequences
     // such as: TryDeregister's remove-then-track, or StopAsync's drain-and-snapshot.
     // Note that it does NOT guard the dictionary itself: localObjects remains a CDict because Dispatch reads it on the
     // hot path *without* this lock, relying on CDict's lock-free TryGetValue for concurrent writers.
     private readonly Lock _observerLifecycleLock = new();
-#else
-    private readonly object _observerLifecycleLock = new();
-#endif
 
     private readonly HashSet<Task> _observerDisposals = [];
     private volatile bool _isStopping;

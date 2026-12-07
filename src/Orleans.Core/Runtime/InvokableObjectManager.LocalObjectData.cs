@@ -95,7 +95,7 @@ internal partial class InvokableObjectManager
             {
                 if (_disposeTask is not null)
                 {
-                    throw new ObserverNotReachableException($"The observer '{ObserverId}' has been disposed and can not process the request.");
+                    throw new ObserverNotReachableException($"The observer '{ObserverId}' has been disposed and cannot process the request.");
                 }
 
                 if (_asyncEnumerableExtension is not { } extension)

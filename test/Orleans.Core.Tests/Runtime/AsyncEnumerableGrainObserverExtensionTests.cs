@@ -129,11 +129,13 @@ public class AsyncEnumerableGrainObserverExtensionTests
     [Fact]
     public async Task MoveNext_ConcurrentCalls_SerializeEnumerator()
     {
-        await using var extension = CreateExtension();
+        var timeProvider = new TrackingTimeProvider();
+        await using var extension = CreateExtension(timeProvider);
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var enumerator = new TrackingAsyncEnumerator(started, release);
         var requestId = Guid.NewGuid();
-        var request = new TestAsyncEnumerableRequest<int>(() => ControlledSequence(started, release));
+        var request = new TestAsyncEnumerableRequest<int>(() => enumerator);
 
         var first = await extension.StartEnumeration(requestId, request, CancellationToken.None);
         Assert.Equal((EnumerationResult.Element, 1), (first.Status, first.Value));
@@ -142,18 +144,118 @@ public class AsyncEnumerableGrainObserverExtensionTests
         {
             var second = extension.MoveNext<int>(requestId, CancellationToken.None).AsTask();
             await started.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
-            var third = extension.MoveNext<int>(requestId, CancellationToken.None).AsTask();
+            await timeProvider.LongPollTimerCreated.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
 
-            release.TrySetResult();
+            // Second call holds the per-enumerator gate in its long-poll; third must queue on the gate.
+            var third = extension.MoveNext<int>(requestId, CancellationToken.None).AsTask();
+            Assert.False(third.IsCompleted);
+
+            release.TrySetResult(true);
 
             var secondResult = await second.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
             var thirdResult = await third.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
             Assert.Equal((EnumerationResult.Element, 2), (secondResult.Status, secondResult.Value));
             Assert.Equal((EnumerationResult.Element, 3), (thirdResult.Status, thirdResult.Value));
+            Assert.Equal(1, enumerator.MaxConcurrentOperations);
+            Assert.Equal(3, enumerator.MoveNextCallCount);
         }
         finally
         {
-            release.TrySetResult();
+            release.TrySetResult(false);
+        }
+    }
+
+    [Fact]
+    public async Task MoveNext_ConcurrentWaiterBehindCompletingCall_DoesNotAdvanceCompletedEnumerator()
+    {
+        var timeProvider = new TrackingTimeProvider();
+        await using var extension = CreateExtension(timeProvider);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var enumerator = new TrackingAsyncEnumerator(started, release);
+        var requestId = Guid.NewGuid();
+        var request = new TestAsyncEnumerableRequest<int>(() => enumerator);
+
+        var first = await extension.StartEnumeration(requestId, request, CancellationToken.None);
+        Assert.Equal((EnumerationResult.Element, 1), (first.Status, first.Value));
+
+        try
+        {
+            var completing = extension.MoveNext<int>(requestId, CancellationToken.None).AsTask();
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            await timeProvider.LongPollTimerCreated.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+            // Queue a second MoveNext while the first holds the gate and will terminate the enumerator.
+            var waiter = extension.MoveNext<int>(requestId, CancellationToken.None).AsTask();
+            Assert.False(waiter.IsCompleted);
+
+            release.TrySetResult(false);
+
+            var completingResult = await completing.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            var waiterResult = await waiter.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            Assert.Equal(EnumerationResult.Completed, completingResult.Status);
+            Assert.Equal(EnumerationResult.MissingEnumeratorError, waiterResult.Status);
+            Assert.Equal(1, enumerator.MaxConcurrentOperations);
+            Assert.Equal(2, enumerator.MoveNextCallCount);
+        }
+        finally
+        {
+            release.TrySetResult(false);
+        }
+    }
+
+    [Fact]
+    public async Task MoveNext_StaleWaiterAfterRequestIdReuse_ReturnsMissingEnumeratorWithoutAdvancingReplacement()
+    {
+        var timeProvider = new TrackingTimeProvider();
+        await using var extension = CreateExtension(timeProvider);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstEnumerator = new TrackingAsyncEnumerator(started, release, cancelable: true);
+        var requestId = Guid.NewGuid();
+        var firstRequest = new TestAsyncEnumerableRequest<int>(() => firstEnumerator);
+
+        var first = await extension.StartEnumeration(requestId, firstRequest, CancellationToken.None);
+        Assert.Equal((EnumerationResult.Element, 1), (first.Status, first.Value));
+
+        try
+        {
+            var activeMoveNext = extension.MoveNext<int>(requestId, CancellationToken.None).AsTask();
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            await timeProvider.LongPollTimerCreated.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+            // Queue a stale waiter against the first enumerator while the active pull holds its gate.
+            var staleWaiter = extension.MoveNext<int>(requestId, CancellationToken.None).AsTask();
+            Assert.False(staleWaiter.IsCompleted);
+
+            // Dispose the first enumerator completely so the request ID can be reused.
+            await extension.DisposeAsync(requestId, CancellationToken.None).AsTask().WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+            // Immediately reuse the same request ID for a replacement enumerator.
+            var replacementEnumerator = new TrackingAsyncEnumerator(
+                new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously),
+                new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously),
+                synchronousValues: [10, 20]);
+            var replacementRequest = new TestAsyncEnumerableRequest<int>(() => replacementEnumerator);
+            var replacementStart = await extension.StartEnumeration(requestId, replacementRequest, CancellationToken.None);
+            Assert.Equal((EnumerationResult.Element, 10), (replacementStart.Status, replacementStart.Value));
+
+            var activeResult = await activeMoveNext.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            var staleResult = await staleWaiter.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            Assert.Equal(EnumerationResult.MissingEnumeratorError, activeResult.Status);
+            Assert.Equal(EnumerationResult.MissingEnumeratorError, staleResult.Status);
+
+            // The stale waiter must not have advanced the replacement enumerator.
+            Assert.Equal(1, replacementEnumerator.MoveNextCallCount);
+            var replacementNext = await extension.MoveNext<int>(requestId, CancellationToken.None);
+            Assert.Equal((EnumerationResult.Element, 20), (replacementNext.Status, replacementNext.Value));
+            Assert.Equal(2, replacementEnumerator.MoveNextCallCount);
+            Assert.Equal(1, firstEnumerator.MaxConcurrentOperations);
+            Assert.Equal(1, replacementEnumerator.MaxConcurrentOperations);
+        }
+        finally
+        {
+            release.TrySetResult(false);
         }
     }
 
@@ -171,13 +273,115 @@ public class AsyncEnumerableGrainObserverExtensionTests
         await disposal;
     }
 
-    private static async IAsyncEnumerable<int> ControlledSequence(TaskCompletionSource started, TaskCompletionSource release)
+    private sealed class TrackingAsyncEnumerator(
+        TaskCompletionSource secondCallStarted,
+        TaskCompletionSource<bool> releaseSecondCall,
+        bool cancelable = false,
+        int[]? synchronousValues = null) : IAsyncEnumerable<int>, IAsyncEnumerator<int>
     {
-        yield return 1;
-        started.TrySetResult();
-        await release.Task;
-        yield return 2;
-        yield return 3;
+        private int _activeOperations;
+        private int _maxConcurrentOperations;
+        private int _moveNextCallCount;
+        private int _current;
+        private CancellationToken _cancellationToken;
+
+        public int MaxConcurrentOperations => Volatile.Read(ref _maxConcurrentOperations);
+        public int MoveNextCallCount => Volatile.Read(ref _moveNextCallCount);
+        public int Current => _current;
+
+        public IAsyncEnumerator<int> GetAsyncEnumerator(CancellationToken cancellationToken = default)
+        {
+            _cancellationToken = cancellationToken;
+            return this;
+        }
+
+        public ValueTask<bool> MoveNextAsync()
+        {
+            var active = Interlocked.Increment(ref _activeOperations);
+            UpdateMax(active);
+            var call = Interlocked.Increment(ref _moveNextCallCount);
+
+            if (synchronousValues is not null)
+            {
+                try
+                {
+                    if (call <= synchronousValues.Length)
+                    {
+                        _current = synchronousValues[call - 1];
+                        return ValueTask.FromResult(true);
+                    }
+
+                    return ValueTask.FromResult(false);
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _activeOperations);
+                }
+            }
+
+            if (call == 1)
+            {
+                _current = 1;
+                Interlocked.Decrement(ref _activeOperations);
+                return ValueTask.FromResult(true);
+            }
+
+            if (call == 2)
+            {
+                return WaitForSecondAsync();
+            }
+
+            if (call == 3)
+            {
+                _current = 3;
+                Interlocked.Decrement(ref _activeOperations);
+                return ValueTask.FromResult(true);
+            }
+
+            Interlocked.Decrement(ref _activeOperations);
+            return ValueTask.FromResult(false);
+        }
+
+        private async ValueTask<bool> WaitForSecondAsync()
+        {
+            try
+            {
+                secondCallStarted.TrySetResult();
+                var hasValue = cancelable
+                    ? await releaseSecondCall.Task.WaitAsync(_cancellationToken).ConfigureAwait(false)
+                    : await releaseSecondCall.Task.ConfigureAwait(false);
+                if (hasValue)
+                {
+                    _current = 2;
+                }
+
+                return hasValue;
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _activeOperations);
+            }
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            var active = Interlocked.Increment(ref _activeOperations);
+            UpdateMax(active);
+            Interlocked.Decrement(ref _activeOperations);
+            return ValueTask.CompletedTask;
+        }
+
+        private void UpdateMax(int active)
+        {
+            int currentMax;
+            while (active > (currentMax = Volatile.Read(ref _maxConcurrentOperations)))
+            {
+                if (Interlocked.CompareExchange(ref _maxConcurrentOperations, active, currentMax) == currentMax)
+                {
+                    break;
+                }
+            }
+        }
     }
 
     [Fact]

@@ -16,11 +16,7 @@ internal partial class InvokableObjectManager
     {
         private static readonly DiagnosticListener DiagnosticListener = new("Orleans.Runtime.AsyncEnumerableGrainObserverExtension");
 
-#if NET10_0_OR_GREATER
         private readonly Lock _lock = new();
-#else
-        private readonly object _lock = new();
-#endif
 
         private readonly TimeProvider _timeProvider;
         private readonly MessagingOptions _messagingOptions;
@@ -32,7 +28,6 @@ internal partial class InvokableObjectManager
 #pragma warning disable CA2213 // The cleanup loop disposes its cancellation source.
         private CancellationTokenSource? _cleanupCts;
 #pragma warning restore CA2213 // Disposable fields should be disposed
-        private readonly CancellationTokenSource _shutdownCts = new();
 
         /// <summary>
         /// This represents the disposal of the extension itself, not the disposal of the individual enumerators.
@@ -128,6 +123,9 @@ internal partial class InvokableObjectManager
                                         }
                                         else
                                         {
+                                            // Claim disposal while holding both _lock and the state's gate so no racing MoveNext
+                                            // can reactivate and deliver elements from an enumerator selected for eviction.
+                                            ClaimEnumeratorDisposalLocked(state, cancelClientToken: true);
                                             expiredStates ??= [];
                                             expiredStates.Add(state);
                                         }
@@ -140,7 +138,7 @@ internal partial class InvokableObjectManager
 
                                 // Note: we do not remove the state from _enumerators here.
                                 // It remains until CompleteDisposalWorkAsync's finally block removes it, allowing
-                                // any racing MoveNext to observe state.DisposalTask != null and bail out cleanly.
+                                // any racing MoveNext to observe state.IsDisposing and bail out cleanly.
                             }
 
                             if (expiredStates is not null)
@@ -150,11 +148,12 @@ internal partial class InvokableObjectManager
                                     // Sequential await is fine here as DisposalStartedTask completes as soon as the disposal work
                                     // is scheduled and CancelAsync is initiated (before user callbacks run or the gate is entered),
                                     // so this does NOT serialize actual teardown. This way we avoid also allocating a Task array!
-                                    await StartEnumeratorDisposal(state).ConfigureAwait(false);
+                                    LaunchEnumeratorDisposal(state);
+                                    await state.DisposalStartedTask!.ConfigureAwait(false);
                                 }
                             }
 
-                            OnObserverEnumeratorCleanupCompleted(this); // Yes we report even if there are no disposal to do.
+                            OnObserverEnumeratorCleanupCompleted(this); // Yes we report even if there are no disposals to do.
                         }
                         catch (Exception exception)
                         {
@@ -224,7 +223,7 @@ internal partial class InvokableObjectManager
                 }
                 else if (_cleanupTask is null)
                 {
-                    _cleanupCts = CancellationTokenSource.CreateLinkedTokenSource(_shutdownCts.Token);
+                    _cleanupCts = new CancellationTokenSource();
 
                     using (new ExecutionContextSuppressor())
                     {
@@ -249,12 +248,16 @@ internal partial class InvokableObjectManager
             }
             catch (Exception ex)
             {
-                // Remove and claim cleanup while still holding the gate. The cleanup worker will
-                // cancel the token and wait for this initialization path to release the gate.
-
-                var disposalTask = StartEnumeratorDisposal(state);
+                // Claim disposal under _lock while still holding the gate so no waiter can enter
+                // after ExitGate(), then signal removal and launch cleanup outside the gate.
+                Task disposalTask;
+                lock (_lock)
+                {
+                    disposalTask = ClaimEnumeratorDisposalLocked(state, cancelClientToken: true);
+                }
 
                 state.ExitGate();
+                LaunchEnumeratorDisposal(state);
 
                 await WaitWithTimeoutAsync(disposalTask, "the enumerator's disposal to initiate").ConfigureAwait(false);
 
@@ -270,7 +273,7 @@ internal partial class InvokableObjectManager
 
             lock (_lock)
             {
-                if (!_enumerators.TryGetValue(requestId, out state) || state.IsDisposing)
+                if (_disposeTask is not null || !_enumerators.TryGetValue(requestId, out state) || state.IsDisposing)
                 {
                     return ValueTask.FromResult<(EnumerationResult, object?)>((EnumerationResult.MissingEnumeratorError, default));
                 }
@@ -291,7 +294,7 @@ internal partial class InvokableObjectManager
             // the state's removal token so a stuck producer holding the gate during teardown can not keep us here,
             // because StartEnumeratorDisposal fires removal signal *before* teardown starts. A stale call that observes removal
             // returns MissingEnumeratorError without entering the gate, releasing its invocation admission so StopAsync can drain.
-            // Note that we cant use two chained WaitAsync() calls here as that open a race window (see below)
+            // Note that we cant use two chained WaitAsync() calls here as that opens a race window (see below)
 
             try
             {
@@ -318,7 +321,8 @@ internal partial class InvokableObjectManager
             }
 
             Task<bool>? moveNextTask;
-            (EnumerationResult Status, object? Value) result;
+            (EnumerationResult Status, object? Value) result = default;
+            Task? terminalDisposalTask = null;
             var isWrongElementType = false;
 
             try
@@ -501,6 +505,18 @@ Done:;
             }
             finally
             {
+                if (!isWrongElementType && result.Status.IsTerminated())
+                {
+                    const int CancelMask = (int)(EnumerationResult.MissingEnumeratorError | EnumerationResult.Error | EnumerationResult.Canceled);
+
+                    // Claim disposal under _lock BEFORE releasing the gate so any concurrent MoveNext parked on the
+                    // gate observes state.IsDisposing and does not invoke MoveNextAsync on a terminated enumerator.
+                    lock (_lock)
+                    {
+                        terminalDisposalTask = ClaimEnumeratorDisposalLocked(state, cancelClientToken: ((int)result.Status & CancelMask) != 0);
+                    }
+                }
+
                 state.ExitGate();
             }
 
@@ -510,17 +526,13 @@ Done:;
                 throw new InvalidCastException("Attempted to access an enumerator of the wrong type.");
             }
 
-            // Finally if the status is a termination one, we dispose the enumerator BUT *outside* the gate,
-            // since the disposal worker needs to acquire the same gate to guarantee that it does not
-            // dispose an enumerator while its MoveNextAsync is running.
-            if (result.Status.IsTerminated())
+            // Launch disposal *outside* the gate, since the disposal worker acquires the same gate to guarantee
+            // that it does not dispose an enumerator while its MoveNextAsync is running.
+            if (terminalDisposalTask is not null)
             {
-                const int CancelMask = (int)(EnumerationResult.MissingEnumeratorError | EnumerationResult.Error | EnumerationResult.Canceled);
+                LaunchEnumeratorDisposal(state);
 
-                // In case of abnormal terminations must cancel the producer because it may still have work outstanding.
-                var disposalTask = StartEnumeratorDisposal(state, cancelClientToken: ((int)result.Status & CancelMask) != 0);
-
-                await WaitWithTimeoutAsync(disposalTask, "the enumerator's disposal to initiate").ConfigureAwait(false);
+                await WaitWithTimeoutAsync(terminalDisposalTask, "the enumerator's disposal to initiate").ConfigureAwait(false);
             }
 
             return result;
@@ -561,24 +573,26 @@ Done:;
             }
         }
 
-        private Task StartEnumeratorDisposal(EnumeratorState enumerator, bool cancelClientToken = true)
+        private Task ClaimEnumeratorDisposalLocked(EnumeratorState enumerator, bool cancelClientToken = true)
         {
-            Task disposalStartedTask;
+            Debug.Assert(_lock.IsHeldByCurrentThread);
 
-            lock (_lock)
+            if (enumerator.DisposalStartedTask is null)
             {
-                if (enumerator.DisposalStartedTask is null)
-                {
-                    var startedCompletion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                    var teardownCompletion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var startedCompletion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var teardownCompletion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
-                    enumerator.DisposalStartedTask = startedCompletion.Task;
-                    enumerator.TeardownTask = teardownCompletion.Task;
-                    enumerator.DisposalWork = new DisposalWork(enumerator, cancelClientToken, startedCompletion, teardownCompletion);
-                }
-
-                disposalStartedTask = enumerator.DisposalStartedTask;
+                enumerator.DisposalStartedTask = startedCompletion.Task;
+                enumerator.TeardownTask = teardownCompletion.Task;
+                enumerator.DisposalWork = new DisposalWork(enumerator, cancelClientToken, startedCompletion, teardownCompletion);
             }
+
+            return enumerator.DisposalStartedTask;
+        }
+
+        private void LaunchEnumeratorDisposal(EnumeratorState enumerator)
+        {
+            Debug.Assert(!_lock.IsHeldByCurrentThread);
 
             // Outside the lock, see comment in DisposeAsync on why.
             // Cancellation is idempotent in case multiple sources request disposal of this enumerator.
@@ -590,6 +604,18 @@ Done:;
             {
                 CompleteDisposalWorkAsync(disposalWork).Ignore();
             }
+        }
+
+        private Task StartEnumeratorDisposal(EnumeratorState enumerator, bool cancelClientToken = true)
+        {
+            Task disposalStartedTask;
+
+            lock (_lock)
+            {
+                disposalStartedTask = ClaimEnumeratorDisposalLocked(enumerator, cancelClientToken);
+            }
+
+            LaunchEnumeratorDisposal(enumerator);
 
             return disposalStartedTask;
         }
@@ -702,21 +728,19 @@ Done:;
 
         private async Task WaitWithTimeoutAsync(Task task, string operationName, TimeSpan? timeout = null)
         {
+            if (task.IsCompletedSuccessfully)
+            {
+                return;
+            }
+
             try
             {
-                // We also pass the shutdown token so that once extension disposal begins (which cancels _shutdownCts),
-                // any in-flight WaitAsync bails out immediately rather than waiting the full timeout.
-                await task.WaitAsync(timeout ?? _messagingOptions.ResponseTimeout, _timeProvider, _shutdownCts.Token).ConfigureAwait(false);
+                await task.WaitAsync(timeout ?? _messagingOptions.ResponseTimeout, _timeProvider).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (task.IsCanceled)
             {
                 // The awaited operation observed the cancellation! This is expected during normal teardown of a
                 // cancelled enumeration, so no log is justified as this is NOT a failure!
-            }
-            catch (OperationCanceledException) when (_shutdownCts.IsCancellationRequested)
-            {
-                // Shutdown interrupted the wait!
-                LogWarningErrorDisposingEnumerator(_logger, new OperationCanceledException($"Shutdown interrupted waiting for {operationName}."));
             }
             catch (TimeoutException)
             {
@@ -744,6 +768,7 @@ Done:;
 
                 foreach (var state in _enumerators.Values)
                 {
+                    ClaimEnumeratorDisposalLocked(state, cancelClientToken: true);
                     states.Add(state);
                 }
 
@@ -756,7 +781,7 @@ Done:;
                 _disposeTask = disposalCompletion.Task;
             }
 
-            // We signal removal outside the lock so pending MoveNextCoreAsync call can safely acquire _lock in StartEnumeratorDisposal.
+            // We signal removal outside the lock so pending MoveNextCoreAsync calls can safely acquire _lock in StartEnumeratorDisposal.
             // This is because the thread cancelling these will execute the parked MoveNext logic. And we need cancellation
             // to happen synchronously so we are sure that we do NOT start the actual disposing before we have signalled cancellation to them.
             foreach (var state in states)
@@ -779,7 +804,7 @@ Done:;
 
             foreach (var state in states)
             {
-                _ = StartEnumeratorDisposal(state);
+                LaunchEnumeratorDisposal(state);
             }
 
             // Stop the cleanup loop while retaining ownership of each enumerator's teardown.
@@ -813,11 +838,6 @@ Done:;
             {
                 try
                 {
-                    // Now that the teardown is complete we cancel _shutdownCts.
-                    await _shutdownCts.CancelAsync().ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-
-                    _shutdownCts.Dispose();
-
                     OnAsyncEnumerableGrainObserverExtensionDisposed(this);
                 }
                 finally
@@ -873,7 +893,7 @@ Done:;
             public Task? DisposalStartedTask { get; set; }
 
             /// <summary>
-            /// Represents the full destruction of the enumerator include pending MoveNext calls.
+            /// Represents the full destruction of the enumerator including pending MoveNext calls.
             /// </summary>
             /// <remarks>Fires when the producer's DisposeAsync completes, unblocking explicit dispose RPCs.</remarks>
             public Task? TeardownTask { get; set; }
