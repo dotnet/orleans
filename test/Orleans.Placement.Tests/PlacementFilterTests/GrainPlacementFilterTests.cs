@@ -1,4 +1,5 @@
 using Microsoft.Extensions.DependencyInjection;
+using Orleans.Core.Internal;
 using Orleans.Placement;
 using Orleans.Runtime.Placement;
 using Orleans.TestingHost;
@@ -37,6 +38,7 @@ public class GrainPlacementFilterTests(GrainPlacementFilterTests.Fixture fixture
                 siloBuilder.Services.AddPlacementFilter<TestPlacementFilterStrategy, TestPlacementFilterDirector>(ServiceLifetime.Singleton);
                 siloBuilder.Services.AddPlacementFilter<OrderAPlacementFilterStrategy, OrderAPlacementFilterDirector>(ServiceLifetime.Singleton);
                 siloBuilder.Services.AddPlacementFilter<OrderBPlacementFilterStrategy, OrderBPlacementFilterDirector>(ServiceLifetime.Singleton);
+                siloBuilder.Services.AddPlacementFilter<AsyncGatedPlacementFilterStrategy, AsyncGatedPlacementFilterDirector>(ServiceLifetime.Singleton);
             });
 
             Cluster = builder.Build();
@@ -126,6 +128,90 @@ public class GrainPlacementFilterTests(GrainPlacementFilterTests.Fixture fixture
         {
             await testGrain.Ping();
         });
+    }
+
+    [Fact, TestCategory("Functional")]
+    public async Task PlacementFilter_AsyncFilterAwaitsBeforeSubsequentFilterAndActivatesGrain()
+    {
+        var primaryKey = random.Next();
+        var grain = fixture.Cluster.Client!.GetGrain<IAsyncOrderedFilteredGrain>(primaryKey);
+        var grainId = grain.GetGrainId();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        AsyncGatedPlacementFilterDirector.RegisterGate(grainId, async (silos, cancellationToken) =>
+        {
+            started.TrySetResult();
+            await release.Task.WaitAsync(cancellationToken);
+            return silos;
+        });
+
+        try
+        {
+            var pingTask = grain.GetSiloAddress();
+            await started.Task.WaitAsync(TestContext.Current.CancellationToken);
+            Assert.False(pingTask.IsCompleted);
+
+            var scratchpadKey = grainId.Type.ToString()!;
+            Assert.False(FilterScratchpad.TryGetValue(scratchpadKey, out var observedBeforeRelease) && observedBeforeRelease.Count > 0);
+
+            release.SetResult();
+            var hostSilo = await pingTask.WaitAsync(TestContext.Current.CancellationToken);
+            Assert.NotNull(hostSilo);
+            Assert.Contains("B", FilterScratchpad[scratchpadKey]);
+        }
+        finally
+        {
+            release.TrySetResult();
+            AsyncGatedPlacementFilterDirector.UnregisterGate(grainId);
+        }
+    }
+
+    [Fact, TestCategory("Functional")]
+    public async Task PlacementFilter_MigrateOnIdlePropagatesCancellationToAsyncFilter()
+    {
+        var primaryKey = random.Next();
+        var grain = fixture.Cluster.Client!.GetGrain<IAsyncMigratableFilteredGrain>(primaryKey);
+        var grainId = grain.GetGrainId();
+
+        // First activate the grain with pass-through filtering.
+        var initialSilo = await grain.GetSiloAddress();
+
+        var filterStarted = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        AsyncGatedPlacementFilterDirector.RegisterGate(grainId, async (silos, cancellationToken) =>
+        {
+            filterStarted.TrySetResult(cancellationToken);
+            await release.Task.WaitAsync(cancellationToken);
+            return silos;
+        });
+
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            var managementExtension = grain.AsReference<IGrainManagementExtension>();
+            var migrateTask = managementExtension.MigrateOnIdle(cts.Token).AsTask();
+
+            var filterToken = await filterStarted.Task.WaitAsync(TestContext.Current.CancellationToken);
+            Assert.True(filterToken.CanBeCanceled);
+            Assert.False(filterToken.IsCancellationRequested);
+
+            var filterCanceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var registration = filterToken.Register(() => filterCanceled.TrySetResult());
+
+            cts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => migrateTask.WaitAsync(TestContext.Current.CancellationToken));
+            await filterCanceled.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            Assert.True(filterToken.IsCancellationRequested);
+
+            // Confirm the grain stayed hosted on its original silo.
+            Assert.Equal(initialSilo, await grain.GetSiloAddress());
+        }
+        finally
+        {
+            release.TrySetResult();
+            AsyncGatedPlacementFilterDirector.UnregisterGate(grainId);
+        }
     }
 }
 
@@ -265,4 +351,61 @@ public class TestDuplicateOrderFilteredGrain : Grain, ITestDuplicateOrderFiltere
 public interface ITestDuplicateOrderFilteredGrain : IGrainWithIntegerKey
 {
     Task Ping();
+}
+
+public class AsyncGatedPlacementFilterAttribute(int order) : PlacementFilterAttribute(new AsyncGatedPlacementFilterStrategy(order));
+
+public class AsyncGatedPlacementFilterStrategy(int order) : PlacementFilterStrategy(order)
+{
+    public AsyncGatedPlacementFilterStrategy() : this(0)
+    {
+    }
+}
+
+public class AsyncGatedPlacementFilterDirector : IPlacementFilterDirector
+{
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<GrainId, Func<IReadOnlyList<SiloAddress>, CancellationToken, Task<IReadOnlyList<SiloAddress>>>> Gates = new();
+
+    public static void RegisterGate(GrainId grainId, Func<IReadOnlyList<SiloAddress>, CancellationToken, Task<IReadOnlyList<SiloAddress>>> gate) =>
+        Gates[grainId] = gate;
+
+    public static void UnregisterGate(GrainId grainId) =>
+        Gates.TryRemove(grainId, out _);
+
+    public Task<IReadOnlyList<SiloAddress>> FilterAsync(
+        PlacementFilterStrategy filterStrategy,
+        PlacementTarget target,
+        IReadOnlyList<SiloAddress> silos,
+        CancellationToken cancellationToken = default)
+    {
+        if (Gates.TryGetValue(target.GrainIdentity, out var gate))
+        {
+            return gate(silos, cancellationToken);
+        }
+
+        return Task.FromResult(silos);
+    }
+}
+
+[AsyncGatedPlacementFilter(order: 1)]
+[OrderBPlacementFilter(order: 2)]
+public class AsyncOrderedFilteredGrain : Grain, IAsyncOrderedFilteredGrain
+{
+    public Task<SiloAddress> GetSiloAddress() => Task.FromResult(GrainContext.Address.SiloAddress!);
+}
+
+public interface IAsyncOrderedFilteredGrain : IGrainWithIntegerKey
+{
+    Task<SiloAddress> GetSiloAddress();
+}
+
+[AsyncGatedPlacementFilter(order: 1)]
+public class AsyncMigratableFilteredGrain : Grain, IAsyncMigratableFilteredGrain
+{
+    public Task<SiloAddress> GetSiloAddress() => Task.FromResult(GrainContext.Address.SiloAddress!);
+}
+
+public interface IAsyncMigratableFilteredGrain : IGrainWithIntegerKey
+{
+    Task<SiloAddress> GetSiloAddress();
 }

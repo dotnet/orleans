@@ -86,7 +86,11 @@ public sealed class MinimumSiloCoresPlacementFilterDirector(
         IReadOnlyList<SiloAddress> silos,
         CancellationToken cancellationToken = default)
     {
-        cancellationToken.ThrowIfCancellationRequested();
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return Task.FromCanceled<IReadOnlyList<SiloAddress>>(cancellationToken);
+        }
+
         if (filterStrategy
             is not MinimumSiloCoresPlacementFilterStrategy strategy)
         {
@@ -98,7 +102,11 @@ public sealed class MinimumSiloCoresPlacementFilterDirector(
         var result = new List<SiloAddress>();
         foreach (var silo in silos)
         {
-            cancellationToken.ThrowIfCancellationRequested();
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return Task.FromCanceled<IReadOnlyList<SiloAddress>>(cancellationToken);
+            }
+
             var metadata = siloMetadataCache.GetSiloMetadata(silo).Metadata;
             if (metadata.TryGetValue(SiloCoresMetadataKey, out var value)
                 && int.TryParse(

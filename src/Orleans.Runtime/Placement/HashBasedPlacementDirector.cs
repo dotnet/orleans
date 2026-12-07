@@ -5,11 +5,28 @@ namespace Orleans.Runtime.Placement
 {
     internal class HashBasedPlacementDirector : IPlacementDirector
     {
-        public virtual async Task<SiloAddress> OnAddActivation(
+        public virtual Task<SiloAddress> OnAddActivation(
             PlacementStrategy strategy, PlacementTarget target, IPlacementContext context)
         {
-            var compatibleSilos = await context.GetCompatibleSilosAsync(target);
+            var compatibleSilosTask = context.GetCompatibleSilosAsync(target);
+            if (compatibleSilosTask.IsCompletedSuccessfully)
+            {
+                return Task.FromResult(SelectSilo(target, compatibleSilosTask.Result));
+            }
 
+            return AwaitAndSelectSiloAsync(compatibleSilosTask, target);
+
+            static async Task<SiloAddress> AwaitAndSelectSiloAsync(
+                Task<SiloAddress[]> pendingCompatibleSilos,
+                PlacementTarget placementTarget)
+            {
+                var compatibleSilos = await pendingCompatibleSilos.ConfigureAwait(false);
+                return SelectSilo(placementTarget, compatibleSilos);
+            }
+        }
+
+        private static SiloAddress SelectSilo(PlacementTarget target, SiloAddress[] compatibleSilos)
+        {
             // If a valid placement hint was specified, use it.
             if (IPlacementDirector.GetPlacementHint(target.RequestContextData, compatibleSilos) is { } placementHint)
             {

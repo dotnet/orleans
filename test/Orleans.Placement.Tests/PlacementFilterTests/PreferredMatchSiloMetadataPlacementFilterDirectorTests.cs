@@ -180,4 +180,87 @@ public class PreferredMatchSiloMetadataPlacementFilterDirectorTests
         Assert.NotEmpty(result);
         Assert.Equal(expectedCount, result.Count);
     }
+
+    [Fact, TestCategory("Functional")]
+    public async Task HonorsPreCanceledAndMidLoopCancellation()
+    {
+        var localSilo = SiloAddress.New(IPAddress.Parse("1.1.1.1"), 1000, 1);
+        var otherSilo1 = SiloAddress.New(IPAddress.Parse("1.1.1.1"), 1001, 1);
+        var otherSilo2 = SiloAddress.New(IPAddress.Parse("1.1.1.1"), 1002, 1);
+        var localMetadata = new SiloMetadata();
+        localMetadata.AddMetadata("zone", "a");
+
+        using var preCanceled = new CancellationTokenSource();
+        preCanceled.Cancel();
+        var lookupCount = 0;
+        var director = new PreferredMatchSiloMetadataPlacementFilterDirector(
+            new TestLocalSiloDetails("name", "clusterId", "dnsHostName", localSilo, localSilo),
+            new CallbackSiloMetadataCache(_ =>
+            {
+                lookupCount++;
+                return localMetadata;
+            }));
+
+        var preCanceledTask = director.FilterAsync(
+            new PreferredMatchSiloMetadataPlacementFilterStrategy(["zone"], 1, 0),
+            default,
+            [otherSilo1, otherSilo2],
+            preCanceled.Token);
+        Assert.True(preCanceledTask.IsCanceled);
+        Assert.Equal(0, lookupCount);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => preCanceledTask);
+
+        using var midLoopCts = new CancellationTokenSource();
+        var midLoopDirector = new PreferredMatchSiloMetadataPlacementFilterDirector(
+            new TestLocalSiloDetails("name", "clusterId", "dnsHostName", localSilo, localSilo),
+            new CallbackSiloMetadataCache(address =>
+            {
+                if (address.Equals(otherSilo1))
+                {
+                    midLoopCts.Cancel();
+                }
+
+                return localMetadata;
+            }));
+
+        var midLoopTask = midLoopDirector.FilterAsync(
+            new PreferredMatchSiloMetadataPlacementFilterStrategy(["zone"], 1, 0),
+            default,
+            [otherSilo1, otherSilo2],
+            midLoopCts.Token);
+        Assert.True(midLoopTask.IsCanceled);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => midLoopTask);
+    }
+
+    [Fact, TestCategory("Functional")]
+    public async Task ReturnsOriginalInputReferenceWhenAllCandidatesMatch()
+    {
+        var localSilo = SiloAddress.New(IPAddress.Parse("1.1.1.1"), 1000, 1);
+        var otherSilo1 = SiloAddress.New(IPAddress.Parse("1.1.1.1"), 1001, 1);
+        var otherSilo2 = SiloAddress.New(IPAddress.Parse("1.1.1.1"), 1002, 1);
+        var metadata = new SiloMetadata();
+        metadata.AddMetadata("zone", "a");
+
+        var director = new PreferredMatchSiloMetadataPlacementFilterDirector(
+            new TestLocalSiloDetails("name", "clusterId", "dnsHostName", localSilo, localSilo),
+            new TestSiloMetadataCache(new Dictionary<SiloAddress, SiloMetadata>
+            {
+                [localSilo] = metadata,
+                [otherSilo1] = metadata,
+                [otherSilo2] = metadata,
+            }));
+
+        SiloAddress[] candidates = [otherSilo1, otherSilo2];
+        var result = await director.FilterAsync(
+            new PreferredMatchSiloMetadataPlacementFilterStrategy(["zone"], 1, 0),
+            default,
+            candidates,
+            TestContext.Current.CancellationToken);
+        Assert.Same(candidates, result);
+    }
+
+    private sealed class CallbackSiloMetadataCache(Func<SiloAddress, SiloMetadata> lookup) : ISiloMetadataCache
+    {
+        public SiloMetadata GetSiloMetadata(SiloAddress siloAddress) => lookup(siloAddress);
+    }
 }

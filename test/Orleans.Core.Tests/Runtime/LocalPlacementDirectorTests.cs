@@ -1,6 +1,8 @@
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using NSubstitute;
 using Orleans.Runtime;
+using Orleans.Runtime.MembershipService;
 using Orleans.Runtime.Placement;
 using Xunit;
 
@@ -75,6 +77,47 @@ namespace UnitTests.Runtime
             Assert.False(pending.IsCompleted);
             completion.SetResult([localSilo, remoteSilo]);
             Assert.Equal(remoteSilo, await pending.WaitAsync(TestContext.Current.CancellationToken));
+        }
+
+        [Fact]
+        public async Task SiloRoleBasedPlacementDirector_ReadsMembershipSnapshotAfterAwaitingCandidates()
+        {
+            var localSilo = Silo("127.0.0.1:100@1");
+            var dyingSilo = Silo("127.0.0.1:101@1");
+            var healthySilo = Silo("127.0.0.1:102@1");
+            var membershipManager = Substitute.For<IMembershipManager>();
+            var initialSnapshot = CreateMembershipSnapshot(1, (dyingSilo, SiloStatus.Active, "worker"), (healthySilo, SiloStatus.Active, "worker"));
+            var updatedSnapshot = CreateMembershipSnapshot(2, (dyingSilo, SiloStatus.Dead, "worker"), (healthySilo, SiloStatus.Active, "worker"));
+            var currentSnapshot = initialSnapshot;
+            membershipManager.CurrentSnapshot.Returns(_ => currentSnapshot);
+
+            var completion = new TaskCompletionSource<SiloAddress[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var context = CreatePlacementContext(localSilo, SiloStatus.Active, dyingSilo, healthySilo);
+            context.GetCompatibleSilosAsync(Arg.Any<PlacementTarget>(), Arg.Any<CancellationToken>()).Returns(completion.Task);
+
+            var director = new SiloRoleBasedPlacementDirector(membershipManager);
+            var target = new PlacementTarget(GrainId.Create("role-grain", "worker"), new Dictionary<string, object>(), default, 0);
+            var pending = director.OnAddActivation(null!, target, context);
+            Assert.False(pending.IsCompleted);
+
+            currentSnapshot = updatedSnapshot;
+            completion.SetResult([dyingSilo, healthySilo]);
+
+            var selected = await pending.WaitAsync(TestContext.Current.CancellationToken);
+            Assert.Equal(healthySilo, selected);
+        }
+
+        private static MembershipTableSnapshot CreateMembershipSnapshot(
+            long version,
+            params (SiloAddress Address, SiloStatus Status, string RoleName)[] entries)
+        {
+            var builder = ImmutableDictionary.CreateBuilder<SiloAddress, MembershipEntry>();
+            foreach (var (address, status, roleName) in entries)
+            {
+                builder.Add(address, new MembershipEntry { SiloAddress = address, Status = status, RoleName = roleName });
+            }
+
+            return new MembershipTableSnapshot(new MembershipVersion(version), builder.ToImmutable());
         }
 
         private static IPlacementContext CreatePlacementContext(SiloAddress localSilo, SiloStatus localSiloStatus, params SiloAddress[] compatibleSilos)

@@ -76,7 +76,7 @@ Finally, register the filter on every silo:
 
 <xref:Orleans.Placement.PlacementFilterExtensions.AddPlacementFilter*> requires a <xref:Microsoft.Extensions.DependencyInjection.ServiceLifetime> for the strategy. This example uses `Transient` because initialization mutates the strategy with grain-type-specific configuration. Orleans caches the resulting strategy per grain type. The director is always registered as a keyed singleton, regardless of the strategy lifetime, so it must be thread-safe and use singleton-safe dependencies.
 
-Return only candidates from the input sequence, keep filtering fast and deterministic for the supplied data, and monitor placement failures caused by hard requirements. Silo metadata is operator-provided scheduling information, not live utilization data or a security boundary. Use resource-optimized placement for live load signals and enforce authorization independently.
+Keep filtering fast and deterministic for the supplied data, and monitor placement failures caused by hard requirements. Silo metadata is operator-provided scheduling information, not live utilization data or a security boundary. Use resource-optimized placement for live load signals and enforce authorization independently.
 
 During placement, read application request metadata from <xref:Orleans.Runtime.Placement.PlacementTarget.RequestContextData?displayProperty=nameWithType>; the static <xref:Orleans.Runtime.RequestContext> isn't populated because no activation exists yet.
 
@@ -92,4 +92,4 @@ Prefer background-refreshed local policy data, as the built-in silo metadata cac
 
 Message placement uses <xref:Orleans.Configuration.SiloMessagingOptions.PlacementTimeout> and <xref:Orleans.Configuration.SiloMessagingOptions.PlacementMaxRetries>. Migration destination selection forwards caller and shutdown cancellation but doesn't use the message-placement retry/timeout pipeline. Filter tracing covers invocation, asynchronous waiting, and candidate snapshotting.
 
-For upgrading custom implementations from the synchronous contracts, see [Migrate placement extensions to async filtering](../migration/async-placement-filters.md).
+For migration steps for custom placement filters and directors, see [Migrate placement extensions to async filtering](../migration/async-placement-filters.md).

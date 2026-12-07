@@ -113,10 +113,34 @@ namespace Orleans.Runtime.Placement
                 $"Unable to select a candidate from {silos.Length} compatible silos (all are overloaded). All silo stats: {Utils.EnumerableToString(allSiloStats, kvp => $"SiloAddress = {kvp.Key} -> IsOverloaded = {kvp.Value.SiloStats.IsOverloaded}, ActivationCount = {kvp.Value.ActivationCount}, RecentlyUsedActivationCount = {kvp.Value.SiloStats.RecentlyUsedActivationCount}")}");
         }
 
-        public override async Task<SiloAddress> OnAddActivation(PlacementStrategy strategy, PlacementTarget target, IPlacementContext context)
+        public override Task<SiloAddress> OnAddActivation(PlacementStrategy strategy, PlacementTarget target, IPlacementContext context)
         {
-            var compatibleSilos = await context.GetCompatibleSilosAsync(target);
+            var compatibleSilosTask = context.GetCompatibleSilosAsync(target);
+            if (compatibleSilosTask.IsCompletedSuccessfully)
+            {
+                try
+                {
+                    return Task.FromResult(SelectSilo(target, compatibleSilosTask.Result));
+                }
+                catch (Exception ex)
+                {
+                    return Task.FromException<SiloAddress>(ex);
+                }
+            }
 
+            return AwaitAndSelectSiloAsync(compatibleSilosTask, target);
+
+            async Task<SiloAddress> AwaitAndSelectSiloAsync(
+                Task<SiloAddress[]> pendingCompatibleSilos,
+                PlacementTarget placementTarget)
+            {
+                var compatibleSilos = await pendingCompatibleSilos.ConfigureAwait(false);
+                return SelectSilo(placementTarget, compatibleSilos);
+            }
+        }
+
+        private SiloAddress SelectSilo(PlacementTarget target, SiloAddress[] compatibleSilos)
+        {
             // If a valid placement hint was specified, use it.
             if (IPlacementDirector.GetPlacementHint(target.RequestContextData, compatibleSilos) is { } placementHint)
             {

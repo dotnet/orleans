@@ -30,7 +30,9 @@ public class PlacementFilteringBenchmark
     private CachedVersionSelectorManager _versions = null!;
     private SiloLifecycleSubject _lifecycle = null!;
     private PlacementTarget[] _targets = null!;
+    private readonly CancellationTokenSource _cts = new();
     private readonly RandomPlacement _placement = new();
+    private readonly PreferLocalPlacement _preferLocalPlacement = new();
 
     [Params(16, 128)]
     public int CandidateCount { get; set; }
@@ -49,10 +51,12 @@ public class PlacementFilteringBenchmark
         services.AddLogging();
         services.AddSingleton<PlacementStrategy>(_placement);
         services.AddKeyedSingleton<IPlacementDirector, RandomPlacementDirector>(typeof(RandomPlacement));
+        services.AddKeyedSingleton<IPlacementDirector, PreferLocalPlacementDirector>(typeof(PreferLocalPlacement));
         services.AddPlacementFilter<PassThroughStrategy, PassThroughDirector>(ServiceLifetime.Transient);
         services.AddPlacementFilter<SecondPassThroughStrategy, PassThroughDirector>(ServiceLifetime.Transient);
         services.AddPlacementFilter<ThirdPassThroughStrategy, PassThroughDirector>(ServiceLifetime.Transient);
         services.AddPlacementFilter<PendingStrategy, PendingDirector>(ServiceLifetime.Transient);
+        services.AddPlacementFilter<PendingSubsetStrategy, PendingSubsetDirector>(ServiceLifetime.Transient);
         services.AddPlacementFilter<RequiredMatchSiloMetadataPlacementFilterStrategy, RequiredMatchSiloMetadataPlacementFilterDirector>(ServiceLifetime.Transient);
         services.AddPlacementFilter<PreferredMatchSiloMetadataPlacementFilterStrategy, PreferredMatchSiloMetadataPlacementFilterDirector>(ServiceLifetime.Transient);
         var environment = new CandidateEnvironment(CandidateCount);
@@ -69,6 +73,7 @@ public class PlacementFilteringBenchmark
             [new RequiredMatchSiloMetadataPlacementFilterStrategy(["zone"], 0)],
             [new PreferredMatchSiloMetadataPlacementFilterStrategy(["rack", "zone"], 2, 0)],
             [new PendingStrategy()],
+            [new PendingSubsetStrategy()],
         ];
         _targets = [.. filters.Select((_, i) => new PlacementTarget(GrainId.Create($"placement-benchmark-{i}", "key"), [], default, 0))];
         var grainProperties = new Dictionary<GrainType, GrainProperties>();
@@ -119,6 +124,7 @@ public class PlacementFilteringBenchmark
     {
         await _lifecycle.OnStop(CancellationToken.None).ConfigureAwait(false);
         await _provider.DisposeAsync().ConfigureAwait(false);
+        _cts.Dispose();
     }
 
     [Benchmark(Baseline = true)]
@@ -126,6 +132,9 @@ public class PlacementFilteringBenchmark
 
     [Benchmark]
     public Task<SiloAddress[]> NoFilters() => _service.GetCompatibleSilosAsync(_targets[0]);
+
+    [Benchmark]
+    public Task<SiloAddress[]> NoFiltersWithCancellation() => _service.GetCompatibleSilosAsync(_targets[0], _cts.Token);
 
     [Benchmark]
     public Task<SiloAddress[]> OnePassThrough() => _service.GetCompatibleSilosAsync(_targets[1]);
@@ -143,6 +152,13 @@ public class PlacementFilteringBenchmark
     public Task<SiloAddress[]> PendingFilter() => _service.GetCompatibleSilosAsync(_targets[5]);
 
     [Benchmark]
+    public Task<SiloAddress[]> PendingSubsetFilter() => _service.GetCompatibleSilosAsync(_targets[6]);
+
+    [Benchmark]
+    public Task<SiloAddress> PlaceGrainNoFiltersPreferLocal() =>
+        _service.PlaceGrainAsync(_targets[0].GrainIdentity, _targets[0].RequestContextData, _preferLocalPlacement);
+
+    [Benchmark]
     public Task<SiloAddress> OperationContext() =>
         _service.PlaceGrainAsync(_targets[1].GrainIdentity, _targets[1].RequestContextData, _placement);
 
@@ -154,6 +170,8 @@ public class PlacementFilteringBenchmark
 
     public sealed class PendingStrategy() : PlacementFilterStrategy(0);
 
+    public sealed class PendingSubsetStrategy() : PlacementFilterStrategy(0);
+
     public sealed class PassThroughDirector : IPlacementFilterDirector
     {
         public Task<IReadOnlyList<SiloAddress>> FilterAsync(
@@ -162,7 +180,11 @@ public class PlacementFilteringBenchmark
             IReadOnlyList<SiloAddress> silos,
             CancellationToken cancellationToken = default)
         {
-            cancellationToken.ThrowIfCancellationRequested();
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return Task.FromCanceled<IReadOnlyList<SiloAddress>>(cancellationToken);
+            }
+
             return Task.FromResult(silos);
         }
     }
@@ -178,6 +200,27 @@ public class PlacementFilteringBenchmark
             await Task.Yield();
             cancellationToken.ThrowIfCancellationRequested();
             return silos;
+        }
+    }
+
+    public sealed class PendingSubsetDirector : IPlacementFilterDirector
+    {
+        public async Task<IReadOnlyList<SiloAddress>> FilterAsync(
+            PlacementFilterStrategy filterStrategy,
+            PlacementTarget target,
+            IReadOnlyList<SiloAddress> silos,
+            CancellationToken cancellationToken = default)
+        {
+            await Task.Yield();
+            cancellationToken.ThrowIfCancellationRequested();
+            var half = Math.Max(1, silos.Count / 2);
+            var subset = new SiloAddress[half];
+            for (var i = 0; i < half; i++)
+            {
+                subset[i] = silos[i];
+            }
+
+            return subset;
         }
     }
 

@@ -13,11 +13,49 @@ namespace Orleans.Runtime.Placement
     /// </summary>
     internal class PreferLocalPlacementDirector : RandomPlacementDirector, IPlacementDirector
     {
-        public override async Task<SiloAddress>
-            OnAddActivation(PlacementStrategy strategy, PlacementTarget target, IPlacementContext context)
-        {
-            var compatibleSilos = await context.GetCompatibleSilosAsync(target);
+        private Task<SiloAddress>? _cachedLocalSilo;
 
+        public override Task<SiloAddress> OnAddActivation(PlacementStrategy strategy, PlacementTarget target, IPlacementContext context)
+        {
+            var compatibleSilosTask = context.GetCompatibleSilosAsync(target);
+            if (compatibleSilosTask.IsCompletedSuccessfully)
+            {
+                return SelectSiloTask(target, context, compatibleSilosTask.Result);
+            }
+
+            return AwaitAndSelectSiloAsync(compatibleSilosTask, target, context);
+
+            async Task<SiloAddress> AwaitAndSelectSiloAsync(
+                Task<SiloAddress[]> pendingCompatibleSilos,
+                PlacementTarget placementTarget,
+                IPlacementContext placementContext)
+            {
+                var compatibleSilos = await pendingCompatibleSilos.ConfigureAwait(false);
+                return SelectSilo(placementTarget, placementContext, compatibleSilos);
+            }
+        }
+
+        private Task<SiloAddress> SelectSiloTask(PlacementTarget target, IPlacementContext context, SiloAddress[] compatibleSilos)
+        {
+            var selected = SelectSilo(target, context, compatibleSilos);
+            if (selected.Equals(context.LocalSilo))
+            {
+                var cached = Volatile.Read(ref _cachedLocalSilo);
+                if (cached is not null && cached.Result.Equals(context.LocalSilo))
+                {
+                    return cached;
+                }
+
+                cached = Task.FromResult(context.LocalSilo);
+                Volatile.Write(ref _cachedLocalSilo, cached);
+                return cached;
+            }
+
+            return Task.FromResult(selected);
+        }
+
+        private static SiloAddress SelectSilo(PlacementTarget target, IPlacementContext context, SiloAddress[] compatibleSilos)
+        {
             // If a valid placement hint was specified, use it.
             if (IPlacementDirector.GetPlacementHint(target.RequestContextData, compatibleSilos) is { } placementHint)
             {

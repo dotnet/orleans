@@ -17,6 +17,7 @@ internal sealed class ResourceOptimizedPlacementDirector : IPlacementDirector, I
     private readonly NormalizedWeights _weights;
     private readonly float _localSiloPreferenceMargin;
     private readonly ConcurrentDictionary<SiloAddress, ResourceStatistics> _siloStatistics = [];
+    private readonly Task<SiloAddress> _cachedLocalSilo;
 
     public ResourceOptimizedPlacementDirector(
         ILocalSiloDetails localSiloDetails,
@@ -24,6 +25,7 @@ internal sealed class ResourceOptimizedPlacementDirector : IPlacementDirector, I
         IOptions<ResourceOptimizedPlacementOptions> options)
     {
         _localSilo = localSiloDetails.SiloAddress;
+        _cachedLocalSilo = Task.FromResult(_localSilo);
         _weights = NormalizeWeights(options.Value);
         _localSiloPreferenceMargin = (float)options.Value.LocalSiloPreferenceMargin / 100;
         deploymentLoadPublisher.SubscribeToStatisticsChangeEvents(this);
@@ -42,10 +44,37 @@ internal sealed class ResourceOptimizedPlacementDirector : IPlacementDirector, I
                 ActivationCountWeight: (float)input.ActivationCountWeight / totalWeight);
     }
 
-    public async Task<SiloAddress> OnAddActivation(PlacementStrategy strategy, PlacementTarget target, IPlacementContext context)
+    public Task<SiloAddress> OnAddActivation(PlacementStrategy strategy, PlacementTarget target, IPlacementContext context)
     {
-        var compatibleSilos = await context.GetCompatibleSilosAsync(target);
-        return SelectSilo(target, context, compatibleSilos);
+        var compatibleSilosTask = context.GetCompatibleSilosAsync(target);
+        if (compatibleSilosTask.IsCompletedSuccessfully)
+        {
+            return SelectSiloTask(target, context, compatibleSilosTask.Result);
+        }
+
+        return AwaitAndSelectSiloAsync(compatibleSilosTask, target, context);
+
+        async Task<SiloAddress> AwaitAndSelectSiloAsync(
+            Task<SiloAddress[]> pendingCompatibleSilos,
+            PlacementTarget placementTarget,
+            IPlacementContext placementContext)
+        {
+            var compatibleSilos = await pendingCompatibleSilos.ConfigureAwait(false);
+            return SelectSilo(placementTarget, placementContext, compatibleSilos);
+        }
+    }
+
+    private Task<SiloAddress> SelectSiloTask(PlacementTarget target, IPlacementContext context, SiloAddress[] compatibleSilos)
+    {
+        try
+        {
+            var selected = SelectSilo(target, context, compatibleSilos);
+            return ReferenceEquals(selected, _localSilo) ? _cachedLocalSilo : Task.FromResult(selected);
+        }
+        catch (Exception ex)
+        {
+            return Task.FromException<SiloAddress>(ex);
+        }
     }
 
     private SiloAddress SelectSilo(PlacementTarget target, IPlacementContext context, SiloAddress[] compatibleSilos)

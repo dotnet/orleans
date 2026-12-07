@@ -1,3 +1,5 @@
+using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
@@ -15,10 +17,14 @@ internal class RequiredMatchSiloMetadataPlacementFilterDirector(ILocalSiloDetail
         IReadOnlyList<SiloAddress> silos,
         CancellationToken cancellationToken = default)
     {
-        cancellationToken.ThrowIfCancellationRequested();
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return Task.FromCanceled<IReadOnlyList<SiloAddress>>(cancellationToken);
+        }
+
         var metadataKeys = (filterStrategy as RequiredMatchSiloMetadataPlacementFilterStrategy)?.MetadataKeys ?? [];
 
-        if (metadataKeys.Length == 0)
+        if (metadataKeys.Length == 0 || silos.Count == 0)
         {
             return Task.FromResult(silos);
         }
@@ -26,18 +32,44 @@ internal class RequiredMatchSiloMetadataPlacementFilterDirector(ILocalSiloDetail
         var localMetadata = siloMetadataCache.GetSiloMetadata(localSiloDetails.SiloAddress);
         var localRequiredMetadata = GetMetadata(localMetadata, metadataKeys);
 
-        var result = new List<SiloAddress>();
-        foreach (var silo in silos)
+        var rented = ArrayPool<SiloAddress>.Shared.Rent(silos.Count);
+        var matchCount = 0;
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var remoteMetadata = siloMetadataCache.GetSiloMetadata(silo);
-            if (DoesMetadataMatch(localRequiredMetadata, remoteMetadata, metadataKeys))
+            for (var i = 0; i < silos.Count; i++)
             {
-                result.Add(silo);
-            }
-        }
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    return Task.FromCanceled<IReadOnlyList<SiloAddress>>(cancellationToken);
+                }
 
-        return Task.FromResult<IReadOnlyList<SiloAddress>>(result);
+                var silo = silos[i];
+                var remoteMetadata = siloMetadataCache.GetSiloMetadata(silo);
+                if (DoesMetadataMatch(localRequiredMetadata, remoteMetadata, metadataKeys))
+                {
+                    rented[matchCount++] = silo;
+                }
+            }
+
+            if (matchCount == silos.Count)
+            {
+                return Task.FromResult(silos);
+            }
+
+            if (matchCount == 0)
+            {
+                return Task.FromResult<IReadOnlyList<SiloAddress>>([]);
+            }
+
+            var result = new SiloAddress[matchCount];
+            rented.AsSpan(0, matchCount).CopyTo(result);
+            return Task.FromResult<IReadOnlyList<SiloAddress>>(result);
+        }
+        finally
+        {
+            Array.Clear(rented, 0, matchCount);
+            ArrayPool<SiloAddress>.Shared.Return(rented);
+        }
     }
 
     private static bool DoesMetadataMatch(string?[] localMetadata, SiloMetadata siloMetadata, string[] metadataKeys)

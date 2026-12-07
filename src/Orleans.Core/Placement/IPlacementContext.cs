@@ -7,6 +7,10 @@ namespace Orleans.Runtime.Placement
     /// <summary>
     /// Provides context for a grain placement operation.
     /// </summary>
+    /// <remarks>
+    /// Instances supplied to <see cref="IPlacementDirector.OnAddActivation"/> are scoped to that placement
+    /// operation and must not be retained or used after it completes.
+    /// </remarks>
     public interface IPlacementContext
     {
         /// <summary>
@@ -16,10 +20,11 @@ namespace Orleans.Runtime.Placement
         /// A description of the grain being placed as well as contextual information about the request which is triggering placement.
         /// </param>
         /// <param name="cancellationToken">An additional token which cancels this candidate query.</param>
-        /// <returns>The collection of compatible silos remaining after placement filters have run.</returns>
+        /// <returns>The non-empty collection of compatible silos remaining after placement filters have run.</returns>
         /// <remarks>
         /// The placement operation's cancellation token is honored even when <paramref name="cancellationToken"/>
         /// is omitted. Candidates reflect the compatibility snapshot obtained before filtering.
+        /// If no compatible silos remain, this method throws an exception rather than returning an empty collection.
         /// The returned collection must not be modified.
         /// </remarks>
         Task<SiloAddress[]> GetCompatibleSilosAsync(PlacementTarget target, CancellationToken cancellationToken = default);

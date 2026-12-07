@@ -1,12 +1,13 @@
 ---
 title: Migrate placement extensions to async filtering
 description: Update custom placement filters and directors for asynchronous candidate evaluation.
+ms.date: 12/07/2026
 ms.topic: how-to
 ---
 
 # Migrate placement extensions to async filtering
 
-Asynchronous placement filtering replaces two synchronous public extension points. This is a source and binary breaking change: rebuild custom filter/director libraries and update context implementations and test doubles together with the runtime. The examples of the new contracts below compile against repository source; released-package examples illustrate the previous contracts.
+Asynchronous placement filtering replaces two synchronous public extension points. This is a source and binary breaking change: rebuild custom filter/director libraries and update context implementations and test doubles together with the runtime.
 
 ## Update custom filters
 

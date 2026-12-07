@@ -87,6 +87,23 @@ namespace UnitTests.Runtime
             Assert.Equal(siloWithoutStats, result);
         }
 
+        [Fact]
+        public async Task OnAddActivation_AwaitsPendingCandidates()
+        {
+            var localSilo = Silo("127.0.0.1:100@1");
+            var remoteSilo = Silo("127.0.0.1:101@1");
+            var director = CreateDirector(localSilo);
+            var completion = new TaskCompletionSource<SiloAddress[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var placementContext = Substitute.For<IPlacementContext>();
+            placementContext.GetCompatibleSilosAsync(Arg.Any<PlacementTarget>(), Arg.Any<CancellationToken>()).Returns(completion.Task);
+
+            var pending = director.OnAddActivation(strategy: null!, target: default, placementContext);
+            Assert.False(pending.IsCompleted);
+            completion.SetResult([remoteSilo]);
+
+            Assert.Equal(remoteSilo, await pending.WaitAsync(TestContext.Current.CancellationToken));
+        }
+
         private static ActivationCountPlacementDirector CreateDirector(SiloAddress localSilo)
         {
             var localSiloDetails = Substitute.For<ILocalSiloDetails>();

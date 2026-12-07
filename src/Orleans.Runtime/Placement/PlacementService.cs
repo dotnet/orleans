@@ -26,7 +26,7 @@ namespace Orleans.Runtime.Placement
     /// </summary>
     internal partial class PlacementService : IPlacementContext, ILifecycleParticipant<ISiloLifecycle>, PlacementService.ITestAccessor
     {
-        private const int PlacementWorkerCount = 16;
+        internal const int PlacementWorkerCount = 16;
         private readonly PlacementStrategyResolver _strategyResolver;
         private readonly PlacementDirectorResolver _directorResolver;
         private readonly ILogger<PlacementService> _logger;
@@ -122,7 +122,7 @@ namespace Orleans.Runtime.Placement
                 }
                 catch (AggregateException exception)
                 {
-                    LogErrorCancellationCallbackFailed(_logger, exception);
+                    LogWarnCancellationCallbackFailed(_logger, exception);
                 }
             }
 
@@ -175,113 +175,241 @@ namespace Orleans.Runtime.Placement
 
         public Task<SiloAddress[]> GetCompatibleSilosAsync(PlacementTarget target, CancellationToken cancellationToken = default)
         {
-            return GetCompatibleSilosWithCancellationAsync(target, _shutdownCts.Token, cancellationToken);
+            return GetCompatibleSilosWithCancellationAsync(target, _shutdownCts.Token, cancellationToken, translateStopping: true);
         }
 
         private Task<SiloAddress[]> GetCompatibleSilosWithCancellationAsync(
             PlacementTarget target,
             CancellationToken operationToken,
-            CancellationToken queryToken)
+            CancellationToken queryToken,
+            bool translateStopping)
         {
-            if (!queryToken.CanBeCanceled || queryToken == operationToken)
+            if (translateStopping && IsStopping)
             {
-                return GetCompatibleSilosCoreAsync(target, operationToken);
+                return Task.FromException<SiloAddress[]>(CreateStoppingException());
             }
 
-            return WithLinkedCancellationAsync(target, operationToken, queryToken);
-
-            async Task<SiloAddress[]> WithLinkedCancellationAsync(
-                PlacementTarget placementTarget,
-                CancellationToken placementToken,
-                CancellationToken additionalToken)
+            if (operationToken.IsCancellationRequested)
             {
-                using var linked = CancellationTokenSource.CreateLinkedTokenSource(placementToken, additionalToken);
-                return await GetCompatibleSilosCoreAsync(placementTarget, linked.Token);
+                return Task.FromCanceled<SiloAddress[]>(operationToken);
             }
-        }
 
-        private async Task<SiloAddress[]> GetCompatibleSilosCoreAsync(PlacementTarget target, CancellationToken cancellationToken)
-        {
-            ThrowIfStopping();
-            cancellationToken.ThrowIfCancellationRequested();
+            if (queryToken.IsCancellationRequested)
+            {
+                return Task.FromCanceled<SiloAddress[]>(queryToken);
+            }
 
             var grainType = target.GrainIdentity.Type;
             // For test only: if we have silos that are not yet in the Cluster TypeMap, we assume that they are compatible
             // with the current silo
-            SiloAddress[] compatibleSilos;
             if (_assumeHomogeneousSilosForTesting)
             {
-                compatibleSilos = _siloStatusOracle.GetActiveSilos();
+                var activeSilos = _siloStatusOracle.GetActiveSilos();
+                return CompleteCompatibleSilos(target, grainType, activeSilos, operationToken, queryToken, translateStopping);
+            }
+
+            var compatibleSilos = GetCompatibleSilos(grainType, target.InterfaceType, target.InterfaceVersion);
+            var filters = _filterStrategyResolver.GetPlacementFilterStrategies(grainType);
+            if (filters.Length == 0)
+            {
+                return CompleteCompatibleSilos(target, grainType, compatibleSilos, operationToken, queryToken, translateStopping);
+            }
+
+            return ApplyPlacementFiltersAsync(target, grainType, compatibleSilos, filters, operationToken, queryToken, translateStopping);
+        }
+
+        private Task<SiloAddress[]> CompleteCompatibleSilos(
+            PlacementTarget target,
+            GrainType grainType,
+            SiloAddress[] compatibleSilos,
+            CancellationToken operationToken,
+            CancellationToken queryToken,
+            bool translateStopping)
+        {
+            if (translateStopping && IsStopping)
+            {
+                return Task.FromException<SiloAddress[]>(CreateStoppingException());
+            }
+
+            if (operationToken.IsCancellationRequested)
+            {
+                return Task.FromCanceled<SiloAddress[]>(operationToken);
+            }
+
+            if (queryToken.IsCancellationRequested)
+            {
+                return Task.FromCanceled<SiloAddress[]>(queryToken);
+            }
+
+            if (compatibleSilos.Length == 0)
+            {
+                return Task.FromException<SiloAddress[]>(CreateNoCompatibleSilosException(target, grainType));
+            }
+
+            return Task.FromResult(compatibleSilos);
+        }
+
+        private async Task<SiloAddress[]> ApplyPlacementFiltersAsync(
+            PlacementTarget target,
+            GrainType grainType,
+            SiloAddress[] compatibleSilos,
+            PlacementFilterStrategy[] filters,
+            CancellationToken operationToken,
+            CancellationToken queryToken,
+            bool translateStopping)
+        {
+            using var linked = queryToken.CanBeCanceled && queryToken != operationToken
+                ? CancellationTokenSource.CreateLinkedTokenSource(operationToken, queryToken)
+                : null;
+            var effectiveToken = linked?.Token ?? operationToken;
+            var parentActivityContext = Activity.Current?.Context;
+
+            try
+            {
+                // Expose an immutable view so filters cannot mutate the compatibility cache array in place.
+                var readOnlyCandidates = Array.AsReadOnly(compatibleSilos);
+                foreach (var placementFilter in filters)
+                {
+                    ThrowIfStoppingOrCanceled(effectiveToken, translateStopping);
+                    var director = _placementFilterDirectoryResolver.GetFilterDirector(placementFilter);
+                    using var filterSpan = parentActivityContext is { } parentContext
+                        ? ActivitySources.LifecycleGrainSource.StartActivity(ActivityNames.FilterPlacementCandidates, ActivityKind.Internal, parentContext)
+                        : ActivitySources.LifecycleGrainSource.StartActivity(ActivityNames.FilterPlacementCandidates);
+                    filterSpan?.SetTag(ActivityTagKeys.PlacementFilterType, placementFilter.GetType().Name);
+                    filterSpan?.SetTag(ActivityTagKeys.GrainType, grainType.ToString());
+
+                    var pending = director.FilterAsync(placementFilter, target, readOnlyCandidates, effectiveToken)
+                        ?? throw new InvalidOperationException($"Placement filter '{placementFilter.GetType().Name}' returned a null task.");
+                    var result = pending.IsCompletedSuccessfully
+                        ? pending.Result
+                        : await AwaitWithCancellationAsync(pending, effectiveToken).ConfigureAwait(false);
+                    ThrowIfStoppingOrCanceled(effectiveToken, translateStopping);
+                    if (result is null)
+                    {
+                        throw new InvalidOperationException($"Placement filter '{placementFilter.GetType().Name}' returned a null candidate collection.");
+                    }
+
+                    if (!ReferenceEquals(result, readOnlyCandidates))
+                    {
+                        compatibleSilos = SnapshotFilterResult(result, placementFilter, effectiveToken, translateStopping);
+                        readOnlyCandidates = Array.AsReadOnly(compatibleSilos);
+                    }
+                }
+
+                ThrowIfStoppingOrCanceled(effectiveToken, translateStopping);
+                if (compatibleSilos.Length == 0)
+                {
+                    throw CreateNoCompatibleSilosException(target, grainType);
+                }
+
+                return compatibleSilos;
+            }
+            catch (OperationCanceledException)
+            {
+                if (translateStopping && IsStopping && !queryToken.IsCancellationRequested)
+                {
+                    throw CreateStoppingException();
+                }
+
+                if (linked is not null)
+                {
+                    if (queryToken.IsCancellationRequested)
+                    {
+                        queryToken.ThrowIfCancellationRequested();
+                    }
+
+                    if (operationToken.IsCancellationRequested)
+                    {
+                        operationToken.ThrowIfCancellationRequested();
+                    }
+                }
+
+                throw;
+            }
+        }
+
+        private SiloAddress[] SnapshotFilterResult(
+            IReadOnlyList<SiloAddress> result,
+            PlacementFilterStrategy placementFilter,
+            CancellationToken cancellationToken,
+            bool translateStopping)
+        {
+            var count = result.Count;
+            if (count == 0)
+            {
+                return [];
+            }
+
+            var snapshot = new SiloAddress[count];
+            if (result is SiloAddress[] array)
+            {
+                CopyValidatedSpan(array.AsSpan(), snapshot, placementFilter);
+            }
+            else if (result is List<SiloAddress> list)
+            {
+                CopyValidatedSpan(CollectionsMarshal.AsSpan(list), snapshot, placementFilter);
             }
             else
             {
-                compatibleSilos = GetCompatibleSilos(grainType, target.InterfaceType, target.InterfaceVersion);
-                ThrowIfStopping();
-                var filters = _filterStrategyResolver.GetPlacementFilterStrategies(grainType);
-                if (filters.Length > 0)
+                for (var i = 0; i < count; i++)
                 {
-                    var parentActivityContext = Activity.Current?.Context;
-
-                    // Filters must not receive an array owned by the compatibility cache.
-                    compatibleSilos = compatibleSilos.ToArray();
-                    foreach (var placementFilter in filters)
-                    {
-                        ThrowIfStopping();
-                        cancellationToken.ThrowIfCancellationRequested();
-                        var director = _placementFilterDirectoryResolver.GetFilterDirector(placementFilter);
-                        using var filterSpan = parentActivityContext is { } parentContext
-                            ? ActivitySources.LifecycleGrainSource.StartActivity(ActivityNames.FilterPlacementCandidates, ActivityKind.Internal, parentContext)
-                            : ActivitySources.LifecycleGrainSource.StartActivity(ActivityNames.FilterPlacementCandidates);
-                        filterSpan?.SetTag(ActivityTagKeys.PlacementFilterType, placementFilter.GetType().Name);
-                        filterSpan?.SetTag(ActivityTagKeys.GrainType, grainType.ToString());
-
-                        var pending = director.FilterAsync(placementFilter, target, compatibleSilos, cancellationToken)
-                            ?? throw new InvalidOperationException($"Placement filter '{placementFilter.GetType().Name}' returned a null task.");
-                        var result = pending.IsCompletedSuccessfully
-                            ? pending.Result
-                            : await pending.WaitAsync(cancellationToken);
-                        ThrowIfStopping();
-                        cancellationToken.ThrowIfCancellationRequested();
-                        if (result is null)
-                        {
-                            throw new InvalidOperationException($"Placement filter '{placementFilter.GetType().Name}' returned a null candidate collection.");
-                        }
-
-                        if (!ReferenceEquals(result, compatibleSilos))
-                        {
-                            var snapshot = new SiloAddress[result.Count];
-                            for (var i = 0; i < snapshot.Length; i++)
-                            {
-                                cancellationToken.ThrowIfCancellationRequested();
-                                snapshot[i] = result[i];
-                            }
-
-                            compatibleSilos = snapshot;
-                        }
-                    }
+                    ThrowIfStoppingOrCanceled(cancellationToken, translateStopping);
+                    snapshot[i] = result[i] ?? ThrowNullCandidate(placementFilter);
                 }
             }
 
-            ThrowIfStopping();
-            cancellationToken.ThrowIfCancellationRequested();
-            if (compatibleSilos.Length == 0)
+            return snapshot;
+
+            static void CopyValidatedSpan(ReadOnlySpan<SiloAddress> source, SiloAddress[] destination, PlacementFilterStrategy filter)
             {
-                if (_assumeHomogeneousSilosForTesting)
+                for (var i = 0; i < source.Length; i++)
                 {
-                    throw new OrleansException($"No active nodes are compatible with grain {grainType} and interface {target.InterfaceType} version {target.InterfaceVersion}.");
+                    destination[i] = source[i] ?? ThrowNullCandidate(filter);
                 }
-
-                var allWithType = _grainInterfaceVersions.GetSupportedSilos(grainType).Result;
-                var versions = _grainInterfaceVersions.GetSupportedSilos(target.InterfaceType, target.InterfaceVersion).Result;
-                var allWithTypeString = string.Join(", ", allWithType.Select(s => s.ToString())) is string withGrain && !string.IsNullOrWhiteSpace(withGrain) ? withGrain : "none";
-                var allWithInterfaceString = string.Join(", ", versions.Select(s => s.ToString())) is string withIface && !string.IsNullOrWhiteSpace(withIface) ? withIface : "none";
-                throw new OrleansException(
-                    $"No active nodes are compatible with grain {grainType} and interface {target.InterfaceType} version {target.InterfaceVersion}. "
-                    + $"Known nodes with grain type: {allWithTypeString}. "
-                    + $"All known nodes compatible with interface version: {allWithInterfaceString}");
             }
 
-            return compatibleSilos;
+            static SiloAddress ThrowNullCandidate(PlacementFilterStrategy filter) =>
+                throw new InvalidOperationException($"Placement filter '{filter.GetType().Name}' returned a null candidate.");
+        }
+
+        private OrleansException CreateNoCompatibleSilosException(PlacementTarget target, GrainType grainType)
+        {
+            if (_assumeHomogeneousSilosForTesting)
+            {
+                return new OrleansException($"No active nodes are compatible with grain {grainType} and interface {target.InterfaceType} version {target.InterfaceVersion}.");
+            }
+
+            var allWithType = _grainInterfaceVersions.GetSupportedSilos(grainType).Result;
+            var versions = _grainInterfaceVersions.GetSupportedSilos(target.InterfaceType, target.InterfaceVersion).Result;
+            var allWithTypeString = string.Join(", ", allWithType.Select(s => s.ToString())) is string withGrain && !string.IsNullOrWhiteSpace(withGrain) ? withGrain : "none";
+            var allWithInterfaceString = string.Join(", ", versions.Select(s => s.ToString())) is string withIface && !string.IsNullOrWhiteSpace(withIface) ? withIface : "none";
+            return new OrleansException(
+                $"No active nodes are compatible with grain {grainType} and interface {target.InterfaceType} version {target.InterfaceVersion}. "
+                + $"Known nodes with grain type: {allWithTypeString}. "
+                + $"All known nodes compatible with interface version: {allWithInterfaceString}");
+        }
+
+        private static async Task<T> AwaitWithCancellationAsync<T>(Task<T> pending, CancellationToken cancellationToken)
+        {
+            try
+            {
+                return await pending.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                pending.Ignore();
+                throw;
+            }
+        }
+
+        private void ThrowIfStoppingOrCanceled(CancellationToken cancellationToken, bool translateStopping)
+        {
+            if (translateStopping)
+            {
+                ThrowIfStopping();
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
         }
 
         private SiloAddress[] GetCompatibleSilos(GrainType grainType, GrainInterfaceType interfaceType, ushort interfaceVersion)
@@ -294,14 +422,20 @@ namespace Orleans.Runtime.Placement
             return _versionSelectorManager.GetSuitableSilos(grainType, interfaceType, interfaceVersion).SuitableSilos;
         }
 
-        public IReadOnlyDictionary<ushort, SiloAddress[]> GetCompatibleSilosWithVersions(PlacementTarget target)
+        public IReadOnlyDictionary<ushort, SiloAddress[]> GetCompatibleSilosWithVersions(PlacementTarget target) =>
+            GetCompatibleSilosWithVersions(target, _shutdownCts.Token, translateStopping: true);
+
+        private IReadOnlyDictionary<ushort, SiloAddress[]> GetCompatibleSilosWithVersions(
+            PlacementTarget target,
+            CancellationToken cancellationToken,
+            bool translateStopping)
         {
             if (target.InterfaceVersion == 0)
             {
                 throw new ArgumentException("Interface version not provided", nameof(target));
             }
 
-            ThrowIfStopping();
+            ThrowIfStoppingOrCanceled(cancellationToken, translateStopping);
             var grainType = target.GrainIdentity.Type;
             return _versionSelectorManager
                 .GetSuitableSilos(grainType, target.InterfaceType, target.InterfaceVersion)
@@ -357,11 +491,37 @@ namespace Orleans.Runtime.Placement
         /// <param name="placementStrategy">The placement strategy to use.</param>
         /// <param name="cancellationToken">A token which cancels destination selection.</param>
         /// <returns>A location for the new activation.</returns>
-        public async Task<SiloAddress> PlaceGrainAsync(
+        public Task<SiloAddress> PlaceGrainAsync(
             GrainId grainId,
             Dictionary<string, object>? requestContextData,
             PlacementStrategy placementStrategy,
             CancellationToken cancellationToken = default)
+        {
+            if (IsStopping)
+            {
+                return Task.FromException<SiloAddress>(CreateStoppingException());
+            }
+
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return Task.FromCanceled<SiloAddress>(cancellationToken);
+            }
+
+            // Detach from any grain activation scheduler and thread-static RuntimeContext (e.g., during MigrateOnIdle)
+            // so async placement directors and filters run on the default ThreadPool scheduler, matching PlacementWorker.
+            if (RuntimeContext.Current is not null || TaskScheduler.Current != TaskScheduler.Default)
+            {
+                return Task.Run(() => PlaceGrainCoreAsync(grainId, requestContextData, placementStrategy, cancellationToken));
+            }
+
+            return PlaceGrainCoreAsync(grainId, requestContextData, placementStrategy, cancellationToken);
+        }
+
+        private async Task<SiloAddress> PlaceGrainCoreAsync(
+            GrainId grainId,
+            Dictionary<string, object>? requestContextData,
+            PlacementStrategy placementStrategy,
+            CancellationToken cancellationToken)
         {
             using var _ = TryRestoreActivityContext(requestContextData, ActivityNames.PlaceGrain);
             using var linked = cancellationToken.CanBeCanceled && cancellationToken != _shutdownCts.Token
@@ -370,13 +530,33 @@ namespace Orleans.Runtime.Placement
             var operationToken = linked?.Token ?? _shutdownCts.Token;
             var target = new PlacementTarget(grainId, requestContextData!, default, 0);
             ThrowIfStopping();
-            operationToken.ThrowIfCancellationRequested();
+            cancellationToken.ThrowIfCancellationRequested();
             var director = _directorResolver.GetPlacementDirector(placementStrategy);
-            var result = await director.OnAddActivation(placementStrategy, target, new OperationPlacementContext(this, operationToken))
-                .WaitAsync(operationToken);
-            ThrowIfStopping();
-            operationToken.ThrowIfCancellationRequested();
-            return result;
+            try
+            {
+                var pending = director.OnAddActivation(placementStrategy, target, new OperationPlacementContext(this, operationToken))
+                    ?? throw new InvalidOperationException($"Placement director '{director.GetType().Name}' returned a null task.");
+                var result = pending.IsCompletedSuccessfully
+                    ? pending.Result
+                    : await AwaitWithCancellationAsync(pending, operationToken).ConfigureAwait(false);
+                ThrowIfStopping();
+                cancellationToken.ThrowIfCancellationRequested();
+                return result;
+            }
+            catch (OperationCanceledException)
+            {
+                if (IsStopping && !cancellationToken.IsCancellationRequested)
+                {
+                    throw CreateStoppingException();
+                }
+
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+
+                throw;
+            }
         }
 
         private sealed class OperationPlacementContext(PlacementService service, CancellationToken cancellationToken) : IPlacementContext
@@ -386,13 +566,10 @@ namespace Orleans.Runtime.Placement
             public SiloStatus LocalSiloStatus => service.LocalSiloStatus;
 
             public Task<SiloAddress[]> GetCompatibleSilosAsync(PlacementTarget target, CancellationToken queryToken = default) =>
-                service.GetCompatibleSilosWithCancellationAsync(target, cancellationToken, queryToken);
+                service.GetCompatibleSilosWithCancellationAsync(target, cancellationToken, queryToken, translateStopping: false);
 
-            public IReadOnlyDictionary<ushort, SiloAddress[]> GetCompatibleSilosWithVersions(PlacementTarget target)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                return service.GetCompatibleSilosWithVersions(target);
-            }
+            public IReadOnlyDictionary<ushort, SiloAddress[]> GetCompatibleSilosWithVersions(PlacementTarget target) =>
+                service.GetCompatibleSilosWithVersions(target, cancellationToken, translateStopping: false);
         }
 
         private void ThrowIfStopping()
@@ -684,18 +861,23 @@ namespace Orleans.Runtime.Placement
                 var lookup = _placementService._grainLocator.Lookup(targetGrain);
                 var result = lookup.IsCompletedSuccessfully
                     ? lookup.Result
-                    : await lookup.AsTask().WaitAsync(cancellationToken);
+                    : await lookup.AsTask().WaitAsync(cancellationToken).ConfigureAwait(false);
                 if (result is not null)
                 {
                     return result.SiloAddress!;
                 }
 
-                _placementService.ThrowIfStopping();
+                _placementService._shutdownCts.Token.ThrowIfCancellationRequested();
+                cancellationToken.ThrowIfCancellationRequested();
                 var strategy = _placementService._strategyResolver.GetPlacementStrategy(target.GrainIdentity.Type);
                 var director = _placementService._directorResolver.GetPlacementDirector(strategy);
-                var siloAddress = await director.OnAddActivation(
-                    strategy, target, new OperationPlacementContext(_placementService, cancellationToken)).WaitAsync(cancellationToken);
-                _placementService.ThrowIfStopping();
+                var pending = director.OnAddActivation(
+                    strategy, target, new OperationPlacementContext(_placementService, cancellationToken))
+                    ?? throw new InvalidOperationException($"Placement director '{director.GetType().Name}' returned a null task.");
+                var siloAddress = pending.IsCompletedSuccessfully
+                    ? pending.Result
+                    : await AwaitWithCancellationAsync(pending, cancellationToken).ConfigureAwait(false);
+                _placementService._shutdownCts.Token.ThrowIfCancellationRequested();
                 cancellationToken.ThrowIfCancellationRequested();
 
                 // Give the grain locator one last chance to tell us that the grain has already been placed
@@ -787,7 +969,7 @@ namespace Orleans.Runtime.Placement
             Level = LogLevel.Warning,
             Message = "One or more placement cancellation callbacks failed."
         )]
-        private static partial void LogErrorCancellationCallbackFailed(ILogger logger, Exception exception);
+        private static partial void LogWarnCancellationCallbackFailed(ILogger logger, Exception exception);
 
     }
 }

@@ -384,21 +384,34 @@ namespace UnitTests.Runtime
         public async Task GetCompatibleSilosAsync_MembershipChangeDuringFilter_PreservesSnapshot()
         {
             var silos = CreateSilos(2);
-            await using var fixture = new PlacementServiceFixture(activeSilos: silos, useFilter: true);
+            await using var fixture = new PlacementServiceFixture(activeSilos: silos, useFilter: true, secondFilter: true);
             var completion = new TaskCompletionSource<IReadOnlyList<SiloAddress>>(TaskCreationOptions.RunContinuationsAsynchronously);
-            IReadOnlyList<SiloAddress>? input = null;
+            IReadOnlyList<SiloAddress>? firstInput = null;
+            IReadOnlyList<SiloAddress>? secondInput = null;
             fixture.FilterDirector.Callback = (_, candidates, _) =>
             {
-                input = candidates;
+                firstInput = candidates;
                 return completion.Task;
             };
+            fixture.SecondFilterDirector.Callback = (_, candidates, _) =>
+            {
+                secondInput = candidates;
+                return Task.FromResult(candidates);
+            };
             var pending = fixture.Target.GetCompatibleSilosAsync(CreatePlacementTarget(), TestContext.Current.CancellationToken);
-            Assert.NotNull(input);
-            fixture.ClusterManifestProvider.SetCurrent(CreateClusterManifest([silos[1]], useFilter: true, version: new MajorMinorVersion(1, 0)));
+            Assert.NotNull(firstInput);
+            fixture.ClusterManifestProvider.SetCurrent(CreateClusterManifest([silos[1]], useFilter: true, secondFilter: true, version: new MajorMinorVersion(1, 0)));
             fixture.SetActiveSilos(silos[1]);
-            completion.SetResult(input);
-            Assert.Equal(input, await pending.WaitAsync(TestContext.Current.CancellationToken));
-            Assert.Contains(silos[0], input);
+            completion.SetResult(firstInput);
+            var inFlightResult = await pending.WaitAsync(TestContext.Current.CancellationToken);
+            Assert.Equal(silos, inFlightResult);
+            Assert.Equal(silos, secondInput);
+
+            // Prove cache invalidation took effect on subsequent calls.
+            fixture.FilterDirector.Callback = null;
+            fixture.SecondFilterDirector.Callback = null;
+            var refreshed = await fixture.Target.GetCompatibleSilosAsync(CreatePlacementTarget(), TestContext.Current.CancellationToken);
+            Assert.Equal([silos[1]], refreshed);
         }
 
         [Fact]
@@ -408,6 +421,43 @@ namespace UnitTests.Runtime
             var target = new PlacementTarget(GrainId.Create(TestGrainType, "grain-1"), [], TestInterfaceType, 1);
             Assert.NotEmpty(fixture.Target.GetCompatibleSilosWithVersions(target));
             Assert.Equal(0, fixture.FilterDirector.CallCount);
+        }
+
+        [Fact]
+        public async Task OperationPlacementContext_GetCompatibleSilosWithVersions_HonorsCancellationAndMetadata()
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            SiloAddress? observedLocalSilo = null;
+            SiloStatus observedStatus = SiloStatus.None;
+            IReadOnlyDictionary<ushort, SiloAddress[]>? observedVersions = null;
+            var cancelBeforeVersionQuery = false;
+
+            var director = new CallbackPlacementDirector((target, context) =>
+            {
+                observedLocalSilo = context.LocalSilo;
+                observedStatus = context.LocalSiloStatus;
+                if (cancelBeforeVersionQuery)
+                {
+                    cts.Cancel();
+                }
+
+                var versionedTarget = new PlacementTarget(target.GrainIdentity, target.RequestContextData, TestInterfaceType, 1);
+                observedVersions = context.GetCompatibleSilosWithVersions(versionedTarget);
+                return Task.FromResult(observedVersions[1][0]);
+            });
+
+            await using var fixture = new PlacementServiceFixture(useFilter: true, interfaceVersion: 1, placementDirector: director);
+            var selected = await fixture.Target.PlaceGrainAsync(GrainId.Create(TestGrainType, "v1"), [], new RandomPlacement(), cts.Token);
+            Assert.Equal(fixture.Target.LocalSilo, selected);
+            Assert.Equal(fixture.Target.LocalSilo, observedLocalSilo);
+            Assert.Equal(fixture.Target.LocalSiloStatus, observedStatus);
+            Assert.NotNull(observedVersions);
+            Assert.Equal(0, fixture.FilterDirector.CallCount);
+
+            cancelBeforeVersionQuery = true;
+            var ex = await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                fixture.Target.PlaceGrainAsync(GrainId.Create(TestGrainType, "v2"), [], new RandomPlacement(), cts.Token));
+            Assert.Equal(cts.Token, ex.CancellationToken);
         }
 
         [Theory]
@@ -440,20 +490,87 @@ namespace UnitTests.Runtime
             fixture.FilterDirector.Callback = (_, _, _) => nullTask ? null! : Task.FromResult<IReadOnlyList<SiloAddress>>(null!);
             var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
                 fixture.Target.GetCompatibleSilosAsync(CreatePlacementTarget(), TestContext.Current.CancellationToken));
-            Assert.Contains("Placement filter 'TestPlacementFilterStrategy' returned a null", exception.Message);
+            var expectedSuffix = nullTask ? "returned a null task." : "returned a null candidate collection.";
+            Assert.Contains($"Placement filter 'TestPlacementFilterStrategy' {expectedSuffix}", exception.Message);
             Assert.Equal(0, fixture.SecondFilterDirector.CallCount);
+        }
+
+        [Fact]
+        public async Task GetCompatibleSilosAsync_NullCandidateElementFailsExplicitly()
+        {
+            await using var fixture = new PlacementServiceFixture(useFilter: true, secondFilter: true);
+            fixture.FilterDirector.Callback = (_, _, _) => Task.FromResult<IReadOnlyList<SiloAddress>>([null!]);
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                fixture.Target.GetCompatibleSilosAsync(CreatePlacementTarget(), TestContext.Current.CancellationToken));
+            Assert.Contains("Placement filter 'TestPlacementFilterStrategy' returned a null candidate.", exception.Message);
+            Assert.Equal(0, fixture.SecondFilterDirector.CallCount);
+        }
+
+        [Fact]
+        public async Task GetCompatibleSilosAsync_CandidateInputIsReadOnly()
+        {
+            var silos = CreateSilos(2);
+            await using var fixture = new PlacementServiceFixture(activeSilos: silos, useFilter: true);
+            fixture.FilterDirector.Callback = (_, candidates, _) =>
+            {
+                var list = Assert.IsAssignableFrom<IList<SiloAddress>>(candidates);
+                Assert.True(list.IsReadOnly);
+                Assert.Throws<NotSupportedException>(() => list[0] = silos[1]);
+                return Task.FromResult(candidates);
+            };
+
+            var result = await fixture.Target.GetCompatibleSilosAsync(CreatePlacementTarget(), TestContext.Current.CancellationToken);
+            Assert.Equal(silos, result);
         }
 
         [Fact]
         public async Task GetCompatibleSilosAsync_EmptyResultPreservesDiagnostics()
         {
-            await using var fixture = new PlacementServiceFixture(useFilter: true);
+            await using var fixture = new PlacementServiceFixture(useFilter: true, secondFilter: true);
+            IReadOnlyList<SiloAddress>? secondInput = null;
             fixture.FilterDirector.Callback = (_, _, _) => Task.FromResult<IReadOnlyList<SiloAddress>>([]);
+            fixture.SecondFilterDirector.Callback = (_, candidates, _) =>
+            {
+                secondInput = candidates;
+                return Task.FromResult(candidates);
+            };
             var exception = await Assert.ThrowsAsync<OrleansException>(() =>
                 fixture.Target.GetCompatibleSilosAsync(CreatePlacementTarget(), TestContext.Current.CancellationToken));
+            Assert.NotNull(secondInput);
+            Assert.Empty(secondInput);
             Assert.Contains("No active nodes are compatible with grain test", exception.Message);
             Assert.Contains("Known nodes with grain type:", exception.Message);
             Assert.Contains("All known nodes compatible with interface version:", exception.Message);
+        }
+
+        [Fact]
+        public async Task GetCompatibleSilosAsync_PreCanceledTokenDoesNotInvokeFilters()
+        {
+            await using var fixture = new PlacementServiceFixture(useFilter: true);
+            using var cts = new CancellationTokenSource();
+            cts.Cancel();
+
+            var ex = await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                fixture.Target.GetCompatibleSilosAsync(CreatePlacementTarget(), cts.Token));
+            Assert.Equal(cts.Token, ex.CancellationToken);
+            Assert.Equal(0, fixture.FilterDirector.CallCount);
+        }
+
+        [Fact]
+        public async Task GetCompatibleSilosAsync_SynchronousFilterCancellationStopsBeforeNextFilter()
+        {
+            await using var fixture = new PlacementServiceFixture(useFilter: true, secondFilter: true);
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            fixture.FilterDirector.Callback = (_, candidates, _) =>
+            {
+                cts.Cancel();
+                return Task.FromResult(candidates);
+            };
+
+            var ex = await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                fixture.Target.GetCompatibleSilosAsync(CreatePlacementTarget(), cts.Token));
+            Assert.Equal(cts.Token, ex.CancellationToken);
+            Assert.Equal(0, fixture.SecondFilterDirector.CallCount);
         }
 
         [Fact]
@@ -525,14 +642,7 @@ namespace UnitTests.Runtime
                     : fixture.Target.GetCompatibleSilosAsync(CreatePlacementTarget(), TestContext.Current.CancellationToken);
                 await started.Task.WaitAsync(TestContext.Current.CancellationToken);
                 await StopAsync(fixture.Target, TestContext.Current.CancellationToken);
-                if (messagePlacement)
-                {
-                    await Assert.ThrowsAsync<SiloUnavailableException>(() => pending);
-                }
-                else
-                {
-                    await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
-                }
+                await Assert.ThrowsAsync<SiloUnavailableException>(() => pending.WaitAsync(TestContext.Current.CancellationToken));
 
                 Assert.All(GetTestAccessor(fixture.Target).WorkerTasks, task => Assert.True(task.IsCompleted));
             }
@@ -555,13 +665,86 @@ namespace UnitTests.Runtime
                 started.SetResult(token);
                 return completion.Task;
             };
-            var pending = fixture.Target.PlaceGrainAsync(GrainId.Create(TestGrainType, "migration"), [], new RandomPlacement(), cts.Token);
-            var token = await started.Task.WaitAsync(TestContext.Current.CancellationToken);
-            cts.Cancel();
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
-            Assert.True(token.IsCancellationRequested);
-            completion.SetResult([fixture.Target.LocalSilo]);
-            Assert.Equal(0, fixture.SecondFilterDirector.CallCount);
+            try
+            {
+                var pending = fixture.Target.PlaceGrainAsync(GrainId.Create(TestGrainType, "migration"), [], new RandomPlacement(), cts.Token);
+                var token = await started.Task.WaitAsync(TestContext.Current.CancellationToken);
+                cts.Cancel();
+                var ex = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(TestContext.Current.CancellationToken));
+                Assert.Equal(cts.Token, ex.CancellationToken);
+                Assert.True(token.IsCancellationRequested);
+                Assert.Equal(0, fixture.SecondFilterDirector.CallCount);
+            }
+            finally
+            {
+                completion.TrySetResult([fixture.Target.LocalSilo]);
+            }
+        }
+
+        [Fact]
+        public async Task PlaceGrainAsync_ShutdownCancelsFilterWithoutCallerTokenAndRejectsAfterStop()
+        {
+            await using var fixture = new PlacementServiceFixture(useFilter: true);
+            var started = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var completion = new TaskCompletionSource<IReadOnlyList<SiloAddress>>(TaskCreationOptions.RunContinuationsAsynchronously);
+            fixture.FilterDirector.Callback = (_, _, token) =>
+            {
+                started.SetResult(token);
+                return completion.Task;
+            };
+
+            try
+            {
+#pragma warning disable xUnit1051 // Intentionally testing PlaceGrainAsync with default (uncancelable) caller token.
+                var pending = fixture.Target.PlaceGrainAsync(GrainId.Create(TestGrainType, "shutdown-migration"), [], new RandomPlacement());
+                var token = await started.Task.WaitAsync(TestContext.Current.CancellationToken);
+                await StopAsync(fixture.Target, TestContext.Current.CancellationToken);
+                await Assert.ThrowsAsync<SiloUnavailableException>(() => pending.WaitAsync(TestContext.Current.CancellationToken));
+                Assert.True(token.IsCancellationRequested);
+
+                await Assert.ThrowsAsync<SiloUnavailableException>(() =>
+                    fixture.Target.PlaceGrainAsync(GrainId.Create(TestGrainType, "after-stop"), [], new RandomPlacement()));
+#pragma warning restore xUnit1051
+            }
+            finally
+            {
+                completion.TrySetResult([fixture.Target.LocalSilo]);
+            }
+        }
+
+        [Fact]
+        public async Task PlaceGrainAsync_OperationCancellationCancelsFilterWhenDirectorSuppliesLiveQueryToken()
+        {
+            using var caller = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            using var query = new CancellationTokenSource();
+            var director = new CallbackPlacementDirector(async (target, context) =>
+            {
+                var candidates = await context.GetCompatibleSilosAsync(target, query.Token);
+                return candidates[0];
+            });
+            await using var fixture = new PlacementServiceFixture(useFilter: true, placementDirector: director);
+            var started = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var completion = new TaskCompletionSource<IReadOnlyList<SiloAddress>>(TaskCreationOptions.RunContinuationsAsynchronously);
+            fixture.FilterDirector.Callback = (_, _, token) =>
+            {
+                started.SetResult(token);
+                return completion.Task;
+            };
+
+            try
+            {
+                var pending = fixture.Target.PlaceGrainAsync(GrainId.Create(TestGrainType, "linked-op"), [], new RandomPlacement(), caller.Token);
+                var filterToken = await started.Task.WaitAsync(TestContext.Current.CancellationToken);
+                caller.Cancel();
+                var ex = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(TestContext.Current.CancellationToken));
+                Assert.Equal(caller.Token, ex.CancellationToken);
+                Assert.True(filterToken.IsCancellationRequested);
+                Assert.False(query.IsCancellationRequested);
+            }
+            finally
+            {
+                completion.TrySetResult([fixture.Target.LocalSilo]);
+            }
         }
 
         [Fact]
@@ -584,17 +767,25 @@ namespace UnitTests.Runtime
                 return completion.Task;
             };
 
-            var canceled = fixture.Target.PlaceGrainAsync(GrainId.Create(TestGrainType, "cancel"), [], new RandomPlacement(), TestContext.Current.CancellationToken);
-            var other = fixture.Target.PlaceGrainAsync(GrainId.Create(TestGrainType, "other"), [], new RandomPlacement(), TestContext.Current.CancellationToken);
-            var canceledToken = await canceledStarted.Task.WaitAsync(TestContext.Current.CancellationToken);
-            var otherToken = await otherStarted.Task.WaitAsync(TestContext.Current.CancellationToken);
-            query.Cancel();
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceled);
-            Assert.True(canceledToken.IsCancellationRequested);
-            Assert.False(otherToken.IsCancellationRequested);
-            Assert.False(other.IsCompleted);
-            completion.SetResult([fixture.Target.LocalSilo]);
-            Assert.Equal(fixture.Target.LocalSilo, await other.WaitAsync(TestContext.Current.CancellationToken));
+            try
+            {
+                var canceled = fixture.Target.PlaceGrainAsync(GrainId.Create(TestGrainType, "cancel"), [], new RandomPlacement(), TestContext.Current.CancellationToken);
+                var other = fixture.Target.PlaceGrainAsync(GrainId.Create(TestGrainType, "other"), [], new RandomPlacement(), TestContext.Current.CancellationToken);
+                var canceledToken = await canceledStarted.Task.WaitAsync(TestContext.Current.CancellationToken);
+                var otherToken = await otherStarted.Task.WaitAsync(TestContext.Current.CancellationToken);
+                query.Cancel();
+                var ex = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceled.WaitAsync(TestContext.Current.CancellationToken));
+                Assert.Equal(query.Token, ex.CancellationToken);
+                Assert.True(canceledToken.IsCancellationRequested);
+                Assert.False(otherToken.IsCancellationRequested);
+                Assert.False(other.IsCompleted);
+                completion.SetResult([fixture.Target.LocalSilo]);
+                Assert.Equal(fixture.Target.LocalSilo, await other.WaitAsync(TestContext.Current.CancellationToken));
+            }
+            finally
+            {
+                completion.TrySetResult([fixture.Target.LocalSilo]);
+            }
         }
 
         [Fact]
@@ -603,8 +794,11 @@ namespace UnitTests.Runtime
             await using var fixture = new PlacementServiceFixture(useFilter: true);
             var first = CreateMessage("blocked");
             var duplicate = CreateMessage("blocked");
+            // Choose an independent grain that hashes to the same placement worker shard to verify
+            // a pending async filter does not head-of-line-block other grains on that worker.
             var independent = Enumerable.Range(0, 256).Select(i => CreateMessage($"independent-{i}"))
-                .First(message => message.TargetGrain.GetUniformHashCode() % 16 == first.TargetGrain.GetUniformHashCode() % 16);
+                .First(message => message.TargetGrain.GetUniformHashCode() % PlacementService.PlacementWorkerCount
+                    == first.TargetGrain.GetUniformHashCode() % PlacementService.PlacementWorkerCount);
             var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var completion = new TaskCompletionSource<IReadOnlyList<SiloAddress>>(TaskCreationOptions.RunContinuationsAsynchronously);
             fixture.FilterDirector.Callback = (target, candidates, _) =>
@@ -617,17 +811,26 @@ namespace UnitTests.Runtime
 
                 return Task.FromResult(candidates);
             };
-            var firstPending = fixture.Target.AddressMessage(first);
-            await started.Task.WaitAsync(TestContext.Current.CancellationToken);
-            var duplicatePending = fixture.Target.AddressMessage(duplicate);
-            await fixture.Target.AddressMessage(independent).WaitAsync(TestContext.Current.CancellationToken);
-            Assert.False(firstPending.IsCompleted);
-            Assert.False(duplicatePending.IsCompleted);
-            Assert.Equal(2, fixture.FilterDirector.CallCount);
-            completion.SetResult([fixture.Target.LocalSilo]);
-            await Task.WhenAll(firstPending, duplicatePending).WaitAsync(TestContext.Current.CancellationToken);
-            Assert.Equal(first.TargetSilo, duplicate.TargetSilo);
-            fixture.LocalGrainDirectory.Received(1).AddOrUpdateCacheEntry(first.TargetGrain, fixture.Target.LocalSilo);
+            try
+            {
+                var firstPending = fixture.Target.AddressMessage(first);
+                await started.Task.WaitAsync(TestContext.Current.CancellationToken);
+                var duplicatePending = fixture.Target.AddressMessage(duplicate);
+                await fixture.Target.AddressMessage(independent).WaitAsync(TestContext.Current.CancellationToken);
+                Assert.False(firstPending.IsCompleted);
+                Assert.False(duplicatePending.IsCompleted);
+                Assert.Equal(2, fixture.FilterDirector.CallCount);
+                Assert.Equal(fixture.Target.LocalSilo, independent.TargetSilo);
+                completion.SetResult([fixture.Target.LocalSilo]);
+                await Task.WhenAll(firstPending, duplicatePending).WaitAsync(TestContext.Current.CancellationToken);
+                Assert.Equal(fixture.Target.LocalSilo, first.TargetSilo);
+                Assert.Equal(fixture.Target.LocalSilo, duplicate.TargetSilo);
+                fixture.LocalGrainDirectory.Received(1).AddOrUpdateCacheEntry(first.TargetGrain, fixture.Target.LocalSilo);
+            }
+            finally
+            {
+                completion.TrySetResult([fixture.Target.LocalSilo]);
+            }
         }
 
         [Theory]
@@ -661,14 +864,14 @@ namespace UnitTests.Runtime
                 Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
                 ActivityStarted = activity =>
                 {
-                    if (activity.ParentSpanId == parent.SpanId)
+                    if (activity.TraceId == parent.TraceId)
                     {
                         startedSpans.Enqueue(activity);
                     }
                 },
                 ActivityStopped = activity =>
                 {
-                    if (activity.ParentSpanId == parent.SpanId)
+                    if (activity.TraceId == parent.TraceId)
                     {
                         stoppedSpans.Enqueue(activity);
                     }
@@ -676,33 +879,56 @@ namespace UnitTests.Runtime
             };
             ActivitySource.AddActivityListener(listener);
             var completion = new TaskCompletionSource<IReadOnlyList<SiloAddress>>(TaskCreationOptions.RunContinuationsAsynchronously);
-            fixture.FilterDirector.Callback = (_, _, _) => completion.Task;
-
-            var pending = fixture.Target.GetCompatibleSilosAsync(CreatePlacementTarget(), cts.Token);
-            var firstSpan = Assert.Single(startedSpans);
-            Assert.Equal(ActivityNames.FilterPlacementCandidates, firstSpan.OperationName);
-            Assert.Equal(nameof(TestPlacementFilterStrategy), firstSpan.GetTagItem(ActivityTagKeys.PlacementFilterType));
-            Assert.Equal(TestGrainType.ToString(), firstSpan.GetTagItem(ActivityTagKeys.GrainType));
-            Assert.Empty(stoppedSpans);
-            Assert.Same(parent, Activity.Current);
-            if (cancel)
+            Activity? firstCallbackActivity = null;
+            Activity? secondCallbackActivity = null;
+            fixture.FilterDirector.Callback = (_, _, _) =>
             {
-                cts.Cancel();
-                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
-                Assert.Single(stoppedSpans);
-                Assert.Equal(0, fixture.SecondFilterDirector.CallCount);
-            }
-            else
+                firstCallbackActivity = Activity.Current;
+                return completion.Task;
+            };
+            fixture.SecondFilterDirector.Callback = (_, candidates, _) =>
             {
-                completion.SetResult([fixture.Target.LocalSilo]);
-                await pending.WaitAsync(TestContext.Current.CancellationToken);
-                Assert.Equal(2, startedSpans.Count);
-                Assert.Equal(2, stoppedSpans.Count);
-                Assert.All(startedSpans, span => Assert.Equal(parent.SpanId, span.ParentSpanId));
-            }
+                secondCallbackActivity = Activity.Current;
+                return Task.FromResult(candidates);
+            };
 
-            Assert.Same(parent, Activity.Current);
-            completion.TrySetResult([fixture.Target.LocalSilo]);
+            try
+            {
+                var pending = fixture.Target.GetCompatibleSilosAsync(CreatePlacementTarget(), cts.Token);
+                var firstSpan = Assert.Single(startedSpans);
+                Assert.Same(firstSpan, firstCallbackActivity);
+                Assert.Equal(ActivityNames.FilterPlacementCandidates, firstSpan.OperationName);
+                Assert.Equal(nameof(TestPlacementFilterStrategy), firstSpan.GetTagItem(ActivityTagKeys.PlacementFilterType));
+                Assert.Equal(TestGrainType.ToString(), firstSpan.GetTagItem(ActivityTagKeys.GrainType));
+                Assert.Equal(parent.SpanId, firstSpan.ParentSpanId);
+                Assert.Empty(stoppedSpans);
+                Assert.Same(parent, Activity.Current);
+                if (cancel)
+                {
+                    cts.Cancel();
+                    var ex = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(TestContext.Current.CancellationToken));
+                    Assert.Equal(cts.Token, ex.CancellationToken);
+                    Assert.Single(stoppedSpans);
+                    Assert.Equal(0, fixture.SecondFilterDirector.CallCount);
+                }
+                else
+                {
+                    completion.SetResult([fixture.Target.LocalSilo]);
+                    await pending.WaitAsync(TestContext.Current.CancellationToken);
+                    Assert.Equal(2, startedSpans.Count);
+                    Assert.Equal(2, stoppedSpans.Count);
+                    var secondSpan = startedSpans.Last();
+                    Assert.Same(secondSpan, secondCallbackActivity);
+                    Assert.Equal(nameof(SecondTestPlacementFilterStrategy), secondSpan.GetTagItem(ActivityTagKeys.PlacementFilterType));
+                    Assert.All(startedSpans, span => Assert.Equal(parent.SpanId, span.ParentSpanId));
+                }
+
+                Assert.Same(parent, Activity.Current);
+            }
+            finally
+            {
+                completion.TrySetResult([fixture.Target.LocalSilo]);
+            }
         }
 
         private static Message CreateMessage(string key) => new()

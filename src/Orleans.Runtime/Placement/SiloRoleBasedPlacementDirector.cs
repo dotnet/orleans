@@ -17,9 +17,9 @@ namespace Orleans.Runtime.Placement
         public virtual async Task<SiloAddress> OnAddActivation(
             PlacementStrategy strategy, PlacementTarget target, IPlacementContext context)
         {
+            var candidates = await context.GetCompatibleSilosAsync(target).ConfigureAwait(false);
             var siloRole = target.GrainIdentity.Key.ToString();
             var snapshot = membershipManager.CurrentSnapshot;
-            var candidates = await context.GetCompatibleSilosAsync(target);
 
             var compatibleSilos = snapshot.Entries
                 .Where(s => s.Value.Status == SiloStatus.Active && s.Value.RoleName == siloRole)
