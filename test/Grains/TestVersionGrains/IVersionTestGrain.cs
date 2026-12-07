@@ -14,16 +14,14 @@ namespace TestVersionGrainInterfaces
 
         Task<int> ProxyGetVersion(IVersionUpgradeTestGrain other);
 
-        Task<int> ProxyCallVersion2MethodAfterBarrier(IVersionUpgradeTestGrain other, IVersionUpgradeTestObserver observer);
+        Task<int> ProxyCallVersion2Method(IVersionUpgradeTestGrain other);
 
-        Task<int> ProxyCallCancellableVersion2MethodAfterBarrier(
+        Task<int> ProxyCallCancellableVersion2Method(
             IVersionUpgradeTestGrain other,
-            IVersionUpgradeTestObserver observer,
             CancellationToken cancellationToken);
 
-        Task ProxyCallVersion2OneWayMethodAfterBarrier(
+        Task ProxyCallVersion2OneWayMethod(
             IVersionUpgradeTestGrain other,
-            IVersionUpgradeTestObserver barrier,
             IVersionUpgradeTestObserver deliveryObserver);
 
         Task WaitForRelease(IVersionUpgradeTestObserver observer);

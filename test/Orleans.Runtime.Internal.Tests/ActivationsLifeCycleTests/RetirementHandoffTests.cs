@@ -1624,7 +1624,8 @@ public sealed class RetirementHandoffTests
     [Fact]
     public async Task CancellingQueuedSerializedRequest_ReleasesItsBuffer()
     {
-        await using var cluster = await DeployAsync();
+        await using var cluster = await DeployAsync(builder => builder.ConfigureSilo((_, silo) =>
+            silo.Configure<GrainVersioningOptions>(options => options.DefaultCompatibilityStrategy = nameof(StrictVersionCompatible))));
         var caller = cluster.Silos[0];
         var target = cluster.Silos[1];
         var grainFactory = caller.ServiceProvider.GetRequiredService<IGrainFactory>();
@@ -1637,27 +1638,18 @@ public sealed class RetirementHandoffTests
         {
             await state.BlockEntered.Task.WaitAsync(Timeout, Cancellation);
             var activation = Assert.IsType<ActivationData>(FindActivation(target, grain.GetGrainId()));
-            using var buffer = new ArcBufferWriter();
-            buffer.Write(new byte[20_000]);
-            var body = target.ServiceProvider.GetRequiredService<MessageHandlerShared>().GetReceiveMessageHandler();
-            body.Initialize(default, buffer.ConsumeSlice(buffer.Length));
-            var sender = GrainId.Create("test", "caller");
-            var request = new Message
-            {
-                Direction = Message.Directions.Request,
-                TargetGrain = grain.GetGrainId(),
-                SendingGrain = sender,
-                SendingSilo = caller.SiloAddress,
-                Id = new(123456),
-            };
-            request.SetMessageReadRequest(body);
-            var page = body.Body.First!;
+            var request = CreateIncompatibleReceivedRequest(cluster, target, grain.GetGrainId(), id: 123456);
+            var page = Assert.IsType<MessageReadRequest>(request._bodyObject).Body.First!;
             var version = page.Version;
             activation.ReceiveMessage(request);
-            await WaitUntilAsync(() => activation.WaitingCount == 1);
+
+            // Force ProcessPendingRequests to scan past the undecoded incompatible request.
+            await grain.GetLocationInterleaved().AsTask().WaitAsync(Timeout, Cancellation);
+            Assert.Equal(1, activation.WaitingCount);
+            Assert.IsType<MessageReadRequest>(request._bodyObject);
 
             await ((IGrainCallCancellationExtension)activation)
-                .CancelRequestAsync(sender, request.Id, CancellationToken.None).AsTask().WaitAsync(Timeout, Cancellation);
+                .CancelRequestAsync(request.SendingGrain, request.Id, CancellationToken.None).AsTask().WaitAsync(Timeout, Cancellation);
 
             Assert.Equal(0, activation.WaitingCount);
             Assert.Null(request._bodyObject);
@@ -1673,12 +1665,8 @@ public sealed class RetirementHandoffTests
     [Fact]
     public async Task IncompatibleQueuedRequest_StillDetectsStuckActivation()
     {
-        var maxRequestProcessingTime = TimeSpan.FromSeconds(1);
-        await using var cluster = await DeployAsync(builder => builder.ConfigureSilo((_, silo) =>
-        {
-            silo.Configure<SiloMessagingOptions>(options => options.MaxRequestProcessingTime = maxRequestProcessingTime);
-            silo.Configure<GrainVersioningOptions>(options => options.DefaultCompatibilityStrategy = nameof(StrictVersionCompatible));
-        }));
+        var maxRequestProcessingTime = TimeSpan.FromMilliseconds(50);
+        await using var cluster = await DeployStrictVersionClusterAsync(maxRequestProcessingTime);
         var caller = cluster.Silos[0];
         var target = cluster.Silos[1];
         var grainFactory = caller.ServiceProvider.GetRequiredService<IGrainFactory>();
@@ -1691,21 +1679,20 @@ public sealed class RetirementHandoffTests
         {
             await state.BlockEntered.Task.WaitAsync(Timeout, Cancellation);
             var activation = Assert.IsType<ActivationData>(FindActivation(target, grain.GetGrainId()));
-            await Task.Delay(maxRequestProcessingTime * 2, Cancellation);
-            var interfaceType = target.ServiceProvider.GetRequiredService<GrainInterfaceTypeResolver>()
-                .GetGrainInterfaceType(typeof(IRetirementHandoffGrain));
-            var request = new Message
-            {
-                Direction = Message.Directions.Request,
-                TargetGrain = grain.GetGrainId(),
-                SendingGrain = GrainId.Create("test", "caller"),
-                SendingSilo = caller.SiloAddress,
-                Id = new(123457),
-                InterfaceType = interfaceType,
-                InterfaceVersion = ushort.MaxValue,
-            };
+            await Task.Delay(maxRequestProcessingTime * 3, Cancellation);
+
+            using var events = new DiagnosticEventCollector([GrainLifecycleEvents.ListenerName]);
+            var deactivating = events.WaitForEventAsync(
+                nameof(GrainLifecycleEvents.Deactivating),
+                e => e.Payload is GrainLifecycleEvents.Deactivating d && ReferenceEquals(d.GrainContext, activation),
+                Timeout,
+                Cancellation);
+
+            var request = CreateIncompatibleReceivedRequest(cluster, target, grain.GetGrainId(), id: 123457);
             activation.ReceiveMessage(request);
 
+            var reason = Assert.IsType<GrainLifecycleEvents.Deactivating>((await deactivating).Payload).Reason;
+            Assert.Equal(DeactivationReasonCode.ActivationUnresponsive, reason.ReasonCode);
             await WaitUntilAsync(() => FindActivation(target, grain.GetGrainId()) is null);
             Assert.Equal(ActivationState.Deactivating, activation.State);
             Assert.True(activation.IsCurrentlyExecuting);
@@ -1717,59 +1704,243 @@ public sealed class RetirementHandoffTests
         }
     }
 
-    [Theory]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    public async Task IncompatibleInterleavableRequest_DoesNotAbandonRunningActivation(bool reentrant, bool alwaysInterleave)
+    [Fact]
+    public async Task IncompatibleQueuedRequest_AfterOverlappingReadOnlyCompletes_StillDetectsStuckActivation()
     {
-        var maxRequestProcessingTime = TimeSpan.FromSeconds(1);
-        await using var cluster = await DeployAsync(builder => builder.ConfigureSilo((_, silo) =>
-        {
-            silo.Configure<SiloMessagingOptions>(options => options.MaxRequestProcessingTime = maxRequestProcessingTime);
-            silo.Configure<GrainVersioningOptions>(options => options.DefaultCompatibilityStrategy = nameof(StrictVersionCompatible));
-        }));
+        var maxRequestProcessingTime = TimeSpan.FromMilliseconds(50);
+        await using var cluster = await DeployStrictVersionClusterAsync(maxRequestProcessingTime);
         var caller = cluster.Silos[0];
         var target = cluster.Silos[1];
         var grainFactory = caller.ServiceProvider.GetRequiredService<IGrainFactory>();
         var key = Guid.NewGuid();
         var state = RetirementHandoffState.Create(key);
-        var grainClass = reentrant ? typeof(ReentrantRetirementHandoffGrain) : typeof(RetirementHandoffGrain);
-        var grain = grainFactory.GetGrain<IRetirementHandoffGrain>(key, grainClass.FullName);
+        var grain = grainFactory.GetGrain<IRetirementHandoffGrain>(key, typeof(RetirementHandoffGrain).FullName);
         await PlaceOnAsync(target, () => grain.GetLocation());
-        var running = grain.Block().AsTask();
+
+        // Start two overlapping [ReadOnly] requests; the first populates _blockingRequest,
+        // and completing it clears _blockingRequest while the second remains running and stuck.
+        var readOnly0 = grain.BlockReadOnly(0).AsTask();
+        var readOnly1 = grain.BlockReadOnly(1).AsTask();
         try
         {
-            await state.BlockEntered.Task.WaitAsync(Timeout, Cancellation);
+            await state.ReadOnlyEntered[0].Task.WaitAsync(Timeout, Cancellation);
+            await state.ReadOnlyEntered[1].Task.WaitAsync(Timeout, Cancellation);
             var activation = Assert.IsType<ActivationData>(FindActivation(target, grain.GetGrainId()));
-            await Task.Delay(maxRequestProcessingTime * 2, Cancellation);
-            var interfaceType = target.ServiceProvider.GetRequiredService<GrainInterfaceTypeResolver>()
-                .GetGrainInterfaceType(typeof(IRetirementHandoffGrain));
-            var sender = GrainId.Create("test", "caller");
-            var request = new Message
-            {
-                Direction = Message.Directions.Request,
-                TargetGrain = grain.GetGrainId(),
-                SendingGrain = sender,
-                SendingSilo = caller.SiloAddress,
-                Id = new(123458),
-                InterfaceType = interfaceType,
-                InterfaceVersion = ushort.MaxValue,
-                IsAlwaysInterleave = alwaysInterleave,
-            };
+
+            state.ReleaseReadOnly[0].TrySetResult();
+            await readOnly0.WaitAsync(Timeout, Cancellation);
+
+            await Task.Delay(maxRequestProcessingTime * 3, Cancellation);
+
+            using var events = new DiagnosticEventCollector([GrainLifecycleEvents.ListenerName]);
+            var deactivating = events.WaitForEventAsync(
+                nameof(GrainLifecycleEvents.Deactivating),
+                e => e.Payload is GrainLifecycleEvents.Deactivating d && ReferenceEquals(d.GrainContext, activation),
+                Timeout,
+                Cancellation);
+
+            var request = CreateIncompatibleReceivedRequest(cluster, target, grain.GetGrainId(), id: 123458);
+            activation.ReceiveMessage(request);
+
+            var reason = Assert.IsType<GrainLifecycleEvents.Deactivating>((await deactivating).Payload).Reason;
+            Assert.Equal(DeactivationReasonCode.ActivationUnresponsive, reason.ReasonCode);
+            await WaitUntilAsync(() => FindActivation(target, grain.GetGrainId()) is null);
+            Assert.Equal(ActivationState.Deactivating, activation.State);
+            Assert.True(activation.IsCurrentlyExecuting);
+        }
+        finally
+        {
+            state.ReleaseReadOnly[0].TrySetResult();
+            state.ReleaseReadOnly[1].TrySetResult();
+            await Task.WhenAll(readOnly0, readOnly1).WaitAsync(Timeout, Cancellation);
+        }
+    }
+
+    [Theory]
+    [InlineData(typeof(ReentrantRetirementHandoffGrain), false, false)]
+    [InlineData(typeof(MayInterleaveRetirementHandoffGrain), false, false)]
+    [InlineData(typeof(RetirementHandoffGrain), true, false)]
+    [InlineData(typeof(RetirementHandoffGrain), false, true)]
+    public async Task IncompatibleInterleavableRequest_DoesNotAbandonRunningActivation(
+        Type grainClass,
+        bool alwaysInterleave,
+        bool readOnly)
+    {
+        var maxRequestProcessingTime = TimeSpan.FromMilliseconds(50);
+        await using var cluster = await DeployStrictVersionClusterAsync(maxRequestProcessingTime);
+        var caller = cluster.Silos[0];
+        var target = cluster.Silos[1];
+        var grainFactory = caller.ServiceProvider.GetRequiredService<IGrainFactory>();
+        var key = Guid.NewGuid();
+        var state = RetirementHandoffState.Create(key);
+        var grain = grainFactory.GetGrain<IRetirementHandoffGrain>(key, grainClass.FullName);
+        await PlaceOnAsync(target, () => grain.GetLocation());
+        var running = readOnly ? grain.BlockReadOnly(0).AsTask() : grain.Block().AsTask();
+        ActivationData? activation = null;
+        Message? request = null;
+        try
+        {
+            await (readOnly ? state.ReadOnlyEntered[0].Task : state.BlockEntered.Task).WaitAsync(Timeout, Cancellation);
+            activation = Assert.IsType<ActivationData>(FindActivation(target, grain.GetGrainId()));
+            await Task.Delay(maxRequestProcessingTime * 3, Cancellation);
+
+            request = CreateIncompatibleReceivedRequest(
+                cluster,
+                target,
+                grain.GetGrainId(),
+                id: 123459,
+                isAlwaysInterleave: alwaysInterleave,
+                isReadOnly: readOnly);
             activation.ReceiveMessage(request);
 
             await grain.GetLocationInterleaved().AsTask().WaitAsync(Timeout, Cancellation);
             Assert.Same(activation, FindActivation(target, grain.GetGrainId()));
             Assert.Equal(ActivationState.Valid, activation.State);
             Assert.Equal(1, activation.WaitingCount);
-            await ((IGrainCallCancellationExtension)activation)
-                .CancelRequestAsync(sender, request.Id, CancellationToken.None).AsTask().WaitAsync(Timeout, Cancellation);
+            Assert.IsType<MessageReadRequest>(request._bodyObject);
+            if (grainClass == typeof(MayInterleaveRetirementHandoffGrain))
+            {
+                Assert.Equal(0, Volatile.Read(ref state.MayInterleaveInvocations));
+            }
+        }
+        finally
+        {
+            if (activation is not null && request is not null)
+            {
+                await ((IGrainCallCancellationExtension)activation)
+                    .CancelRequestAsync(request.SendingGrain, request.Id, CancellationToken.None).AsTask().WaitAsync(Timeout, Cancellation);
+            }
+
+            state.ReleaseBlock.TrySetResult();
+            state.ReleaseReadOnly[0].TrySetResult();
+            await running.WaitAsync(Timeout, Cancellation);
+        }
+    }
+
+    [Fact]
+    public async Task IncompatibleQueuedRequest_PreservesOrderOfEarlierQueuedRequest()
+    {
+        await using var cluster = await DeployStrictVersionClusterAsync(TimeSpan.FromMinutes(2));
+        var caller = cluster.Silos[0];
+        var target = cluster.Silos[1];
+        var grainFactory = caller.ServiceProvider.GetRequiredService<IGrainFactory>();
+        var key = Guid.NewGuid();
+        var state = RetirementHandoffState.Create(key);
+        var grain = grainFactory.GetGrain<IRetirementHandoffGrain>(key, typeof(RetirementHandoffGrain).FullName);
+        await PlaceOnAsync(target, () => grain.GetLocation());
+        var running = grain.Block().AsTask();
+        Task? earlier = null;
+        try
+        {
+            await state.BlockEntered.Task.WaitAsync(Timeout, Cancellation);
+            var activation = Assert.IsType<ActivationData>(FindActivation(target, grain.GetGrainId()));
+
+            earlier = grain.Record("earlier").AsTask();
+            await WaitUntilAsync(() => activation.WaitingCount == 1);
+
+            var incompatible = CreateIncompatibleReceivedRequest(cluster, target, grain.GetGrainId(), id: 123460);
+            activation.ReceiveMessage(incompatible);
+            await grain.GetLocationInterleaved().AsTask().WaitAsync(Timeout, Cancellation);
+            Assert.Equal(2, activation.WaitingCount);
+            Assert.IsType<MessageReadRequest>(incompatible._bodyObject);
+
+            using var events = new DiagnosticEventCollector([GrainLifecycleEvents.ListenerName]);
+            var deactivating = events.WaitForEventAsync(
+                nameof(GrainLifecycleEvents.Deactivating),
+                e => e.Payload is GrainLifecycleEvents.Deactivating d && ReferenceEquals(d.GrainContext, activation),
+                Timeout,
+                Cancellation);
+
+            state.ReleaseBlock.TrySetResult();
+            await running.WaitAsync(Timeout, Cancellation);
+            await earlier.WaitAsync(Timeout, Cancellation);
+
+            var reason = Assert.IsType<GrainLifecycleEvents.Deactivating>((await deactivating).Payload).Reason;
+            Assert.Equal(DeactivationReasonCode.IncompatibleRequest, reason.ReasonCode);
+            Assert.Equal(["earlier"], state.Calls.ToArray());
         }
         finally
         {
             state.ReleaseBlock.TrySetResult();
             await running.WaitAsync(Timeout, Cancellation);
+            if (earlier is not null)
+            {
+                await earlier.WaitAsync(Timeout, Cancellation);
+            }
         }
+    }
+
+    [Fact]
+    public async Task CancellingQueuedIncompatibleRequest_KeepsActivationValidForLaterRequest()
+    {
+        await using var cluster = await DeployStrictVersionClusterAsync(TimeSpan.FromMinutes(2));
+        var caller = cluster.Silos[0];
+        var target = cluster.Silos[1];
+        var grainFactory = caller.ServiceProvider.GetRequiredService<IGrainFactory>();
+        var key = Guid.NewGuid();
+        var state = RetirementHandoffState.Create(key);
+        var grain = grainFactory.GetGrain<IRetirementHandoffGrain>(key, typeof(RetirementHandoffGrain).FullName);
+        await PlaceOnAsync(target, () => grain.GetLocation());
+        var running = grain.Block().AsTask();
+        Task? later = null;
+        try
+        {
+            await state.BlockEntered.Task.WaitAsync(Timeout, Cancellation);
+            var activation = Assert.IsType<ActivationData>(FindActivation(target, grain.GetGrainId()));
+
+            var incompatible = CreateIncompatibleReceivedRequest(cluster, target, grain.GetGrainId(), id: 123461);
+            activation.ReceiveMessage(incompatible);
+            await WaitUntilAsync(() => activation.WaitingCount == 1);
+
+            later = grain.Record("after-cancel").AsTask();
+            await WaitUntilAsync(() => activation.WaitingCount == 2);
+            await grain.GetLocationInterleaved().AsTask().WaitAsync(Timeout, Cancellation);
+
+            await ((IGrainCallCancellationExtension)activation)
+                .CancelRequestAsync(incompatible.SendingGrain, incompatible.Id, CancellationToken.None).AsTask().WaitAsync(Timeout, Cancellation);
+            Assert.Equal(1, activation.WaitingCount);
+
+            state.ReleaseBlock.TrySetResult();
+            await running.WaitAsync(Timeout, Cancellation);
+            await later.WaitAsync(Timeout, Cancellation);
+
+            Assert.Same(activation, FindActivation(target, grain.GetGrainId()));
+            Assert.Equal(ActivationState.Valid, activation.State);
+            Assert.Equal(["after-cancel"], state.Calls.ToArray());
+        }
+        finally
+        {
+            state.ReleaseBlock.TrySetResult();
+            await running.WaitAsync(Timeout, Cancellation);
+            if (later is not null)
+            {
+                await later.WaitAsync(Timeout, Cancellation);
+            }
+        }
+    }
+
+    private Task<InProcessTestCluster> DeployStrictVersionClusterAsync(TimeSpan maxRequestProcessingTime)
+        => DeployAsync(builder => builder.ConfigureSilo((_, silo) =>
+        {
+            silo.Configure<SiloMessagingOptions>(options => options.MaxRequestProcessingTime = maxRequestProcessingTime);
+            silo.Configure<GrainVersioningOptions>(options => options.DefaultCompatibilityStrategy = nameof(StrictVersionCompatible));
+        }));
+
+    private static Message CreateIncompatibleReceivedRequest(
+        InProcessTestCluster cluster,
+        InProcessSiloHandle target,
+        GrainId grainId,
+        long id,
+        bool isAlwaysInterleave = false,
+        bool isReadOnly = false)
+    {
+        var request = CreateReceivedRequest(cluster, target, grainId, id, bodyLength: 20_000);
+        request.InterfaceType = target.ServiceProvider.GetRequiredService<GrainInterfaceTypeResolver>()
+            .GetGrainInterfaceType(typeof(IRetirementHandoffGrain));
+        request.InterfaceVersion = ushort.MaxValue;
+        request.IsAlwaysInterleave = isAlwaysInterleave;
+        request.IsReadOnly = isReadOnly;
+        return request;
     }
 
     [Fact]
@@ -2891,6 +3062,9 @@ public interface IRetirementHandoffGrain : IGrainWithGuidKey
 
     ValueTask Block();
 
+    [ReadOnly]
+    ValueTask BlockReadOnly(int index);
+
     ValueTask<SiloAddress> HoldThenGetLocation();
 
     ValueTask HoldUntilCanceled(CancellationToken cancellationToken);
@@ -3107,6 +3281,17 @@ public sealed class RetirementHandoffCallerGrain : Grain, IRetirementHandoffCall
 [PreferLocalPlacement]
 public sealed class ReentrantRetirementHandoffGrain : RetirementHandoffGrain;
 
+[MayInterleave(nameof(MayInterleave))]
+[PreferLocalPlacement]
+public sealed class MayInterleaveRetirementHandoffGrain : RetirementHandoffGrain
+{
+    public bool MayInterleave(Orleans.Serialization.Invocation.IInvokable request)
+    {
+        Interlocked.Increment(ref RetirementHandoffState.Get(this.GetPrimaryKey()).MayInterleaveInvocations);
+        return false;
+    }
+}
+
 [PreferLocalPlacement]
 public class RetirementHandoffGrain : Grain, IRetirementHandoffGrain
 {
@@ -3149,6 +3334,12 @@ public class RetirementHandoffGrain : Grain, IRetirementHandoffGrain
     {
         State.BlockEntered.TrySetResult();
         await State.ReleaseBlock.Task;
+    }
+
+    public async ValueTask BlockReadOnly(int index)
+    {
+        State.ReadOnlyEntered[index].TrySetResult();
+        await State.ReleaseReadOnly[index].Task;
     }
 
     public async ValueTask<SiloAddress> HoldThenGetLocation()
@@ -3213,6 +3404,9 @@ public sealed class RetirementHandoffState
 
     public TaskCompletionSource BlockEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public TaskCompletionSource ReleaseBlock { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource[] ReadOnlyEntered { get; } = [new(TaskCreationOptions.RunContinuationsAsynchronously), new(TaskCreationOptions.RunContinuationsAsynchronously)];
+    public TaskCompletionSource[] ReleaseReadOnly { get; } = [new(TaskCreationOptions.RunContinuationsAsynchronously), new(TaskCreationOptions.RunContinuationsAsynchronously)];
+    public int MayInterleaveInvocations;
     public TaskCompletionSource<SiloAddress> HoldEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public TaskCompletionSource ReleaseHold { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public TaskCompletionSource HoldCanceled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);

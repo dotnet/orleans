@@ -1,5 +1,3 @@
-using Microsoft.Extensions.DependencyInjection;
-using Orleans.Metadata;
 using Orleans.Versions.Compatibility;
 using Orleans.Versions.Selector;
 using TestVersionGrainInterfaces;
@@ -99,49 +97,49 @@ namespace Tester.HeterogeneousSilosTests.UpgradeTests
     [TestSuite("SlowBVT")]
     [TestProvider("None")]
     [TestArea("Runtime")]
-    [TestArea("Versioning")]
+    [TestCategory("Versioning"), TestCategory("ExcludeXAML"), TestCategory("SlowBVT")]
     public class IncompatibleRequestUpgradeTests : UpgradeTestsBase
     {
+        private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(30);
+
         protected override Type VersionSelectorStrategy => typeof(LatestVersion);
         protected override Type CompatibilityStrategy => typeof(BackwardCompatible);
         protected override bool WaitForCancellationAcknowledgement => true;
 
-        [Fact]
-        public async Task IncompatibleOldSiloForwardsVersion2Request()
+        private async Task<(IVersionUpgradeTestGrain Target, IVersionUpgradeTestGrain Caller)> StartV1AndV2Async(Type? targetGrainClass = null)
         {
             await StartSiloV1();
 
-            var target = Client.GetGrain<IVersionUpgradeTestGrain>(0);
+            var target = targetGrainClass is null
+                ? Client.GetGrain<IVersionUpgradeTestGrain>(0)
+                : Client.GetGrain<IVersionUpgradeTestGrain>(0, targetGrainClass.FullName);
             Assert.Equal(1, await target.GetVersion());
 
             await StartSiloV2();
 
             var caller = Client.GetGrain<IVersionUpgradeTestGrain>(1);
             Assert.Equal(2, await caller.GetVersion());
+            return (target, caller);
+        }
 
-            var resolver = Client.ServiceProvider.GetRequiredService<GrainInterfaceTypeResolver>();
-            var interfaceType = resolver.GetGrainInterfaceType(typeof(IVersionUpgradeTestGrain));
-
-            var barrier = new UpgradeBarrier();
-            var observer = Client.CreateObjectReference<IVersionUpgradeTestObserver>(barrier);
-            try
+        private static async Task WaitForWaitingRequestAsync(IVersionUpgradeTestGrain target, CancellationToken cancellationToken)
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TestTimeout);
+            while (await target.GetWaitingCount() == 0)
             {
-                var call = caller.ProxyCallVersion2MethodAfterBarrier(target, observer);
-                await barrier.Entered.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
-
-                await ManagementGrain.SetCompatibilityStrategy(
-                    interfaceType,
-                    StrictVersionCompatible.Singleton,
-                    TestContext.Current.CancellationToken);
-                barrier.Release();
-
-                Assert.Equal(2, await call);
+                await Task.Delay(50, timeout.Token);
             }
-            finally
-            {
-                barrier.Release();
-                Client.DeleteObjectReference<IVersionUpgradeTestObserver>(observer);
-            }
+        }
+
+        [Fact]
+        public async Task IncompatibleOldSiloForwardsVersion2Request()
+        {
+            var ct = TestContext.Current.CancellationToken;
+            var (target, caller) = await StartV1AndV2Async(typeof(MayInterleaveVersionUpgradeTestGrain));
+
+            Assert.Equal(2, await caller.ProxyCallVersion2Method(target).WaitAsync(TestTimeout, ct));
+            Assert.Equal(2, await target.GetVersion().WaitAsync(TestTimeout, ct));
         }
 
         /// <summary>
@@ -152,171 +150,102 @@ namespace Tester.HeterogeneousSilosTests.UpgradeTests
         [Fact]
         public async Task IncompatibleRequestQueuedOnBusyOldActivationAcknowledgesCancellation()
         {
-            await StartSiloV1();
+            var ct = TestContext.Current.CancellationToken;
+            var (target, caller) = await StartV1AndV2Async(typeof(MayInterleaveVersionUpgradeTestGrain));
 
-            var target = Client.GetGrain<IVersionUpgradeTestGrain>(0);
-            Assert.Equal(1, await target.GetVersion());
-
-            await StartSiloV2();
-
-            var caller = Client.GetGrain<IVersionUpgradeTestGrain>(1);
-            Assert.Equal(2, await caller.GetVersion());
-
-            var targetBarrier = new UpgradeBarrier();
-            var targetObserver = Client.CreateObjectReference<IVersionUpgradeTestObserver>(targetBarrier);
-            var callerBarrier = new UpgradeBarrier();
-            var callerObserver = Client.CreateObjectReference<IVersionUpgradeTestObserver>(callerBarrier);
+            using var targetBarrier = new UpgradeBarrier(Client);
             using var cancellation = new CancellationTokenSource();
-            try
-            {
-                var blockingCall = target.WaitForRelease(targetObserver);
-                await targetBarrier.Entered.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            var blockingCall = target.WaitForRelease(targetBarrier.Observer);
+            await targetBarrier.Entered.WaitAsync(TestTimeout, ct);
 
-                var call = caller.ProxyCallCancellableVersion2MethodAfterBarrier(target, callerObserver, cancellation.Token);
-                await callerBarrier.Entered.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            var call = caller.ProxyCallCancellableVersion2Method(target, cancellation.Token);
+            await WaitForWaitingRequestAsync(target, ct);
 
-                cancellation.Cancel();
-                callerBarrier.Release();
+            cancellation.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call.WaitAsync(TestTimeout, ct));
+            Assert.Equal(0, await target.GetWaitingCount().WaitAsync(TestTimeout, ct));
 
-                await Assert.ThrowsAnyAsync<OperationCanceledException>(
-                    () => call.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
-
-                targetBarrier.Release();
-                await blockingCall.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
-            }
-            finally
-            {
-                callerBarrier.Release();
-                targetBarrier.Release();
-                Client.DeleteObjectReference<IVersionUpgradeTestObserver>(callerObserver);
-                Client.DeleteObjectReference<IVersionUpgradeTestObserver>(targetObserver);
-            }
+            targetBarrier.Release();
+            await blockingCall.WaitAsync(TestTimeout, ct);
+            Assert.Equal(1, await target.GetVersion().WaitAsync(TestTimeout, ct));
         }
 
         [Theory]
-        [InlineData(false, false)]
-        [InlineData(false, true)]
-        [InlineData(true, false)]
-        [InlineData(true, true)]
-        public async Task IncompatibleRequestQueuedOnBusyOldActivationIsForwarded(bool reentrant, bool oneWay)
+        [InlineData(typeof(VersionUpgradeTestGrain), false)]
+        [InlineData(typeof(VersionUpgradeTestGrain), true)]
+        [InlineData(typeof(MayInterleaveVersionUpgradeTestGrain), false)]
+        [InlineData(typeof(MayInterleaveVersionUpgradeTestGrain), true)]
+        [InlineData(typeof(ReentrantVersionUpgradeTestGrain), false)]
+        [InlineData(typeof(ReentrantVersionUpgradeTestGrain), true)]
+        public async Task IncompatibleRequestQueuedOnBusyOldActivationIsForwarded(Type grainClass, bool oneWay)
         {
-            await StartSiloV1();
-            var grainClass = reentrant ? typeof(ReentrantVersionUpgradeTestGrain) : typeof(VersionUpgradeTestGrain);
-            var target = Client.GetGrain<IVersionUpgradeTestGrain>(0, grainClass.FullName);
-            Assert.Equal(1, await target.GetVersion());
-            await StartSiloV2();
-            var caller = Client.GetGrain<IVersionUpgradeTestGrain>(1);
-            Assert.Equal(2, await caller.GetVersion());
+            var ct = TestContext.Current.CancellationToken;
+            var (target, caller) = await StartV1AndV2Async(grainClass);
 
-            var resolver = Client.ServiceProvider.GetRequiredService<GrainInterfaceTypeResolver>();
-            var interfaceType = resolver.GetGrainInterfaceType(typeof(IVersionUpgradeTestGrain));
-            var targetBarrier = new UpgradeBarrier();
-            var callerBarrier = new UpgradeBarrier();
-            var deliveryBarrier = new UpgradeBarrier();
-            var targetObserver = Client.CreateObjectReference<IVersionUpgradeTestObserver>(targetBarrier);
-            var callerObserver = Client.CreateObjectReference<IVersionUpgradeTestObserver>(callerBarrier);
-            var deliveryObserver = Client.CreateObjectReference<IVersionUpgradeTestObserver>(deliveryBarrier);
-            try
+            using var targetBarrier = new UpgradeBarrier(Client);
+            using var deliveryBarrier = new UpgradeBarrier(Client);
+            var blockingCall = target.WaitForRelease(targetBarrier.Observer);
+            await targetBarrier.Entered.WaitAsync(TestTimeout, ct);
+
+            if (grainClass == typeof(ReentrantVersionUpgradeTestGrain))
             {
-                var blockingCall = target.WaitForRelease(targetObserver);
-                await targetBarrier.Entered.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
-                if (reentrant)
-                {
-                    Assert.Equal(1, await target.GetVersion().WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
-                }
-
-                Task<int>? call = null;
-                if (oneWay)
-                {
-                    var oneWayCall = caller.ProxyCallVersion2OneWayMethodAfterBarrier(target, callerObserver, deliveryObserver);
-                    await callerBarrier.Entered.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
-                    callerBarrier.Release();
-                    await oneWayCall.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
-                }
-                else
-                {
-                    call = caller.ProxyCallCancellableVersion2MethodAfterBarrier(target, callerObserver, CancellationToken.None);
-                    await callerBarrier.Entered.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
-                }
-
-                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-                timeout.CancelAfter(TimeSpan.FromSeconds(30));
-                while (await target.GetWaitingCount() == 0)
-                {
-                    await Task.Delay(50, timeout.Token);
-                }
-
-                await ManagementGrain.SetCompatibilityStrategy(interfaceType, StrictVersionCompatible.Singleton, timeout.Token);
-                targetBarrier.Release();
-                callerBarrier.Release();
-                await blockingCall.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
-                if (oneWay)
-                {
-                    await deliveryBarrier.Entered.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
-                }
-                else
-                {
-                    Assert.Equal(2, await call!.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
-                }
+                Assert.Equal(1, await target.GetVersion().WaitAsync(TestTimeout, ct));
             }
-            finally
+
+            Task<int>? call = null;
+            if (oneWay)
             {
-                targetBarrier.Release();
-                callerBarrier.Release();
+                await caller.ProxyCallVersion2OneWayMethod(target, deliveryBarrier.Observer).WaitAsync(TestTimeout, ct);
+            }
+            else
+            {
+                call = caller.ProxyCallVersion2Method(target);
+            }
+
+            await WaitForWaitingRequestAsync(target, ct);
+
+            targetBarrier.Release();
+            await blockingCall.WaitAsync(TestTimeout, ct);
+
+            if (oneWay)
+            {
+                await deliveryBarrier.Entered.WaitAsync(TestTimeout, ct);
                 deliveryBarrier.Release();
-                Client.DeleteObjectReference<IVersionUpgradeTestObserver>(targetObserver);
-                Client.DeleteObjectReference<IVersionUpgradeTestObserver>(callerObserver);
-                Client.DeleteObjectReference<IVersionUpgradeTestObserver>(deliveryObserver);
             }
+            else
+            {
+                Assert.Equal(2, await call!.WaitAsync(TestTimeout, ct));
+            }
+
+            Assert.Equal(2, await target.GetVersion().WaitAsync(TestTimeout, ct));
         }
 
         [Fact]
         public async Task IncompatibleOldSiloForwardsVersion2OneWayRequest()
         {
-            await StartSiloV1();
+            var ct = TestContext.Current.CancellationToken;
+            var (target, caller) = await StartV1AndV2Async(typeof(MayInterleaveVersionUpgradeTestGrain));
 
-            var target = Client.GetGrain<IVersionUpgradeTestGrain>(0);
-            Assert.Equal(1, await target.GetVersion());
-
-            await StartSiloV2();
-
-            var caller = Client.GetGrain<IVersionUpgradeTestGrain>(1);
-            Assert.Equal(2, await caller.GetVersion());
-
-            var resolver = Client.ServiceProvider.GetRequiredService<GrainInterfaceTypeResolver>();
-            var interfaceType = resolver.GetGrainInterfaceType(typeof(IVersionUpgradeTestGrain));
-
-            var callerBarrier = new UpgradeBarrier();
-            var callerObserver = Client.CreateObjectReference<IVersionUpgradeTestObserver>(callerBarrier);
-            var deliveryBarrier = new UpgradeBarrier();
-            var deliveryObserver = Client.CreateObjectReference<IVersionUpgradeTestObserver>(deliveryBarrier);
-            try
-            {
-                var call = caller.ProxyCallVersion2OneWayMethodAfterBarrier(target, callerObserver, deliveryObserver);
-                await callerBarrier.Entered.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
-
-                await ManagementGrain.SetCompatibilityStrategy(
-                    interfaceType,
-                    StrictVersionCompatible.Singleton,
-                    TestContext.Current.CancellationToken);
-                callerBarrier.Release();
-
-                await call.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
-                await deliveryBarrier.Entered.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
-            }
-            finally
-            {
-                callerBarrier.Release();
-                deliveryBarrier.Release();
-                Client.DeleteObjectReference<IVersionUpgradeTestObserver>(deliveryObserver);
-                Client.DeleteObjectReference<IVersionUpgradeTestObserver>(callerObserver);
-            }
+            using var deliveryBarrier = new UpgradeBarrier(Client);
+            await caller.ProxyCallVersion2OneWayMethod(target, deliveryBarrier.Observer).WaitAsync(TestTimeout, ct);
+            await deliveryBarrier.Entered.WaitAsync(TestTimeout, ct);
+            deliveryBarrier.Release();
+            Assert.Equal(2, await target.GetVersion().WaitAsync(TestTimeout, ct));
         }
 
-        private sealed class UpgradeBarrier : IVersionUpgradeTestObserver
+        private sealed class UpgradeBarrier : IVersionUpgradeTestObserver, IDisposable
         {
+            private readonly IClusterClient _client;
             private readonly TaskCompletionSource _entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
             private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            public UpgradeBarrier(IClusterClient client)
+            {
+                _client = client;
+                Observer = client.CreateObjectReference<IVersionUpgradeTestObserver>(this);
+            }
+
+            public IVersionUpgradeTestObserver Observer { get; }
 
             public Task Entered => _entered.Task;
 
@@ -327,6 +256,12 @@ namespace Tester.HeterogeneousSilosTests.UpgradeTests
             }
 
             public void Release() => _release.TrySetResult();
+
+            public void Dispose()
+            {
+                Release();
+                _client.DeleteObjectReference<IVersionUpgradeTestObserver>(Observer);
+            }
         }
     }
 

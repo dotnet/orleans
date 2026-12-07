@@ -7,7 +7,6 @@ using UnitTests.GrainInterfaces;
 
 namespace TestVersionGrains
 {
-    [MayInterleave(nameof(MayInterleave))]
     [RandomPlacement]
     public class VersionUpgradeTestGrain : Grain, IVersionUpgradeTestGrain
     {
@@ -40,27 +39,23 @@ namespace TestVersionGrains
             return otherVersion;
         }
 
-        public async Task<int> ProxyCallVersion2MethodAfterBarrier(IVersionUpgradeTestGrain other, IVersionUpgradeTestObserver observer)
+        public Task<int> ProxyCallVersion2Method(IVersionUpgradeTestGrain other)
         {
 #if VERSION_1
             throw new InvalidOperationException("Version 2 is required to call the version 2 method.");
 #else
-            await observer.WaitForRelease();
-            return await other.Version2Method(new Version2Request { Value = Version });
+            return other.Version2Method(new Version2Request { Value = Version });
 #endif
         }
 
-        public async Task<int> ProxyCallCancellableVersion2MethodAfterBarrier(
+        public Task<int> ProxyCallCancellableVersion2Method(
             IVersionUpgradeTestGrain other,
-            IVersionUpgradeTestObserver observer,
             CancellationToken cancellationToken)
         {
 #if VERSION_1
             throw new InvalidOperationException("Version 2 is required to call the version 2 method.");
 #else
-            var call = other.CancellableVersion2Method(new Version2Request { Value = Version }, cancellationToken);
-            await observer.WaitForRelease();
-            return await call;
+            return other.CancellableVersion2Method(new Version2Request { Value = Version }, cancellationToken);
 #endif
         }
 
@@ -73,16 +68,14 @@ namespace TestVersionGrains
             return Task.FromResult((int)property.GetValue(GrainContext)!);
         }
 
-        public async Task ProxyCallVersion2OneWayMethodAfterBarrier(
+        public Task ProxyCallVersion2OneWayMethod(
             IVersionUpgradeTestGrain other,
-            IVersionUpgradeTestObserver barrier,
             IVersionUpgradeTestObserver deliveryObserver)
         {
 #if VERSION_1
             throw new InvalidOperationException("Version 2 is required to call the version 2 method.");
 #else
-            await barrier.WaitForRelease();
-            await other.Version2OneWayMethod(deliveryObserver);
+            return other.Version2OneWayMethod(deliveryObserver);
 #endif
         }
 
@@ -94,8 +87,6 @@ namespace TestVersionGrains
 
         public Task Version2OneWayMethod(IVersionUpgradeTestObserver observer) => observer.WaitForRelease();
 #endif
-
-        public static bool MayInterleave(IInvokable request) => false;
 
         public async Task<bool> LongRunningTask(TimeSpan taskTime)
         {
@@ -114,6 +105,15 @@ namespace TestVersionGrains
             _logger.LogInformation("Deactivating version '{Version}'.", Version);
             return base.OnDeactivateAsync(reason, cancellationToken);
         }
+    }
+
+    // Attaches a GrainCanInterleave predicate so upgrade tests catch any regression that inspects
+    // request bodies before checking interface version compatibility.
+    [MayInterleave(nameof(MayInterleave))]
+    [RandomPlacement]
+    public class MayInterleaveVersionUpgradeTestGrain(ILogger<VersionUpgradeTestGrain> logger) : VersionUpgradeTestGrain(logger)
+    {
+        public static bool MayInterleave(IInvokable request) => false;
     }
 
     [Reentrant]
