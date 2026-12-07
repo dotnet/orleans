@@ -1,6 +1,7 @@
 ---
 title: "ORLEANS0029: Grain contract data types require serialization support"
 description: Enable strict compile-time checks for missing serialization support in grain request and response graphs.
+ms.date: 12/07/2026
 ms.topic: reference
 ---
 
@@ -49,7 +50,7 @@ Apply serializer annotations to data DTOs. Applying the attribute to a grain imp
 
 This rule checks statically declared data graphs. Values behind `object`, interface types, or open type parameters can introduce runtime subtypes which require their own serializers. Verify runtime codec registration, generated code from referenced projects, and concrete values using serialization round-trip tests.
 
-Finite recursive graphs are checked once per constructed type. The traversal is bounded to 64 levels and 1,024 distinct types per request or response to keep analysis responsive, including expanding generic models and converter chains. When a limit is reached, the warning explicitly identifies the incomplete analysis. Verify those graphs with serialization round-trip tests before suppressing the warning.
+Finite recursive graphs are checked once per constructed type. The traversal is bounded to 64 levels, 1,024 distinct types per request or response, and bounded constructed-type complexity (32 nesting levels and 256 type nodes) to keep analysis responsive, including expanding generic models and converter chains. When a limit is reached, the warning explicitly identifies the incomplete analysis. Verify those graphs with serialization round-trip tests before suppressing the warning.
 
 Runtime-registered generalized serializers, arbitrary dependency-injection factories, assembly-level implicit field-ID settings in referenced projects, and custom serializer registrations with arbitrary generic constraints cannot always be established statically. Keep the rule disabled or suppress a specific diagnostic when independently verified runtime configuration supplies that support. Use a serialization round-trip test to verify those paths.
 

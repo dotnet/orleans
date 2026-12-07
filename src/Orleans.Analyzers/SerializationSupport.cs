@@ -12,12 +12,20 @@ namespace Orleans.Analyzers;
 /// </summary>
 internal sealed class SerializationSupport
 {
+    private const int MaxTypeDepth = 32;
+    private const int MaxTypeNodes = 256;
+
     private readonly Compilation _compilation;
+    private readonly INamedTypeSymbol _generateSerializer;
     private readonly Dictionary<INamedTypeSymbol, List<Registration>> _registrations = new(SymbolEqualityComparer.Default);
     private readonly List<Registration> _parameterRegistrations = [];
     private readonly List<Registration> _arrayRegistrations = [];
 
-    private SerializationSupport(Compilation compilation) => _compilation = compilation;
+    private SerializationSupport(Compilation compilation, INamedTypeSymbol generateSerializer)
+    {
+        _compilation = compilation;
+        _generateSerializer = generateSerializer;
+    }
 
     internal enum Requirement
     {
@@ -26,9 +34,10 @@ internal sealed class SerializationSupport
         Value
     }
 
-    public static SerializationSupport Create(Compilation compilation, IAssemblySymbol annotations, CancellationToken cancellationToken)
+    public static SerializationSupport Create(Compilation compilation, INamedTypeSymbol generateSerializer, CancellationToken cancellationToken)
     {
-        var result = new SerializationSupport(compilation);
+        var result = new SerializationSupport(compilation, generateSerializer);
+        var annotations = generateSerializer.ContainingAssembly;
         var registerSerializer = compilation.GetTypeByMetadataName("Orleans.RegisterSerializerAttribute");
         var registerConverter = compilation.GetTypeByMetadataName("Orleans.RegisterConverterAttribute");
         var fieldCodec = compilation.GetTypeByMetadataName("Orleans.Serialization.Codecs.IFieldCodec`1");
@@ -52,9 +61,15 @@ internal sealed class SerializationSupport
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var current = pending.Pop();
+                if (current is INamedTypeSymbol container
+                    && container.DeclaredAccessibility is not (Accessibility.Public or Accessibility.Internal))
+                {
+                    continue;
+                }
+
                 foreach (var member in current.GetMembers().OfType<INamespaceOrTypeSymbol>()) pending.Push(member);
                 if (current is not INamedTypeSymbol type || type.IsAbstract
-                    || type.DeclaredAccessibility is not (Accessibility.Public or Accessibility.Internal)) continue;
+                    || type.TypeKind is not (TypeKind.Class or TypeKind.Struct)) continue;
                 var serializer = HasAttribute(type, registerSerializer);
                 var surrogateConverter = HasAttribute(type, registerConverter);
                 if (!serializer && !surrogateConverter) continue;
@@ -114,7 +129,7 @@ internal sealed class SerializationSupport
     }
 
     public bool TryGetSupport(ITypeSymbol type, Requirement requirement, out ImmutableArray<ITypeSymbol> inspectArguments,
-        out ITypeSymbol? surrogate, out bool ambiguous)
+        out ITypeSymbol? surrogate, out bool ambiguous, out bool exceededLimit)
     {
         var candidates = new List<SupportCandidate>();
         if (type is INamedTypeSymbol named)
@@ -129,7 +144,8 @@ internal sealed class SerializationSupport
             {
                 for (var baseType = named.BaseType; baseType is not null; baseType = baseType.BaseType)
                 {
-                    if (AddMatches(baseType, true))
+                    // A generated serializer on an intermediate base registers a non-derived field codec that stops fallback.
+                    if (AddMatches(baseType, true) || HasAttribute(baseType, _generateSerializer))
                     {
                         break;
                     }
@@ -156,18 +172,27 @@ internal sealed class SerializationSupport
                 .Min(static candidate => candidate.TargetSpecificity);
             var selected = candidates.First(candidate => candidate.Priority == best
                 && candidate.TargetSpecificity == bestSpecificity);
-            ambiguous = selected.Registration.Kind == RegistrationKind.Converter
-                && candidates.Any(candidate => candidate.Priority == best && candidate.TargetSpecificity == bestSpecificity
-                    && candidate.Registration.Kind == RegistrationKind.Converter
-                    && !SymbolEqualityComparer.Default.Equals(candidate.Surrogate, selected.Surrogate));
+            var equalPriorityConverters = selected.Registration.Kind == RegistrationKind.Converter
+                ? candidates.Where(candidate => candidate.Priority == best
+                    && candidate.TargetSpecificity == bestSpecificity
+                    && candidate.Registration.Kind == RegistrationKind.Converter).ToList()
+                : null;
+            exceededLimit = equalPriorityConverters is not null
+                ? equalPriorityConverters.Any(static candidate => candidate.SurrogateExceededLimit)
+                : selected.SurrogateExceededLimit;
+            ambiguous = !exceededLimit
+                && equalPriorityConverters is not null
+                && equalPriorityConverters.Any(candidate =>
+                    !SymbolEqualityComparer.Default.Equals(candidate.Surrogate, selected.Surrogate));
             inspectArguments = selected.InspectedArguments;
-            surrogate = ambiguous ? null : selected.Surrogate;
+            surrogate = ambiguous || exceededLimit ? null : selected.Surrogate;
             return true;
         }
 
         inspectArguments = ImmutableArray<ITypeSymbol>.Empty;
         surrogate = null;
         ambiguous = false;
+        exceededLimit = false;
         return false;
 
         bool AddMatches(INamedTypeSymbol candidateType, bool derivedType)
@@ -244,8 +269,9 @@ internal sealed class SerializationSupport
                 .Where(arguments.ContainsKey)
                 .Select(parameter => arguments[parameter])
                 .ToImmutableArray();
+            var surrogateExceededLimit = !TrySubstitute(registration.Surrogate, arguments, out var substitutedSurrogate);
             candidate = new(registration, Priority(registration.Kind, requirement, derivedType),
-                targetSpecificity, Substitute(registration.Surrogate, arguments), inspectedArguments);
+                targetSpecificity, substitutedSurrogate, surrogateExceededLimit, inspectedArguments);
             return true;
         }
     }
@@ -350,7 +376,9 @@ internal sealed class SerializationSupport
 
         if (pattern is IArrayTypeSymbol leftArray && type is IArrayTypeSymbol rightArray)
         {
-            return leftArray.Rank == rightArray.Rank && Matches(leftArray.ElementType, rightArray.ElementType, arguments);
+            return leftArray.Rank == rightArray.Rank
+                && leftArray.IsSZArray == rightArray.IsSZArray
+                && Matches(leftArray.ElementType, rightArray.ElementType, arguments);
         }
 
         if (pattern is not INamedTypeSymbol left || type is not INamedTypeSymbol right
@@ -370,27 +398,137 @@ internal sealed class SerializationSupport
         // Arbitrary substituted base/interface constraints require runtime registration knowledge. Be conservative.
         && parameter.ConstraintTypes.Length == 0
         && (!parameter.HasConstructorConstraint || argument.IsValueType
+            || argument is ITypeParameterSymbol { HasConstructorConstraint: true }
             || argument is INamedTypeSymbol { IsAbstract: false } named && named.InstanceConstructors.Any(static constructor =>
                 constructor.DeclaredAccessibility == Accessibility.Public && constructor.Parameters.Length == 0));
 
-    private ITypeSymbol? Substitute(ITypeSymbol? type, Dictionary<ITypeParameterSymbol, ITypeSymbol> arguments)
+    internal static bool ExceedsTypeComplexity(ITypeSymbol type)
     {
-        if (type is ITypeParameterSymbol parameter && arguments.TryGetValue(parameter, out var argument)) return argument;
+        var remainingNodes = MaxTypeNodes;
+        return !TryCountTypeComplexity(type, 0, ref remainingNodes);
+    }
+
+    private static bool TryCountTypeComplexity(ITypeSymbol type, int depth, ref int remainingNodes)
+    {
+        if (depth > MaxTypeDepth || --remainingNodes < 0)
+        {
+            return false;
+        }
+
         if (type is IArrayTypeSymbol array)
         {
-            return _compilation.CreateArrayTypeSymbol(Substitute(array.ElementType, arguments)!, array.Rank);
+            return TryCountTypeComplexity(array.ElementType, depth + 1, ref remainingNodes);
         }
 
         if (type is INamedTypeSymbol { IsGenericType: true } named)
         {
-            var definition = named.ContainingType is { } containingType
-                ? ((INamedTypeSymbol)Substitute(containingType, arguments)!).GetTypeMembers(named.Name, named.Arity).Single()
-                : named.ConstructedFrom;
-            return named.Arity == 0 ? definition
-                : definition.Construct(named.TypeArguments.Select(argument => Substitute(argument, arguments)!).ToArray());
+            if (named.ContainingType is { IsGenericType: true } containing
+                && !TryCountTypeComplexity(containing, depth + 1, ref remainingNodes))
+            {
+                return false;
+            }
+
+            foreach (var argument in named.TypeArguments)
+            {
+                if (!TryCountTypeComplexity(argument, depth + 1, ref remainingNodes))
+                {
+                    return false;
+                }
+            }
         }
 
-        return type;
+        return true;
+    }
+
+    private bool TrySubstitute(ITypeSymbol? type, Dictionary<ITypeParameterSymbol, ITypeSymbol> arguments,
+        out ITypeSymbol? substituted)
+    {
+        var remainingNodes = MaxTypeNodes;
+        return TrySubstituteCore(type, arguments, 0, ref remainingNodes, out substituted);
+    }
+
+    private bool TrySubstituteCore(ITypeSymbol? type, Dictionary<ITypeParameterSymbol, ITypeSymbol> arguments,
+        int depth, ref int remainingNodes, out ITypeSymbol? substituted)
+    {
+        if (type is null)
+        {
+            substituted = null;
+            return true;
+        }
+
+        if (depth > MaxTypeDepth || --remainingNodes < 0)
+        {
+            substituted = null;
+            return false;
+        }
+
+        if (type is ITypeParameterSymbol parameter && arguments.TryGetValue(parameter, out var argument))
+        {
+            remainingNodes++;
+            if (!TryCountTypeComplexity(argument, depth, ref remainingNodes))
+            {
+                substituted = null;
+                return false;
+            }
+
+            substituted = argument;
+            return true;
+        }
+
+        if (type is IArrayTypeSymbol array)
+        {
+            if (!TrySubstituteCore(array.ElementType, arguments, depth + 1, ref remainingNodes, out var element))
+            {
+                substituted = null;
+                return false;
+            }
+
+            substituted = _compilation.CreateArrayTypeSymbol(element!, array.Rank);
+            return true;
+        }
+
+        if (type is INamedTypeSymbol { IsGenericType: true } named)
+        {
+            INamedTypeSymbol definition;
+            if (named.ContainingType is { } containingType)
+            {
+                if (!TrySubstituteCore(containingType, arguments, depth + 1, ref remainingNodes, out var substitutedContaining))
+                {
+                    substituted = null;
+                    return false;
+                }
+
+                definition = ((INamedTypeSymbol)substitutedContaining!).GetTypeMembers(named.Name, named.Arity).Single();
+            }
+            else
+            {
+                definition = named.ConstructedFrom;
+            }
+
+            if (named.Arity == 0)
+            {
+                substituted = definition;
+                return true;
+            }
+
+            var substitutedArguments = new ITypeSymbol[named.TypeArguments.Length];
+            for (var i = 0; i < named.TypeArguments.Length; i++)
+            {
+                if (!TrySubstituteCore(named.TypeArguments[i], arguments, depth + 1, ref remainingNodes, out var substitutedArgument))
+                {
+                    substituted = null;
+                    return false;
+                }
+
+                substitutedArguments[i] = substitutedArgument!;
+            }
+
+            substituted = definition.Construct(substitutedArguments);
+            return true;
+        }
+
+        substituted = type;
+        return true;
     }
 
     private enum RegistrationKind
@@ -405,5 +543,5 @@ internal sealed class SerializationSupport
         INamedTypeSymbol Implementation, RegistrationKind Kind, bool SupportsDerivedTypes);
 
     private sealed record SupportCandidate(Registration Registration, int Priority, int TargetSpecificity, ITypeSymbol? Surrogate,
-        ImmutableArray<ITypeSymbol> InspectedArguments);
+        bool SurrogateExceededLimit, ImmutableArray<ITypeSymbol> InspectedArguments);
 }

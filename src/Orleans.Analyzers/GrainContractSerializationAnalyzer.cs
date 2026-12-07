@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
 using System.Reflection;
+using System.Threading;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
@@ -51,20 +52,22 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
             var implicitProperties = context.Options.AnalyzerConfigOptionsProvider.GlobalOptions.TryGetValue(
                 "build_property.Orleans_GenerateFieldIds", out var fieldIds) && fieldIds is "PublicProperties" or "1";
             var symbols = new SerializationSymbols(context.Compilation, grain, generateSerializer, implicitProperties);
-            var serializers = SerializationSupport.Create(context.Compilation, generateSerializer.ContainingAssembly, context.CancellationToken);
+            var serializers = new LazySerializationSupport(context.Compilation, generateSerializer);
             context.RegisterSymbolAction(context => AnalyzeType(context, symbols, serializers), SymbolKind.NamedType);
         });
     }
 
-    private static void AnalyzeType(SymbolAnalysisContext context, SerializationSymbols symbols, SerializationSupport serializers)
+    private static void AnalyzeType(SymbolAnalysisContext context, SerializationSymbols symbols, LazySerializationSupport lazySerializers)
     {
         var type = (INamedTypeSymbol)context.Symbol;
         if (type.TypeKind == TypeKind.Interface && symbols.IsGrainContract(type))
         {
-            AnalyzeContracts(context, [type], type, symbols, serializers);
+            AnalyzeContracts(context, [type], type, symbols, lazySerializers.Get(context.CancellationToken));
         }
         else if (type.TypeKind == TypeKind.Class && symbols.IsGrainImplementation(type))
         {
+            var serializers = lazySerializers.Get(context.CancellationToken);
+
             // Source interfaces own their diagnostics. A grain class also checks contracts supplied by another assembly.
             AnalyzeContracts(context, type.AllInterfaces.Where(contract => symbols.IsGrainContract(contract)
                 && (!contract.Locations.Any(static location => location.IsInSource)
@@ -189,6 +192,12 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
             context.CancellationToken.ThrowIfCancellationRequested();
             var item = pending.Pop();
             var type = item.Type;
+            if (SerializationSupport.ExceedsTypeComplexity(type))
+            {
+                Report(root, "the serialized type graph exceeds the static traversal limit; verify serialization and suppress this warning if appropriate");
+                break;
+            }
+
             if (Contains(item.ConverterPath, type))
             {
                 Report(type, "registered converter dependencies form a cycle; verify serialization support");
@@ -218,10 +227,20 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
                 continue;
             }
 
-            var attribute = named is not null ? symbols.GetAttribute(named, symbols.GenerateSerializer) : null;
+            // Generated enum serializers implement only IFieldCodec<T>, not IValueSerializer<T> or IBaseCodec<T>.
+            var attribute = named is not null
+                && (named.TypeKind != TypeKind.Enum || item.Requirement == SerializationSupport.Requirement.Field)
+                ? symbols.GetAttribute(named, symbols.GenerateSerializer)
+                : null;
             if (attribute is null && serializers.TryGetSupport(type, item.Requirement,
-                out var inspectedArguments, out var surrogate, out var ambiguous))
+                out var inspectedArguments, out var surrogate, out var ambiguous, out var exceededLimit))
             {
+                if (exceededLimit)
+                {
+                    Report(root, "the serialized type graph exceeds the static traversal limit; verify serialization and suppress this warning if appropriate");
+                    break;
+                }
+
                 if (ambiguous)
                 {
                     Report(type, "equally prioritized converter registrations use different surrogates; verify serializer registration order");
@@ -255,16 +274,16 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
                 continue;
             }
 
-            if (attribute is not null && item.Requirement == SerializationSupport.Requirement.Field)
+            if (attribute is not null)
             {
-                var taggedCases = symbols.GetTaggedCases(namedType, out var caseTypes);
-                if (taggedCases == SerializationSymbols.TaggedCaseStatus.Incomplete)
+                var taggedCases = symbols.GetTaggedCases(namedType, item.Requirement, out var caseTypes);
+                if (taggedCases == SerializationSymbols.TaggedCaseStatus.UnionIncomplete)
                 {
                     Report(namedType, "tagged serializer case types are unavailable to static analysis; verify serialization support");
                     continue;
                 }
 
-                if (taggedCases == SerializationSymbols.TaggedCaseStatus.Cases)
+                if (taggedCases == SerializationSymbols.TaggedCaseStatus.UnionCases)
                 {
                     foreach (var caseType in caseTypes)
                     {
@@ -272,6 +291,19 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
                     }
 
                     continue;
+                }
+
+                if (taggedCases == SerializationSymbols.TaggedCaseStatus.ClosedHierarchyIncomplete
+                    && visitedRequirements == 0)
+                {
+                    Report(namedType, "tagged serializer case types are unavailable to static analysis; verify serialization support");
+                }
+                else if (taggedCases == SerializationSymbols.TaggedCaseStatus.ClosedHierarchyCases)
+                {
+                    foreach (var caseType in caseTypes)
+                    {
+                        pending.Push(new(caseType, item.Depth + 1, SerializationSupport.Requirement.Field, null));
+                    }
                 }
             }
 
@@ -288,7 +320,7 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
                 continue;
             }
 
-            if (!symbols.CanInspectMembers(namedType))
+            if (visitedRequirements == 0 && !symbols.CanInspectMembers(namedType))
             {
                 Report(namedType, "its serialized schema is in metadata whose non-public members are unavailable; verify the producer's schema");
             }
@@ -328,6 +360,32 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
     private sealed record PendingType(ITypeSymbol Type, int Depth, SerializationSupport.Requirement Requirement, ConverterPath? ConverterPath);
 
     private sealed record ConverterPath(ITypeSymbol Type, ConverterPath? Parent);
+
+    private sealed class LazySerializationSupport(Compilation compilation, INamedTypeSymbol generateSerializer)
+    {
+        private readonly object _gate = new();
+        private SerializationSupport? _value;
+
+        public SerializationSupport Get(CancellationToken cancellationToken)
+        {
+            if (Volatile.Read(ref _value) is { } existing)
+            {
+                return existing;
+            }
+
+            lock (_gate)
+            {
+                if (_value is { } value)
+                {
+                    return value;
+                }
+
+                value = SerializationSupport.Create(compilation, generateSerializer, cancellationToken);
+                Volatile.Write(ref _value, value);
+                return value;
+            }
+        }
+    }
 
     private sealed class SerializationSymbols
     {
@@ -390,28 +448,42 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
         public bool IsGrainContract(INamedTypeSymbol type) => Implements(type, _grain) || Implements(type, _observer);
         public bool IsGrainImplementation(INamedTypeSymbol type) => IsGrainContract(type) || Implements(type, _grainBase);
         public bool IsReturnWrapper(ITypeSymbol type) => type is INamedTypeSymbol named && _returnWrappers.Contains(named.OriginalDefinition);
-        public bool IsLeaf(INamedTypeSymbol type) => !type.IsGenericType && type.SpecialType != SpecialType.None
+        public bool IsLeaf(INamedTypeSymbol type) => !type.IsGenericType && IsBuiltInSpecialType(type.SpecialType)
             || _leaves.Contains(type) || Implements(type, _addressable);
         public bool IsAbstractReference(INamedTypeSymbol type) => type.TypeKind == TypeKind.Interface
             || type.TypeKind == TypeKind.Class && type.IsAbstract;
         public bool IsSerializerTransparent(INamedTypeSymbol type) => GetAttribute(type, _serializerTransparent) is not null;
         public bool CanInspectMembers(INamedTypeSymbol type) => !type.DeclaringSyntaxReferences.IsEmpty || _metadataImportAll;
 
+        private static bool IsBuiltInSpecialType(SpecialType specialType) => specialType is
+            SpecialType.System_Object or SpecialType.System_Void or SpecialType.System_Boolean or SpecialType.System_Char
+            or SpecialType.System_SByte or SpecialType.System_Byte or SpecialType.System_Int16 or SpecialType.System_UInt16
+            or SpecialType.System_Int32 or SpecialType.System_UInt32 or SpecialType.System_Int64 or SpecialType.System_UInt64
+            or SpecialType.System_Decimal or SpecialType.System_Single or SpecialType.System_Double
+            or SpecialType.System_String or SpecialType.System_DateTime;
+
         public enum TaggedCaseStatus
         {
             None,
-            Cases,
-            Incomplete
+            UnionCases,
+            UnionIncomplete,
+            ClosedHierarchyCases,
+            ClosedHierarchyIncomplete
         }
 
-        public TaggedCaseStatus GetTaggedCases(INamedTypeSymbol type, out ImmutableArray<ITypeSymbol> cases)
+        public TaggedCaseStatus GetTaggedCases(INamedTypeSymbol type, SerializationSupport.Requirement requirement, out ImmutableArray<ITypeSymbol> cases)
         {
             cases = [];
             if (IsUnion(type))
             {
+                if (requirement is not (SerializationSupport.Requirement.Field or SerializationSupport.Requirement.Value))
+                {
+                    return TaggedCaseStatus.None;
+                }
+
                 if (UnionCaseTypesAccessor?.GetValue(type) is not ImmutableArray<ITypeSymbol> unionCases || unionCases.IsDefaultOrEmpty)
                 {
-                    return TaggedCaseStatus.Incomplete;
+                    return TaggedCaseStatus.UnionIncomplete;
                 }
 
                 var result = ImmutableArray.CreateBuilder<ITypeSymbol>(unionCases.Length);
@@ -423,10 +495,11 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
                 }
 
                 cases = result.ToImmutable();
-                return TaggedCaseStatus.Cases;
+                return TaggedCaseStatus.UnionCases;
             }
 
-            if (!IsClosed(type))
+            if (!type.IsAbstract || !IsClosed(type)
+                || requirement is not (SerializationSupport.Requirement.Field or SerializationSupport.Requirement.Base))
             {
                 return TaggedCaseStatus.None;
             }
@@ -448,7 +521,7 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
 
             if (subtypes.Any(subtype => GetAttribute(subtype, _case) is null))
             {
-                return TaggedCaseStatus.Incomplete;
+                return TaggedCaseStatus.ClosedHierarchyIncomplete;
             }
 
             var closedCases = ImmutableArray.CreateBuilder<ITypeSymbol>(subtypes.Length);
@@ -456,14 +529,14 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
             {
                 if (GetClosedCaseType(subtype, type) is not { } closedCase)
                 {
-                    return TaggedCaseStatus.Incomplete;
+                    return TaggedCaseStatus.ClosedHierarchyIncomplete;
                 }
 
                 closedCases.Add(closedCase);
             }
 
             cases = closedCases.ToImmutable();
-            return TaggedCaseStatus.Cases;
+            return TaggedCaseStatus.ClosedHierarchyCases;
         }
 
         private static bool IsUnion(INamedTypeSymbol type) =>

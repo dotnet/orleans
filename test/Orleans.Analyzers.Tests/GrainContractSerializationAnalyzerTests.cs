@@ -553,6 +553,178 @@ public class GrainContractSerializationAnalyzerTests : DiagnosticAnalyzerTestBas
     }
 
     [Fact]
+    public async Task ClosedHierarchy_ChecksOwnMembersAndBaseWhenCasesUseCustomCodecs()
+    {
+        var diagnostics = await AnalyzePreviewSourceAsync(TaggedTypeFeaturePolyfills + CodecSource + """
+            public record MissingBase;
+            public class MissingMember { }
+            [GenerateSerializer] public closed record RequestHierarchy : MissingBase
+            {
+                [Id(0)] public MissingMember Shared { get; set; }
+            }
+            [Case(0)] public sealed record CustomCase : RequestHierarchy;
+            [RegisterSerializer] public class CustomCaseCodec : Codec<CustomCase> { }
+
+            public interface IContract : IGrain
+            {
+                Task Send(RequestHierarchy request);
+            }
+            """);
+
+        Assert.Equal(2, diagnostics.Length);
+        Assert.Contains(diagnostics, diagnostic => diagnostic.GetMessage().Contains("'MissingBase'", StringComparison.Ordinal));
+        Assert.Contains(diagnostics, diagnostic => diagnostic.GetMessage().Contains("'MissingMember'", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task UnionSurrogate_ChecksUnionCases()
+    {
+        var unionCaseTypesAvailable = typeof(ITypeSymbol).GetProperty("UnionCaseTypes") is not null;
+        var diagnostics = await AnalyzePreviewSourceAsync(TaggedTypeFeaturePolyfills + """
+            public class Request { }
+            public class MissingUnionCase { }
+            [GenerateSerializer] public union SurrogateUnion(MissingUnionCase, int);
+            [RegisterConverter] public class RequestConverter : IConverter<Request, SurrogateUnion>
+            {
+                public Request ConvertFromSurrogate(in SurrogateUnion value) => new Request();
+                public SurrogateUnion ConvertToSurrogate(in Request value) => default;
+            }
+            public interface IContract : IGrain { Task Send(Request request); }
+            """);
+
+        var diagnostic = Assert.Single(diagnostics);
+        if (unionCaseTypesAvailable)
+        {
+            Assert.Contains("'MissingUnionCase'", diagnostic.GetMessage());
+        }
+        else
+        {
+            Assert.Contains("'SurrogateUnion'", diagnostic.GetMessage());
+            Assert.Contains("cannot be verified", diagnostic.GetMessage());
+        }
+    }
+
+    [Fact]
+    public async Task BranchingExpandingGenericModel_ReportsAnalysisLimit()
+    {
+        var diagnostics = await AnalyzeBoundedGraph("""
+            using Orleans;
+            [GenerateSerializer] public class Node<T>
+            {
+                [Id(0)] public Node<(T, T)> Next { get; set; }
+            }
+            public interface IContract : IGrain { System.Threading.Tasks.Task Send(Node<int> request); }
+            """);
+        Assert.Contains("static traversal limit", Assert.Single(diagnostics).GetMessage());
+    }
+
+    [Fact]
+    public async Task BranchingExpandingConverter_ReportsAnalysisLimit()
+    {
+        var diagnostics = await AnalyzeBoundedGraph("""
+            using Orleans;
+            public struct Box<T> { }
+            [RegisterConverter] public class Expander<T> : IConverter<Box<T>, Box<(T, T)>>
+            {
+                public Box<T> ConvertFromSurrogate(in Box<(T, T)> value) => default;
+                public Box<(T, T)> ConvertToSurrogate(in Box<T> value) => default;
+            }
+            public interface IContract : IGrain { System.Threading.Tasks.Task Send(Box<int> request); }
+            """);
+        var diagnostic = Assert.Single(diagnostics);
+        Assert.Contains("static traversal limit", diagnostic.GetMessage());
+        Assert.DoesNotContain("no statically declared serializer", diagnostic.GetMessage());
+    }
+
+    [Fact]
+    public async Task GeneratedSerializerIntermediateBase_BlocksFartherDerivedTypeCodec()
+    {
+        var (diagnostics, _) = await GetDiagnosticsAsync(CodecSource + """
+            public class Base { }
+            [GenerateSerializer] public class Middle : Base { [Id(0)] public int Value; }
+            public class Derived : Middle { }
+            [RegisterSerializer] public class BaseCodec : Codec<Base>, Orleans.Serialization.Codecs.IDerivedTypeCodec { }
+            public interface IContract : IGrain { Task Send(Derived request); }
+            """);
+        Assert.Contains("'Derived'", Assert.Single(diagnostics).GetMessage());
+    }
+
+    [Fact]
+    public async Task AnnotatedEnumSurrogate_RequiresExplicitValueSerializer()
+    {
+        var (diagnostics, _) = await GetDiagnosticsAsync("""
+            public class Request { }
+            [GenerateSerializer] public enum CustomEnum { Value }
+            [RegisterConverter] public class Converter : IConverter<Request, CustomEnum>
+            {
+                public Request ConvertFromSurrogate(in CustomEnum value) => new Request();
+                public CustomEnum ConvertToSurrogate(in Request value) => default;
+            }
+            public interface IContract : IGrain { Task Send(Request request); }
+            """);
+        var diagnostic = Assert.Single(diagnostics);
+        Assert.Contains("'CustomEnum'", diagnostic.GetMessage());
+        Assert.DoesNotContain("'Enum'", diagnostic.GetMessage());
+    }
+
+    [Fact]
+    public Task AnnotatedEnumSurrogate_WithExplicitValueSerializer_IsAccepted() => AssertNoDiagnostics("""
+        public class Request { }
+        [GenerateSerializer] public enum CustomEnum { Value }
+        [RegisterSerializer] public class CustomEnumSerializer :
+            Orleans.Serialization.Serializers.IValueSerializer<CustomEnum>
+        {
+            public void Serialize<TBufferWriter>(ref Orleans.Serialization.Buffers.Writer<TBufferWriter> writer,
+                scoped ref CustomEnum value) where TBufferWriter : System.Buffers.IBufferWriter<byte> { }
+            public void Deserialize<TInput>(ref Orleans.Serialization.Buffers.Reader<TInput> reader,
+                scoped ref CustomEnum value) { }
+        }
+        [RegisterConverter] public class Converter : IConverter<Request, CustomEnum>
+        {
+            public Request ConvertFromSurrogate(in CustomEnum value) => new Request();
+            public CustomEnum ConvertToSurrogate(in Request value) => default;
+        }
+        public interface IContract : IGrain { Task Send(Request request); }
+        """);
+
+    [Theory]
+    [InlineData("nint")]
+    [InlineData("nuint")]
+    [InlineData("System.AsyncCallback")]
+    [InlineData("System.RuntimeTypeHandle")]
+    public async Task UnsupportedSpecialTypes_ReportMissingSerializer(string parameterType)
+    {
+        var (diagnostics, _) = await GetDiagnosticsAsync($$"""
+            public interface IContract : IGrain { Task Send({{parameterType}} request); }
+            """);
+        Assert.Single(diagnostics);
+    }
+
+    [Fact]
+    public async Task PublicCodecNestedInPrivateType_DoesNotDeclareSupport()
+    {
+        var (diagnostics, _) = await GetDiagnosticsAsync(CodecSource + """
+            public class Request { }
+            public class Outer
+            {
+                private class PrivateContainer
+                {
+                    [RegisterSerializer] public class HiddenCodec : Codec<Request> { }
+                }
+            }
+            public interface IContract : IGrain { Task Send(Request request); }
+            """);
+        Assert.Contains("'Request'", Assert.Single(diagnostics).GetMessage());
+    }
+
+    [Fact]
+    public Task TypeParameterWithConstructorConstraint_SatisfiesConstrainedCodec() => AssertNoDiagnostics(CodecSource + """
+        public class Box<T> { }
+        [RegisterSerializer] public class BoxCodec<T> : Codec<Box<T>> where T : class, new() { }
+        public interface IContract<T> : IGrain where T : class, new() { Task Send(Box<T> request); }
+        """);
+
+    [Fact]
     public async Task MetadataUnionWithoutCaseInformation_ReportsUnverifiableSupport()
     {
         var unionCaseTypesAvailable = typeof(ITypeSymbol).GetProperty("UnionCaseTypes") is not null;

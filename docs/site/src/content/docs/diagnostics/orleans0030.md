@@ -1,6 +1,7 @@
 ---
 title: "ORLEANS0030: Grain state data types require serialization support"
 description: Enable strict compile-time checks for missing Orleans serialization support in grain state graphs.
+ms.date: 12/07/2026
 ms.topic: reference
 ---
 
