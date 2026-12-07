@@ -81,10 +81,9 @@ public sealed class CassandraDurableJobsTestFixture(CassandraJournalContainer co
         });
 
         var serviceProvider = services.BuildServiceProvider();
-        foreach (var validator in serviceProvider.GetServices<IConfigurationValidator>())
-        {
-            validator.ValidateConfiguration();
-        }
+        serviceProvider
+            .GetRequiredKeyedService<CassandraJournalStorageOptionsValidator>(Orleans.Providers.ProviderConstants.DEFAULT_STORAGE_PROVIDER_NAME)
+            .ValidateConfiguration();
 
         var lifecycle = new SiloLifecycleSubject(serviceProvider.GetRequiredService<ILogger<SiloLifecycleSubject>>());
         var storageProvider = serviceProvider.GetRequiredService<IJournalStorageProvider>();

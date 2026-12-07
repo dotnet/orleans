@@ -277,6 +277,7 @@ internal sealed class CassandraJournalStorage : IJournalStorage
                 Format = format,
                 Revision = Guid.NewGuid(),
                 ContentRevision = Guid.NewGuid(),
+                RevisionWriteTimeMicros = 0,
             };
             var result = await _queries.Session.ExecuteAsync(
                 _queries.Append(_journalId.Value, state, nextState, payload))
@@ -370,6 +371,7 @@ internal sealed class CassandraJournalStorage : IJournalStorage
         ReadOnlySequence<byte> value,
         CancellationToken cancellationToken)
     {
+        var maxChunkSize = Math.Min(_queries.Options.RowSizeBytes, MaxStagingBatchBytes);
         var sequence = 0L;
         var stagedBatch = CreateReplaceBatch();
         var stagedCount = 0;
@@ -382,7 +384,7 @@ internal sealed class CassandraJournalStorage : IJournalStorage
             while (!remaining.IsEmpty)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var length = (int)Math.Min(_queries.Options.RowSizeBytes, remaining.Length);
+                var length = (int)Math.Min(maxChunkSize, remaining.Length);
                 if (stagedCount > 0 && (stagedCount >= ReplaceBatchSize || (long)stagedBytes + length > MaxStagingBatchBytes))
                 {
                     anyRowsStaged = true;
@@ -540,6 +542,7 @@ internal sealed class CassandraJournalStorage : IJournalStorage
                 Format = _queries.JournalFormatKey,
                 Revision = Guid.NewGuid(),
                 ContentRevision = Guid.NewGuid(),
+                RevisionWriteTimeMicros = 0,
             };
             var result = await _queries.Session.ExecuteAsync(
                 _queries.PublishReplacement(_journalId.Value, state, nextState))
@@ -647,6 +650,18 @@ internal sealed class CassandraJournalStorage : IJournalStorage
     {
         try
         {
+            // When this handle appended without reading WRITETIME(revision) back, read the header's
+            // Paxos write time (strictly newer than every prior LWT append into oldGeneration) so
+            // DeleteGeneration beats coordinator-clock-skewed append timestamps.
+            if (knownMaxWriteTimeMicros == 0)
+            {
+                var refreshed = await ReadHeaderAsync(CancellationToken.None).ConfigureAwait(false);
+                if (refreshed is { } header)
+                {
+                    knownMaxWriteTimeMicros = header.State.RevisionWriteTimeMicros;
+                }
+            }
+
             await _queries.Session.ExecuteAsync(
                 _queries.DeleteGeneration(_journalId.Value, oldGeneration, knownMaxWriteTimeMicros))
                 .ConfigureAwait(false);

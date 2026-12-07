@@ -229,6 +229,36 @@ public sealed class CassandraJournalStorageValidationTests
     }
 
     [Fact]
+    public async Task ReplaceAsync_CapsChunkSizeAtStagingBatchByteLimit()
+    {
+        var options = new CassandraJournalStorageOptions { RowSizeBytes = 4 * 1024 * 1024 };
+        var (storage, proxy) = await CreateSimulatedStorageAsync("staging-cap", options);
+        await storage.ReadAsync(new ConsumingReader(), TestContext.Current.CancellationToken);
+        var payload = new byte[3 * 1024 * 1024];
+
+        await storage.ReplaceAsync(new ReadOnlySequence<byte>(payload), TestContext.Current.CancellationToken);
+
+        Assert.Equal([2 * 1024 * 1024, 1 * 1024 * 1024], proxy.StagedBatchByteSizes);
+    }
+
+    [Fact]
+    public async Task ReplaceAsync_AfterSameHandleAppend_RefreshesWriteTimeUnderCoordinatorClockSkew()
+    {
+        var (storage, proxy) = await CreateSimulatedStorageAsync("append-replace-skew");
+        var skewedCoordinatorWriteTimeMicros = DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeMilliseconds() * 1000L;
+        proxy.HeaderWriteTimeMicros = skewedCoordinatorWriteTimeMicros;
+        Assert.True(await storage.CreateIfNotExistsAsync(cancellationToken: TestContext.Current.CancellationToken));
+        await storage.AppendAsync(new ReadOnlySequence<byte>([1, 2, 3]), TestContext.Current.CancellationToken);
+
+        await storage.ReplaceAsync(new ReadOnlySequence<byte>([4, 5]), TestContext.Current.CancellationToken);
+
+        var deleteTimestamp = Assert.Single(proxy.DeletedGenerationTimestamps);
+        Assert.True(
+            deleteTimestamp > skewedCoordinatorWriteTimeMicros,
+            $"Expected delete timestamp {deleteTimestamp} to exceed skewed coordinator write time {skewedCoordinatorWriteTimeMicros}.");
+    }
+
+    [Fact]
     public async Task CompactionThresholdBytes_RequestsCompactionAndResetsAfterReplace()
     {
         var options = new CassandraJournalStorageOptions
@@ -551,7 +581,10 @@ public sealed class CassandraJournalStorageValidationTests
         public int CatalogMetadataReads { get; private set; }
         public int ReadEntriesCount { get; private set; }
         public int ShutdownCount { get; private set; }
+        public long? HeaderWriteTimeMicros { get; set; }
         public List<Guid> DeletedGenerations { get; } = [];
+        public List<long> DeletedGenerationTimestamps { get; } = [];
+        public List<int> StagedBatchByteSizes { get; } = [];
 
         public void SeedExistingHeader(Guid generation, Guid creationId)
         {
@@ -600,6 +633,10 @@ public sealed class CassandraJournalStorageValidationTests
                         return Task.FromException<RowSet>(new TimeoutException("Injected staging batch failure."));
                     }
 
+                    var batchBytes = GetBatchStatements(batch)
+                        .OfType<SimulatedBoundStatement>()
+                        .Sum(s => ((byte[])s.Values[3]).Length);
+                    StagedBatchByteSizes.Add(batchBytes);
                     return Task.FromResult(new RowSet());
                 }
 
@@ -820,7 +857,7 @@ public sealed class CassandraJournalStorageValidationTests
                     ["caller_metadata"] = HeaderCallerMetadata,
                     ["revision"] = _revision,
                     ["content_revision"] = _contentRevision,
-                    ["revision_writetime"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1000L,
+                    ["revision_writetime"] = HeaderWriteTimeMicros ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1000L,
                 })));
             }
 
@@ -844,6 +881,7 @@ public sealed class CassandraJournalStorageValidationTests
                     return Task.FromException<RowSet>(new InvalidOperationException("Injected generation delete failure."));
                 }
 
+                DeletedGenerationTimestamps.Add((long)values[0]);
                 DeletedGenerations.Add((Guid)values[2]);
             }
 

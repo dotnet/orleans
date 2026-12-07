@@ -116,11 +116,11 @@ Replacement uses a new generation so the large snapshot does not need to be
 written inside an LWT or one large Cassandra batch:
 
 1. Generate a fresh UUIDv7 generation ID.
-2. Split the snapshot into rows of at most `RowSizeBytes`, starting at sequence
-   zero. Write staging rows in unlogged batches bounded by at most 32 rows and
-   2 MiB per batch, stamped with the generation's UUIDv7 microsecond timestamp.
-   Staging rows are not visible to recovery because the header does not yet
-   point to the new generation.
+2. Split the snapshot into rows of at most `min(RowSizeBytes, 2 MiB)`, starting
+   at sequence zero. Write staging rows in unlogged batches bounded by at most
+   32 rows and 2 MiB per batch, stamped with the generation's UUIDv7
+   microsecond timestamp. Staging rows are not visible to recovery because the
+   header does not yet point to the new generation.
 3. Publish atomically with one header LWT:
    - When the handle observed an absent journal, register a creation-scoped
      catalog entry and insert the header `IF NOT EXISTS` pointing directly to
