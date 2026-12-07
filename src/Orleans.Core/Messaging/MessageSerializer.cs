@@ -418,7 +418,6 @@ namespace Orleans.Runtime.Messaging
             return StringCodec.ReadRaw(ref reader, length);
         }
 
-        [MethodImpl(MethodImplOptions.NoInlining)]
         private static string ThrowNullRequestContextKey() => throw new InvalidMessageFrameException("A request context key cannot be null.");
 
         private static string? GetWellKnownRequestContextKey(ReadOnlySpan<byte> key) => key.Length switch
