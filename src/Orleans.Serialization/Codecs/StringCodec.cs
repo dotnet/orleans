@@ -70,7 +70,6 @@ namespace Orleans.Serialization.Codecs
             return res;
         }
 
-        [MethodImpl(MethodImplOptions.NoInlining)]
         private static void ThrowInvalidSizeException(uint numBytes) => throw new IndexOutOfRangeException(
             $"The declared string length, {numBytes}, exceeds the maximum supported length.");
 
