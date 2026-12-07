@@ -1795,7 +1795,7 @@ public sealed class RetirementHandoffTests
 
             await grain.GetLocationInterleaved().AsTask().WaitAsync(Timeout, Cancellation);
             Assert.Same(activation, FindActivation(target, grain.GetGrainId()));
-            Assert.Equal(ActivationState.Valid, activation.State);
+            Assert.Equal(ActivationState.Active, activation.State);
             Assert.Equal(1, activation.WaitingCount);
             Assert.IsType<MessageReadRequest>(request._bodyObject);
             if (grainClass == typeof(MayInterleaveRetirementHandoffGrain))
@@ -1905,7 +1905,7 @@ public sealed class RetirementHandoffTests
             await later.WaitAsync(Timeout, Cancellation);
 
             Assert.Same(activation, FindActivation(target, grain.GetGrainId()));
-            Assert.Equal(ActivationState.Valid, activation.State);
+            Assert.Equal(ActivationState.Active, activation.State);
             Assert.Equal(["after-cancel"], state.Calls.ToArray());
         }
         finally

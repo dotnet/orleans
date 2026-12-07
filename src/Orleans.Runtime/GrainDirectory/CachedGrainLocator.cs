@@ -137,14 +137,19 @@ namespace Orleans.Runtime.GrainDirectory
             // Remove from local cache first so we don't return it anymore
             this.cache.Remove(address);
 
-            // Remove from grain directory which may take significantly longer.
-            // Enforce cancellation with WaitAsync as well so a directory implementation that ignores cancellationToken cannot block teardown indefinitely.
-            await GetGrainDirectory(address.GrainId.Type).Unregister(address, cancellationToken).WaitAsync(cancellationToken);
-
-            // There is the potential for a lookup to race with the Unregister and add the bad entry back to the cache.
-            if (this.cache.LookUp(address.GrainId, out var entry, out _) && entry.Equals(address))
+            try
             {
-                this.cache.Remove(address);
+                // Remove from grain directory which may take significantly longer.
+                // Enforce cancellation with WaitAsync as well so a directory implementation that ignores cancellationToken cannot block teardown indefinitely.
+                await GetGrainDirectory(address.GrainId.Type).Unregister(address, cancellationToken).WaitAsync(cancellationToken);
+            }
+            finally
+            {
+                // There is the potential for a lookup to race with the Unregister and add the bad entry back to the cache.
+                if (this.cache.LookUp(address.GrainId, out var entry, out _) && entry.Equals(address))
+                {
+                    this.cache.Remove(address);
+                }
             }
         }
 
