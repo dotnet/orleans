@@ -1486,6 +1486,72 @@ public class GrainContractSerializationAnalyzerTests : DiagnosticAnalyzerTestBas
     }
 
     [Fact]
+    public async Task MultiDimensionalArray_ChecksDimensionsIntArrayCodec()
+    {
+        var (diagnostics, _) = await GetDiagnosticsAsync("""
+            public struct MissingSurrogate { }
+            [RegisterConverter] public class IntArrayConverter : IConverter<int[], MissingSurrogate>
+            {
+                public int[] ConvertFromSurrogate(in MissingSurrogate value) => [];
+                public MissingSurrogate ConvertToSurrogate(in int[] value) => default;
+            }
+            public interface IContract : IGrain { Task<int[,]> Read(); }
+            """);
+        Assert.Contains("'MissingSurrogate'", Assert.Single(diagnostics).GetMessage());
+    }
+
+    [Fact]
+    public Task ImplicitFieldIds_WithPrimaryConstructor_SkipComputedProperties() => AssertNoDiagnostics("""
+        public class Local { }
+        [GenerateSerializer(GenerateFieldIds = GenerateFieldIds.PublicProperties, IncludePrimaryConstructorParameters = true)]
+        public class Request
+        {
+            [Microsoft.Extensions.DependencyInjection.ActivatorUtilitiesConstructor]
+            public Request(Local computed, int value) { Value = value; }
+            public Local Computed => null;
+            public int Value { get; set; }
+        }
+        public interface IContract : IGrain { Task Send(Request request); }
+        """);
+
+    [Fact]
+    public async Task ImplicitFieldIds_ClosedGeneric_MatchesBackingFieldOnOriginalDefinition()
+    {
+        var (diagnostics, _) = await GetDiagnosticsAsync("""
+            public class Missing { }
+            [GenerateSerializer(GenerateFieldIds = GenerateFieldIds.PublicProperties)]
+            public class Box<T>
+            {
+                private Missing _value;
+                public T Value { get; }
+            }
+            public interface IContract : IGrain { Task Send(Box<Missing> request); }
+            """);
+        Assert.Contains("'Missing'", Assert.Single(diagnostics).GetMessage());
+    }
+
+    [Fact]
+    public async Task ReferencedImplicitReadOnlyProperty_WithNonSerializedBackingField_IsSkippedUnderAllMetadata()
+    {
+        var reference = await CompileReference("""
+            using System;
+            using Orleans;
+            public class Local { }
+            [GenerateSerializer(GenerateFieldIds = GenerateFieldIds.PublicProperties)]
+            public class Request
+            {
+                [field: NonSerialized]
+                public Local Excluded { get; }
+                public int Value { get; set; }
+            }
+            """);
+        var diagnostics = await AnalyzeWithReference("""
+            public interface IContract : Orleans.IGrain { System.Threading.Tasks.Task Send(Request request); }
+            """, reference, MetadataImportOptions.All);
+        Assert.Empty(diagnostics);
+    }
+
+    [Fact]
     public Task ImplicitMemberSelection_SkipsInitOnlyComputedPropertiesWithoutBackingFields() => AssertNoDiagnostics("""
         public class Local { }
         [GenerateSerializer(GenerateFieldIds = GenerateFieldIds.PublicProperties)]

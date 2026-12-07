@@ -291,6 +291,11 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
             if (type is IArrayTypeSymbol array)
             {
                 pending.Push(new(array.ElementType, item.Depth + 1, SerializationSupport.Requirement.Field, null));
+                if (!array.IsSZArray)
+                {
+                    pending.Push(new(symbols.IntArrayType, item.Depth + 1, SerializationSupport.Requirement.Field, null));
+                }
+
                 continue;
             }
 
@@ -438,6 +443,8 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
         private static readonly PropertyInfo? IsClosedAccessor = typeof(ITypeSymbol).GetProperty("IsClosed");
         private static readonly PropertyInfo? IsUnionAccessor = typeof(ITypeSymbol).GetProperty("IsUnion");
         private static readonly PropertyInfo? UnionCaseTypesAccessor = typeof(ITypeSymbol).GetProperty("UnionCaseTypes");
+        private static readonly ConcurrentDictionary<Type, PropertyInfo?> UnderlyingSymbolAccessors = new();
+        private static readonly ConcurrentDictionary<Type, PropertyInfo?> IsNotSerializedAccessors = new();
 
         public SerializationSymbols(Compilation compilation, INamedTypeSymbol grain, INamedTypeSymbol generateSerializer, bool implicitProperties)
         {
@@ -458,6 +465,7 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
             _activatorConstructor = compilation.GetTypeByMetadataName("Microsoft.Extensions.DependencyInjection.ActivatorUtilitiesConstructorAttribute");
             _case = compilation.GetTypeByMetadataName("Orleans.CaseAttribute");
             _cancellationToken = compilation.GetTypeByMetadataName("System.Threading.CancellationToken");
+            IntArrayType = compilation.CreateArrayTypeSymbol(compilation.GetSpecialType(SpecialType.System_Int32), 1);
             StatefulGrain = compilation.GetTypeByMetadataName("Orleans.Grain`1");
             PersistentState = compilation.GetTypeByMetadataName("Orleans.Runtime.IPersistentState`1");
             if (compilation.GetTypeByMetadataName("Orleans.GrainCancellationToken") is { } grainCancellationToken)
@@ -473,6 +481,7 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
         }
 
         public INamedTypeSymbol GenerateSerializer { get; }
+        public IArrayTypeSymbol IntArrayType { get; }
         public INamedTypeSymbol? StatefulGrain { get; }
         public INamedTypeSymbol? PersistentState { get; }
         public bool IsGrainContract(INamedTypeSymbol type) => Implements(type, _grain) || Implements(type, _observer);
@@ -645,11 +654,33 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
         public AttributeData? GetAttribute(ISymbol symbol, INamedTypeSymbol? attribute) => symbol.GetAttributes()
             .FirstOrDefault(candidate => SymbolEqualityComparer.Default.Equals(candidate.AttributeClass, attribute));
 
+        private bool IsNonSerialized(ISymbol member)
+        {
+            if (GetAttribute(member, _nonSerialized) is not null)
+            {
+                return true;
+            }
+
+            if (member is IFieldSymbol { DeclaringSyntaxReferences.IsEmpty: true } field)
+            {
+                // [NonSerialized] is stored in PE metadata as FieldAttributes.NotSerialized rather than a custom attribute.
+                var underlying = UnderlyingSymbolAccessors.GetOrAdd(field.GetType(), static type =>
+                    type.GetProperty("UnderlyingSymbol", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))?.GetValue(field);
+                if (underlying is not null)
+                {
+                    return IsNotSerializedAccessors.GetOrAdd(underlying.GetType(), static type =>
+                        type.GetProperty("IsNotSerialized", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))?.GetValue(underlying) is true;
+                }
+            }
+
+            return false;
+        }
+
         public IEnumerable<(ITypeSymbol Type, ITypeSymbol DeclaredType)> GetSerializedMembers(INamedTypeSymbol type, AttributeData attribute)
         {
             // FieldIdAssignmentHelper removes excluded members before deciding whether explicit IDs disable implicit IDs.
             var members = type.GetMembers().Where(member => !member.IsStatic && !member.IsAbstract
-                && member is IFieldSymbol or IPropertySymbol && GetAttribute(member, _nonSerialized) is null).ToImmutableArray();
+                && member is IFieldSymbol or IPropertySymbol && !IsNonSerialized(member)).ToImmutableArray();
             var constructorParameters = GetConstructorParameters(type, attribute);
             var implicitProperties = (attribute.NamedArguments.Any(static argument => argument.Key == "GenerateFieldIds" && argument.Value.Value is 1)
                     || _implicitProperties && SymbolEqualityComparer.Default.Equals(type.ContainingAssembly, _assembly))
@@ -664,8 +695,9 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
                 }
                 else if (member is IPropertySymbol { IsIndexer: false } property
                     && (GetAttribute(property, _id) is not null
-                        || implicitProperties && IsImplicitlySerialized(property, members)
-                        || constructorParameters.Any(parameter => MatchesParameter(property, parameter))))
+                        || (implicitProperties
+                            ? IsImplicitlySerialized(property, members)
+                            : constructorParameters.Any(parameter => MatchesParameter(property, parameter)))))
                 {
                     yield return (property.Type, property.OriginalDefinition.Type);
                 }
@@ -703,7 +735,7 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
 
         private static bool MatchesParameter(IPropertySymbol property, IParameterSymbol parameter) =>
             CanonicalName(parameter.Name) == CanonicalName(property.Name)
-            && SymbolEqualityComparer.Default.Equals(parameter.Type, property.Type);
+            && SymbolEqualityComparer.Default.Equals(parameter.OriginalDefinition.Type, property.OriginalDefinition.Type);
 
         private bool IsImplicitlySerialized(IPropertySymbol property, ImmutableArray<ISymbol> members)
         {
@@ -712,20 +744,20 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
                 return true;
             }
 
-            // FieldIdAssignmentHelper uses a unique backing field for read-only and init-only properties,
-            // including conventional hand-written backing fields and fields read from referenced implementations.
+            // FieldIdAssignmentHelper selects members on the generic definition, using a unique backing field for
+            // read-only and init-only properties, including conventional hand-written backing fields.
             var fields = members.OfType<IFieldSymbol>().Where(field => !field.IsStatic
-                && SymbolEqualityComparer.Default.Equals(field.Type, property.Type)
+                && SymbolEqualityComparer.Default.Equals(field.OriginalDefinition.Type, property.OriginalDefinition.Type)
                 && (field.Name == $"<{property.Name}>k__BackingField"
                     || CanonicalName(field.Name) == CanonicalName(property.Name))).ToArray();
             if (fields.Length == 1)
             {
-                return GetAttribute(fields[0], _nonSerialized) is null;
+                return !IsNonSerialized(fields[0]);
             }
 
             // Public-only metadata imports hide private backing fields. Include a known auto-property
             // conservatively; a producer's hidden field-level exclusion needs an explicit consumer suppression.
-            return fields.Length == 0 && property.DeclaringSyntaxReferences.IsEmpty
+            return !_metadataImportAll && fields.Length == 0 && property.DeclaringSyntaxReferences.IsEmpty
                 && property.GetMethod is { } getter && GetAttribute(getter, _compilerGenerated) is not null;
         }
 
