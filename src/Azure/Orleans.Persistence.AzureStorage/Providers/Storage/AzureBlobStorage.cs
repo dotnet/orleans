@@ -185,6 +185,7 @@ namespace Orleans.Storage
                 LogTraceClearing(grainType, grainId, grainState.ETag, blobName, container.Name);
 
                 var blob = container.GetBlobClient(blobName);
+                cancellationToken.ThrowIfCancellationRequested();
 
                 var conditions = string.IsNullOrEmpty(grainState.ETag)
                     ? new BlobRequestConditions { IfNoneMatch = ETag.All }
@@ -460,6 +461,8 @@ namespace Orleans.Storage
             {
                 throw CreateInconsistentStateException(blob, attemptedETag, writeConflict);
             }
+
+            cancellationToken.ThrowIfCancellationRequested();
 
             BlobProperties? properties;
             try

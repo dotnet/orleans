@@ -766,12 +766,61 @@ public sealed class AzureBlobGrainStorageCancellationTests : IDisposable
         var originalState = state.State;
 
         var writeTask = storage.WriteStateAsync(GrainType, TestGrainId, state, cancellation.Token);
-        await started.Task;
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        Assert.False(writeTask.IsCompleted);
         cancellation.Cancel();
 
         var actual = await Assert.ThrowsAsync<OperationCanceledException>(() => writeTask);
         Assert.Same(expected, actual);
         Assert.All(_blob.RequestTokens, token => Assert.Equal(cancellation.Token, token));
+        AssertUnchanged(state, originalState);
+        Assert.Empty(_logger.Errors);
+    }
+
+    [Fact]
+    public async Task IdempotentWrites_DoNotVerifyWhenCallerCancelsBeforeVerificationLookup()
+    {
+        using var cancellation = new CancellationTokenSource();
+        _blob.FailFirstUploadAfterCommit = true;
+        _blob.OnRequest = _ =>
+        {
+            if (_blob.RequestTokens.Count == 1)
+            {
+                cancellation.Cancel();
+            }
+
+            return Task.CompletedTask;
+        };
+        var storage = CreateStorage(Operation.Write, new BinarySerializer(), out _, enableIdempotentWrites: true);
+        var state = CreateState();
+        var originalState = state.State;
+
+        var exception = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => storage.WriteStateAsync(GrainType, TestGrainId, state, cancellation.Token));
+
+        Assert.Equal(cancellation.Token, exception.CancellationToken);
+        Assert.Single(_blob.RequestTokens);
+        AssertUnchanged(state, originalState);
+        Assert.Empty(_logger.Errors);
+    }
+
+    [Theory]
+    [InlineData(Operation.Delete, false)]
+    [InlineData(Operation.Overwrite, false)]
+    [InlineData(Operation.Overwrite, true)]
+    public async Task ClearState_CancellationAfterClientResolution_PreventsBlobRequest(Operation operation, bool enableIdempotentWrites)
+    {
+        using var cancellation = new CancellationTokenSource();
+        var storage = CreateStorage(operation, new BinarySerializer(), out var factory, enableIdempotentWrites: enableIdempotentWrites);
+        factory.Container.OnGetBlobClient = cancellation.Cancel;
+        var state = CreateState();
+        var originalState = state.State;
+
+        var exception = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => storage.ClearStateAsync(GrainType, TestGrainId, state, cancellation.Token));
+
+        Assert.Equal(cancellation.Token, exception.CancellationToken);
+        Assert.Empty(_blob.RequestTokens);
         AssertUnchanged(state, originalState);
         Assert.Empty(_logger.Errors);
     }
@@ -826,10 +875,13 @@ public sealed class AzureBlobGrainStorageCancellationTests : IDisposable
 
         Assert.Single(factory.Container.CreateTokens);
         Assert.Equal(3, _blob.RequestTokens.Count);
+        Assert.Equal(2, _blob.ObservedUpdateTokens.Count);
+        Assert.False(string.IsNullOrEmpty(_blob.ObservedUpdateTokens[0]));
+        Assert.Equal(_blob.ObservedUpdateTokens[0], _blob.ObservedUpdateTokens[1]);
         Assert.Equal(StoredETag, state.ETag);
         Assert.True(state.RecordExists);
         Assert.NotNull(_blob.StoredMetadata);
-        Assert.True(_blob.StoredMetadata.ContainsKey("OrleansUpdateToken"));
+        Assert.Equal(_blob.ObservedUpdateTokens[0], _blob.StoredMetadata["OrleansUpdateToken"]);
         Assert.Equal(
             Convert.ToBase64String(System.Security.Cryptography.SHA256.HashData(_blob.UploadedContent!.ToMemory().Span)),
             _blob.StoredMetadata["ContentSha256"]);
@@ -1204,9 +1256,12 @@ public sealed class AzureBlobGrainStorageCancellationTests : IDisposable
 
         public Func<CancellationToken, Task>? OnCreate { get; set; }
 
+        public Action? OnGetBlobClient { get; set; }
+
         public override BlobClient GetBlobClient(string blobName)
         {
             Assert.Equal($"{GrainType}-{TestGrainId}.json", blobName);
+            OnGetBlobClient?.Invoke();
             return blob;
         }
 
@@ -1253,6 +1308,8 @@ public sealed class AzureBlobGrainStorageCancellationTests : IDisposable
         public Exception? GetPropertiesException { get; set; }
 
         public IDictionary<string, string>? StoredMetadata { get; private set; }
+
+        public List<string?> ObservedUpdateTokens { get; } = [];
 
         private string CurrentETag { get; set; } = StoredETag;
 
@@ -1310,6 +1367,7 @@ public sealed class AzureBlobGrainStorageCancellationTests : IDisposable
             CancellationToken cancellationToken = default)
         {
             Conditions = options.Conditions;
+            RecordObservedUpdateToken(options);
             await ObserveRequestAsync(cancellationToken);
             ThrowIfContainerMissing();
             if (NextUploadException is { } exception)
@@ -1334,6 +1392,7 @@ public sealed class AzureBlobGrainStorageCancellationTests : IDisposable
             CancellationToken cancellationToken = default)
         {
             Conditions = options.Conditions;
+            RecordObservedUpdateToken(options);
             await ObserveRequestAsync(cancellationToken);
             ThrowIfContainerMissing();
             if (NextUploadException is { } exception)
@@ -1351,6 +1410,13 @@ public sealed class AzureBlobGrainStorageCancellationTests : IDisposable
             }
 
             return response;
+        }
+
+        private void RecordObservedUpdateToken(BlobUploadOptions options)
+        {
+            string? token = null;
+            options.Metadata?.TryGetValue("OrleansUpdateToken", out token);
+            ObservedUpdateTokens.Add(token);
         }
 
         public override async Task<Response<bool>> DeleteIfExistsAsync(
