@@ -30,7 +30,7 @@ internal static class CodeText
     {
         if (type.ContainsDiagnostics)
         {
-            // A malformed spelling, such as an unescaped keyword namespace (#11640), keeps its text, including skipped tokens.
+            // Preserve raw text, including skipped tokens, for malformed or error type syntax.
             builder.Append(type.ToFullString().Trim());
             return;
         }

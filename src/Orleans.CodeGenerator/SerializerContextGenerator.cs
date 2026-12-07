@@ -4,6 +4,7 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Orleans.CodeGenerator.Diagnostics;
+using Orleans.CodeGenerator.Model;
 using Orleans.CodeGenerator.SyntaxGeneration;
 
 namespace Orleans.CodeGenerator;
@@ -159,7 +160,7 @@ internal static class SerializerContextGenerator
         writer.WriteLine("partial void ConfigureGeneratedSerializerContext(global::Orleans.Serialization.Configuration.TypeManifestOptions options);");
         writer.CloseBlock();
         return new GeneratedSourceEntry(
-            $"{assemblyName}.orleans.context-declaration.{symbol.ToDisplayString()}.g.cs",
+            $"{assemblyName}.orleans.context-declaration.{TypeMetadataIdentity.GetMetadataName(symbol)}.g.cs",
             writer.ToString());
     }
 
@@ -177,7 +178,7 @@ internal static class SerializerContextGenerator
         writer.CloseBlock();
         writer.CloseBlock();
         return new GeneratedSourceEntry(
-            $"{assemblyName}.orleans.context.{symbol.ToDisplayString()}.g.cs",
+            $"{assemblyName}.orleans.context.{TypeMetadataIdentity.GetMetadataName(symbol)}.g.cs",
             writer.ToString());
     }
 

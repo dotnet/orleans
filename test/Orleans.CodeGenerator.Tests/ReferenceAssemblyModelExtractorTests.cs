@@ -37,10 +37,12 @@ public class ReferenceAssemblyModelExtractorTests
         Assert.Equal(metadataName, identity.MetadataName);
         Assert.Same(symbol, compilation.Assembly.GetTypeByMetadataName(identity.MetadataName));
 
-        // Exercise discovery separately from the namespace emission issue tracked by #11640.
-        var driver = CreateTrackedDriver().RunGenerators(compilation, TestContext.Current.CancellationToken);
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var driver = CreateTrackedDriver().RunGeneratorsAndUpdateCompilation(compilation, out var outputCompilation, out var generatorDiagnostics, cancellationToken);
         var result = Assert.Single(driver.GetRunResult().Results);
+        Assert.Empty(generatorDiagnostics);
         Assert.Empty(result.Diagnostics);
+        Assert.DoesNotContain(outputCompilation.GetDiagnostics(cancellationToken), static d => d.Severity == DiagnosticSeverity.Error);
         var referenceData = GetTrackedOutput<ReferenceAssemblyDataResult>(
             result, OrleansSerializationSourceGenerator.ReferenceAssemblyDataTrackingName).Model;
         if (generateSerializer)

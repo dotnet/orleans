@@ -160,6 +160,121 @@ public class ReservedIdentifierNamespaceTests
         AssertNoErrors(outputCompilation.GetDiagnostics(cancellationToken));
     }
 
+    [Fact]
+    public async Task SerializerContextWithReservedKeywordNamespaceCompilesForLocalAndReferencedModels()
+    {
+        const string producerCode = """
+            using Orleans;
+
+            namespace @event.@class;
+
+            [GenerateSerializer]
+            public sealed class ReferencedData
+            {
+                [Id(0)]
+                public int Value { get; set; }
+            }
+            """;
+
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var producerCompilation = await TestCompilationHelper.CreateCompilation(producerCode, "KeywordProducer");
+        AssertNoErrors(producerCompilation.GetDiagnostics(cancellationToken));
+
+        var generator = new OrleansSerializationSourceGenerator().AsSourceGenerator();
+        CSharpGeneratorDriver.Create([generator], driverOptions: new GeneratorDriverOptions(default))
+            .RunGeneratorsAndUpdateCompilation(producerCompilation, out var producerOutput, out var producerDiagnostics, cancellationToken);
+        Assert.Empty(producerDiagnostics);
+        AssertNoErrors(producerOutput.GetDiagnostics(cancellationToken));
+
+        using var producerImage = new System.IO.MemoryStream();
+        var emitResult = producerOutput.Emit(producerImage, cancellationToken: cancellationToken);
+        Assert.True(emitResult.Success, string.Join(Environment.NewLine, emitResult.Diagnostics));
+
+        const string consumerCode = """
+            using Orleans;
+            using Orleans.Serialization;
+
+            namespace @default.@namespace;
+
+            [GenerateSerializer]
+            public sealed class LocalData
+            {
+                [Id(0)]
+                public global::@event.@class.ReferencedData? Inner { get; set; }
+            }
+
+            [GeneratedContextType<LocalData>]
+            [GeneratedContextType<global::@event.@class.ReferencedData>]
+            public partial class @event : GeneratedContext
+            {
+            }
+            """;
+
+        var consumerCompilation = await TestCompilationHelper.CreateCompilation(
+            consumerCode,
+            "KeywordConsumer",
+            MetadataReference.CreateFromImage(producerImage.ToArray()));
+
+        var driver = CSharpGeneratorDriver.Create([generator], driverOptions: new GeneratorDriverOptions(default))
+            .RunGeneratorsAndUpdateCompilation(consumerCompilation, out var consumerOutput, out var consumerDiagnostics, cancellationToken);
+        Assert.True(consumerDiagnostics.IsEmpty, string.Join(Environment.NewLine, consumerDiagnostics.Select(static d => d.ToString())));
+        AssertNoErrors(consumerOutput.GetDiagnostics(cancellationToken));
+
+        var contextSource = driver.GetRunResult().Results
+            .Single()
+            .GeneratedSources
+            .Single(source => source.HintName.Contains(".orleans.context.", StringComparison.Ordinal))
+            .SourceText.ToString();
+        Assert.Contains("OrleansCodeGen.@default.@namespace.Codec_LocalData", contextSource, StringComparison.Ordinal);
+        Assert.Contains("OrleansCodeGen.@event.@class.Codec_ReferencedData", contextSource, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ClosedHierarchyAndInheritedInterfacesInReservedKeywordNamespacesCompile()
+    {
+        const string code = """
+            using System.Threading.Tasks;
+
+            namespace @class
+            {
+                public interface IBaseGrain : IGrainWithIntegerKey
+                {
+                    Task<int> Ping();
+                }
+            }
+
+            namespace @event
+            {
+                [GenerateSerializer]
+                public closed record Shape;
+
+                [GenerateSerializer, Case(0)]
+                public sealed record Circle([property: Id(0)] int Radius) : Shape;
+
+                public interface IDerivedGrain : global::@class.IBaseGrain
+                {
+                    Task<Shape> GetShape();
+                }
+            }
+            """;
+
+        var (outputCompilation, runResult) = TaggedUnionTestCompilation.Generate(code);
+        Assert.Empty(runResult.Diagnostics);
+        AssertNoErrors(outputCompilation.GetDiagnostics(TestContext.Current.CancellationToken));
+
+        var metadataSource = runResult.Results
+            .Single()
+            .GeneratedSources
+            .Single(source => source.HintName.Contains(".orleans.metadata.g.cs", StringComparison.Ordinal))
+            .SourceText.ToString();
+        Assert.Contains("Invokable_IBaseGrain", metadataSource, StringComparison.Ordinal);
+        Assert.Contains("Invokable_IDerivedGrain", metadataSource, StringComparison.Ordinal);
+        Assert.NotNull(outputCompilation.GetTypeByMetadataName("OrleansCodeGen.event.Codec_Shape"));
+        Assert.NotNull(outputCompilation.GetTypeByMetadataName("OrleansCodeGen.event.Codec_Circle"));
+        Assert.NotNull(outputCompilation.GetTypeByMetadataName("OrleansCodeGen.class.Proxy_IBaseGrain"));
+        Assert.NotNull(outputCompilation.GetTypeByMetadataName("OrleansCodeGen.event.Proxy_IDerivedGrain"));
+    }
+
     private static void AssertNoErrors(IEnumerable<Diagnostic> diagnostics)
     {
         var errors = diagnostics

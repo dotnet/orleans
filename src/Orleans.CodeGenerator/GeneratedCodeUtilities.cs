@@ -1,5 +1,5 @@
 using System.Globalization;
-using System.Linq;
+using System.Text;
 using Microsoft.CodeAnalysis;
 using Orleans.CodeGenerator.SyntaxGeneration;
 using static Orleans.CodeGenerator.SyntaxGeneration.SymbolExtensions;
@@ -10,11 +10,17 @@ internal static class GeneratedCodeUtilities
 {
     internal const string CodeGeneratorName = "OrleansCodeGen";
 
-    internal static string GetGeneratedNamespaceName(ITypeSymbol type) => type.GetNamespaceAndNesting() switch
+    internal static string GetGeneratedNamespaceName(ITypeSymbol type)
     {
-        { Length: > 0 } ns => $"{CodeGeneratorName}.{string.Join(".", ns.Split('.').Select(static segment => segment.EscapeIdentifier()))}",
-        _ => CodeGeneratorName
-    };
+        if (type.ContainingSymbol is null or INamespaceSymbol { IsGlobalNamespace: true })
+        {
+            return CodeGeneratorName;
+        }
+
+        var result = new StringBuilder(CodeGeneratorName);
+        type.AppendNamespaceAndNesting(result, escapeIdentifiers: true);
+        return result.ToString();
+    }
 
     /// <summary>
     /// Gets the form of a generated namespace used in metadata names, where identifiers are never escaped.
