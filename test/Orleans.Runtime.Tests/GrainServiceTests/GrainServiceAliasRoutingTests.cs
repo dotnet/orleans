@@ -67,6 +67,18 @@ public interface IProbeInitOrderLate : IGrainService
     Task<string> Ping();
 }
 
+public interface IProbeRouteBaseFirstBase : IGrainService
+{
+    Task<string> RouteId();
+    Task<int> Value();
+}
+
+public interface IProbeRouteBaseFirstLeaf : IProbeRouteBaseFirstBase
+{
+    Task<string> LeafOnly();
+    Task<int> Add(int value);
+}
+
 public sealed class ProbeRouteBaseClient(IServiceProvider serviceProvider) : GrainServiceClient<IProbeRouteBase>(serviceProvider)
 {
     public Task<string> RouteId(SiloAddress silo) => GetGrainService(silo).RouteId();
@@ -129,6 +141,20 @@ public sealed class ProbeInitOrderEarlyClient(IServiceProvider serviceProvider) 
 public sealed class ProbeInitOrderLateClient(IServiceProvider serviceProvider) : GrainServiceClient<IProbeInitOrderLate>(serviceProvider)
 {
     public Task<string> Ping(SiloAddress silo) => GetGrainService(silo).Ping();
+}
+
+public sealed class ProbeRouteBaseFirstBaseClient(IServiceProvider serviceProvider) : GrainServiceClient<IProbeRouteBaseFirstBase>(serviceProvider)
+{
+    public Task<string> RouteId(SiloAddress silo) => GetGrainService(silo).RouteId();
+    public Task<int> Value(SiloAddress silo) => GetGrainService(silo).Value();
+}
+
+public sealed class ProbeRouteBaseFirstLeafClient(IServiceProvider serviceProvider) : GrainServiceClient<IProbeRouteBaseFirstLeaf>(serviceProvider)
+{
+    public Task<string> RouteId(SiloAddress silo) => GetGrainService(silo).RouteId();
+    public Task<string> LeafOnly(SiloAddress silo) => GetGrainService(silo).LeafOnly();
+    public Task<int> Value(SiloAddress silo) => GetGrainService(silo).Value();
+    public Task<int> Add(SiloAddress silo, int value) => GetGrainService(silo).Add(value);
 }
 
 public sealed class ProbeRouteLeafService : GrainService, IProbeRouteLeaf
@@ -243,8 +269,7 @@ public sealed class ProbeInitOrderEarlyService : GrainService, IProbeInitOrderEa
         {
             await late.Ping(this.Silo);
         }
-        catch (Exception exception) when (exception.Message.Contains("not active on this silo", StringComparison.Ordinal)
-            || exception.ToString().Contains("not active on this silo", StringComparison.Ordinal))
+        catch (OrleansMessageRejectionException exception) when (exception.Message.Contains("not active on this silo", StringComparison.Ordinal))
         {
             _sawLaterRejectedBeforeInit = true;
         }
@@ -260,6 +285,28 @@ public sealed class ProbeInitOrderLateService : GrainService, IProbeInitOrderLat
     }
 
     public Task<string> Ping() => Task.FromResult("late");
+}
+
+// Declares the base interface first so the legacy primary is the base interface and the leaf is published as an alias.
+public sealed class ProbeRouteBaseFirstLeafService : GrainService, IProbeRouteBaseFirstBase, IProbeRouteBaseFirstLeaf
+{
+    private int _value;
+
+    public ProbeRouteBaseFirstLeafService(GrainId id, Silo silo, ILoggerFactory loggerFactory) : base(id, silo, loggerFactory)
+    {
+    }
+
+    public Task<string> RouteId() => Task.FromResult("base-first");
+
+    public Task<string> LeafOnly() => Task.FromResult("base-first-leaf");
+
+    public Task<int> Value() => Task.FromResult(_value);
+
+    public Task<int> Add(int value)
+    {
+        _value += value;
+        return Task.FromResult(_value);
+    }
 }
 
 /// <summary>
@@ -294,6 +341,7 @@ public class GrainServiceAliasRoutingTests : OrleansTestingBase, IClassFixture<G
                     .AddGrainService<ProbeRouteSiblingService>()
                     .AddGrainService<ProbeOwnedBaseService>()
                     .AddGrainService<ProbeOwnedLeafService>()
+                    .AddGrainService<ProbeRouteBaseFirstLeafService>()
                     .ConfigureServices(services => services
                         .AddSingleton<ProbeInitOrderEarlyClient>()
                         .AddSingleton<ProbeInitOrderLateClient>()
@@ -304,7 +352,9 @@ public class GrainServiceAliasRoutingTests : OrleansTestingBase, IClassFixture<G
                         .AddSingleton<ProbeRouteSiblingAClient>()
                         .AddSingleton<ProbeRouteSiblingBClient>()
                         .AddSingleton<ProbeOwnedBaseClient>()
-                        .AddSingleton<ProbeOwnedLeafClient>());
+                        .AddSingleton<ProbeOwnedLeafClient>()
+                        .AddSingleton<ProbeRouteBaseFirstBaseClient>()
+                        .AddSingleton<ProbeRouteBaseFirstLeafClient>());
             }
         }
     }
@@ -377,6 +427,26 @@ public class GrainServiceAliasRoutingTests : OrleansTestingBase, IClassFixture<G
         var provider = Silos()[0].ServiceProvider;
         Assert.Equal("base", await provider.GetRequiredService<ProbeOwnedBaseClient>().Owner(address));
         Assert.Equal("leaf", await provider.GetRequiredService<ProbeOwnedLeafClient>().Owner(address));
+    }
+
+    [Fact, TestCategory("BVT"), TestCategory("GrainServices")]
+    public async Task BaseFirstService_RoutesLeafAliasAndBasePrimaryToOneInstance()
+    {
+        var silos = Silos();
+        var local = silos[0].SiloAddress;
+        var remote = silos[1].SiloAddress;
+        var baseClient = silos[0].ServiceProvider.GetRequiredService<ProbeRouteBaseFirstBaseClient>();
+        var leafClient = silos[0].ServiceProvider.GetRequiredService<ProbeRouteBaseFirstLeafClient>();
+
+        Assert.Equal("base-first", await baseClient.RouteId(local));
+        Assert.Equal("base-first", await leafClient.RouteId(local));
+        Assert.Equal("base-first-leaf", await leafClient.LeafOnly(local));
+
+        var localBefore = await baseClient.Value(local);
+        var remoteBefore = await baseClient.Value(remote);
+        Assert.Equal(remoteBefore + 1, await leafClient.Add(remote, 1));
+        Assert.Equal(localBefore, await baseClient.Value(local));
+        Assert.Equal(remoteBefore + 1, await baseClient.Value(remote));
     }
 
     [Fact, TestCategory("BVT"), TestCategory("GrainServices")]

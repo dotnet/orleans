@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -32,7 +33,7 @@ internal sealed class ActivationDirectory : IEnumerable<KeyValuePair<GrainId, IG
             return result;
         }
 
-        if (_aliases.TryGetValue(key, out var primaryId) && _activations.TryGetValue(primaryId, out result))
+        if (key.Type.IsGrainService() && _aliases.TryGetValue(key, out var primaryId) && _activations.TryGetValue(primaryId, out result))
         {
             return result;
         }
@@ -41,11 +42,14 @@ internal sealed class ActivationDirectory : IEnumerable<KeyValuePair<GrainId, IG
     }
 
     /// <summary>
-    /// Publishes an additional grain id for an instance that is already recorded under <see cref="IGrainContext.GrainId"/>.
+    /// Publishes an additional grain-service id for an instance that is already recorded under <see cref="IGrainContext.GrainId"/>.
     /// Does nothing when the id is already a real activation or an alias, so an existing entry is never replaced.
     /// </summary>
     public bool RecordAlias(GrainId aliasId, IGrainContext target)
     {
+        Debug.Assert(aliasId.Type.IsGrainService());
+        Debug.Assert(target.GrainId.Type.IsGrainService());
+
         if (aliasId.Equals(target.GrainId))
         {
             return false;
@@ -61,7 +65,19 @@ internal sealed class ActivationDirectory : IEnumerable<KeyValuePair<GrainId, IG
             return false;
         }
 
-        return _aliases.TryAdd(aliasId, target.GrainId);
+        if (!_aliases.TryAdd(aliasId, target.GrainId))
+        {
+            return false;
+        }
+
+        // Re-verify after publishing so a concurrent RemoveTarget or RecordNewTarget cannot leave an orphaned or shadowed alias.
+        if (!_activations.TryGetValue(target.GrainId, out recorded) || !ReferenceEquals(recorded, target) || _activations.ContainsKey(aliasId))
+        {
+            _aliases.TryRemove(KeyValuePair.Create(aliasId, target.GrainId));
+            return false;
+        }
+
+        return true;
     }
 
     public void RecordNewTarget(IGrainContext target)
@@ -69,6 +85,12 @@ internal sealed class ActivationDirectory : IEnumerable<KeyValuePair<GrainId, IG
         var metrics = GetMetrics(target);
         if (_activations.TryAdd(target.GrainId, target))
         {
+            // A real grain-service target supersedes any earlier alias at the same id so removing it cannot resurrect that alias.
+            if (target.GrainId.Type.IsGrainService())
+            {
+                _aliases.TryRemove(target.GrainId, out _);
+            }
+
             Interlocked.Increment(ref _activationsCount);
             metrics.OnActivationAdded();
         }

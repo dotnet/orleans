@@ -310,7 +310,8 @@ namespace Orleans.Runtime
             // Each service and its eligible aliases are published immediately before that service's Init,
             // so later services are not callable until their turn, while an earlier service's aliases
             // already exist when a later Init calls through a parent interface.
-            var services = this.Services.GetServices<IGrainService>().ToList();
+            var rawServices = this.Services.GetServices<IGrainService>();
+            var services = rawServices as IReadOnlyList<IGrainService> ?? rawServices.ToList();
             var activationDirectory = this.Services.GetRequiredService<ActivationDirectory>();
             var serviceTypes = new Type[services.Count];
             for (var i = 0; i < services.Count; i++)

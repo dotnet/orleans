@@ -15,7 +15,7 @@ internal static class GrainServiceInterfaceMap
         var candidates = GetCandidates(serviceType);
         if (candidates.Length == 0)
         {
-            throw new InvalidOperationException(string.Format($"Cannot find an interface on {serviceType.FullName} which implements IGrainService"));
+            throw new InvalidOperationException($"Cannot find an interface on {serviceType.FullName} which implements IGrainService");
         }
 
         return SelectPrimary(candidates);
@@ -23,8 +23,8 @@ internal static class GrainServiceInterfaceMap
 
     /// <summary>
     /// Returns interfaces that should resolve to <paramref name="serviceType"/> without becoming its primary identity.
-    /// An interface implemented by more than one registered service is omitted. That keeps a shared interface on the
-    /// service whose primary it already is, and leaves it unregistered when it was nobody's primary.
+    /// An interface implemented by another distinct registered service type is omitted. That keeps a shared interface on
+    /// the service whose primary it already is, and leaves it unregistered when it was nobody's primary.
     /// </summary>
     internal static Type[] GetAliasInterfaces(Type serviceType, IReadOnlyList<Type> registeredServiceTypes)
     {
@@ -43,7 +43,7 @@ internal static class GrainServiceInterfaceMap
                 continue;
             }
 
-            if (CountRegistrations(candidate, registeredServiceTypes) == 1)
+            if (!IsSharedWithOtherService(serviceType, candidate, registeredServiceTypes))
             {
                 aliases.Add(candidate);
             }
@@ -63,7 +63,7 @@ internal static class GrainServiceInterfaceMap
     }
 
     private static Type[] GetCandidates(Type serviceType)
-        => Array.FindAll(serviceType.GetInterfaces(), static x => x.GetInterfaces().Contains(typeof(IGrainService)));
+        => Array.FindAll(serviceType.GetInterfaces(), static x => typeof(IGrainService).IsAssignableFrom(x) && x != typeof(IGrainService));
 
     private static Type SelectPrimary(Type[] candidates)
     {
@@ -74,17 +74,16 @@ internal static class GrainServiceInterfaceMap
         return candidates[0];
     }
 
-    private static int CountRegistrations(Type interfaceType, IReadOnlyList<Type> registeredServiceTypes)
+    private static bool IsSharedWithOtherService(Type serviceType, Type interfaceType, IReadOnlyList<Type> registeredServiceTypes)
     {
-        var count = 0;
-        foreach (var serviceType in registeredServiceTypes)
+        foreach (var otherServiceType in registeredServiceTypes)
         {
-            if (Array.IndexOf(GetCandidates(serviceType), interfaceType) >= 0)
+            if (otherServiceType != serviceType && interfaceType.IsAssignableFrom(otherServiceType))
             {
-                count++;
+                return true;
             }
         }
 
-        return count;
+        return false;
     }
 }

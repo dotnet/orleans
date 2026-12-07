@@ -15,6 +15,9 @@ namespace Tester
     /// <summary>
     /// Tests which verify the grain-service system-target identity selected at registration.
     /// </summary>
+    [TestSuite("BVT")]
+    [TestProvider("None")]
+    [TestArea("Runtime")]
     public class GrainServiceInterfaceResolutionTests
     {
         public interface IFlatService : IGrainService
@@ -270,6 +273,44 @@ namespace Tester
             Assert.Same(winner, directory.FindTarget(GrainIdOn(typeof(ISiblingServiceA), silo)));
             Assert.Null(directory.FindTarget(GrainIdOn(typeof(ISiblingServiceB), silo)));
             Assert.Equal(1, directory.Count);
+        }
+
+        [Fact, TestCategory("BVT"), TestCategory("GrainServices")]
+        public void DuplicateSameServiceType_PreservesAliasOnWinner()
+        {
+            var registered = new[] { typeof(LeafService), typeof(LeafService) };
+            Assert.Equal([typeof(IBaseService)], GrainServiceInterfaceMap.GetAliasInterfaces(typeof(LeafService), registered));
+
+            using var directory = CreateDirectory();
+            var silo = NewSilo();
+            var winner = Register(directory, typeof(ILeafService), silo);
+            var loser = new AddressableService(winner.GrainId);
+            directory.RecordNewTarget(loser);
+            PublishAliases(directory, winner, typeof(LeafService), registered);
+            PublishAliases(directory, loser, typeof(LeafService), registered);
+
+            Assert.Same(winner, directory.FindTarget(winner.GrainId));
+            Assert.Same(winner, directory.FindTarget(GrainIdOn(typeof(IBaseService), silo)));
+            Assert.Equal(1, directory.Count);
+        }
+
+        [Fact, TestCategory("BVT"), TestCategory("GrainServices")]
+        public void RecordNewTarget_SupersedesPreExistingAlias()
+        {
+            using var directory = CreateDirectory();
+            var silo = NewSilo();
+            var leafService = Register(directory, typeof(ILeafService), silo);
+            var baseId = GrainIdOn(typeof(IBaseService), silo);
+            Assert.True(directory.RecordAlias(baseId, leafService));
+            Assert.Same(leafService, directory.FindTarget(baseId));
+
+            var baseService = new AddressableService(baseId);
+            directory.RecordNewTarget(baseService);
+            Assert.Same(baseService, directory.FindTarget(baseId));
+
+            Assert.True(directory.RemoveTarget(baseService));
+            Assert.Null(directory.FindTarget(baseId));
+            Assert.Same(leafService, directory.FindTarget(leafService.GrainId));
         }
 
         [Fact, TestCategory("BVT"), TestCategory("GrainServices")]
