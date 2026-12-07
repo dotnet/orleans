@@ -32,5 +32,11 @@ namespace Orleans.Storage
             return requestFailedException?.Status == (int)HttpStatusCode.NotFound
                 && requestFailedException.ErrorCode == BlobErrorCode.BlobNotFound;
         }
+
+        public static bool IsBlobAlreadyExists(this RequestFailedException requestFailedException)
+        {
+            return requestFailedException?.Status == (int)HttpStatusCode.Conflict
+                && requestFailedException.ErrorCode == BlobErrorCode.BlobAlreadyExists;
+        }
     }
 }

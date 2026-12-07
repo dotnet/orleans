@@ -158,7 +158,10 @@ public sealed class AzureBlobGrainStorageTests : AzureStorageBasicTests, IAsyncD
         var exception = await Assert.ThrowsAsync<InconsistentStateException>(
             () => firstStorage.WriteStateAsync(GrainType, _grainId, firstState));
 
-        Assert.Contains("Blob storage condition not Satisfied", exception.Message);
+        Assert.Equal(staleETag, exception.CurrentEtag);
+        Assert.Equal(412, Assert.IsType<RequestFailedException>(exception.InnerException).Status);
+        Assert.Equal(staleETag, firstState.ETag);
+        Assert.True(firstState.RecordExists);
     }
 
     [Fact, TestCategory("Functional")]
@@ -171,7 +174,11 @@ public sealed class AzureBlobGrainStorageTests : AzureStorageBasicTests, IAsyncD
 
         await storage.WriteStateAsync(GrainType, _grainId, grainState);
 
+        Assert.True(grainState.RecordExists);
+        Assert.False(string.IsNullOrEmpty(grainState.ETag));
         var properties = await blob.GetPropertiesAsync(cancellationToken: TestContext.Current.CancellationToken);
+        Assert.True(properties.Value.Metadata.TryGetValue("OrleansUpdateToken", out var updateToken));
+        Assert.False(string.IsNullOrEmpty(updateToken));
         Assert.True(properties.Value.Metadata.TryGetValue("ContentSha256", out var storedHash));
         Assert.Equal(
             Convert.ToBase64String(SHA256.HashData(StreamingOnlyGrainStorageSerializer.SerializedContent.Span)),
@@ -179,44 +186,47 @@ public sealed class AzureBlobGrainStorageTests : AzureStorageBasicTests, IAsyncD
     }
 
     [Fact, TestCategory("Functional")]
-    public async Task WriteStateAsync_RetryWithDifferentHash_ThrowsInconsistentState_WhenIdempotentWritesOptionIsEnabled()
+    public async Task WriteStateAsync_MixedModeCompatibility_InteroperatesAcrossEnabledAndDisabledProviders()
     {
         var serializer = CreateSetupSerializer();
-        var storage = await CreateStorageAsync(serializer, enableIdempotentWrites: true);
-        var grainState = new GrainState<TestState> { State = new TestState { Value = 42 } };
-        var blob = _container.GetBlobClient(GetBlobName());
+        var disabledStorage = await CreateStorageAsync(serializer, enableIdempotentWrites: false);
+        var enabledStorage = await CreateStorageAsync(serializer, enableIdempotentWrites: true);
+        var state = new GrainState<TestState> { State = new TestState { Value = 42 } };
 
-        await storage.WriteStateAsync(GrainType, _grainId, grainState);
+        await disabledStorage.WriteStateAsync(GrainType, _grainId, state);
+        var initialETag = Assert.IsType<string>(state.ETag);
 
-        var initialETag = Assert.IsType<string>(grainState.ETag);
-        var originalContents = serializer.Serialize(grainState.State);
-        var originalHash = ComputeHashBase64(originalContents);
-        var properties = await blob.GetPropertiesAsync(cancellationToken: TestContext.Current.CancellationToken);
+        var staleEnabledState = new GrainState<TestState>
+        {
+            ETag = initialETag,
+            RecordExists = true,
+            State = new TestState { Value = 99 },
+        };
 
-        Assert.True(properties.Value.Metadata.TryGetValue("OrleansUpdateToken", out var updateToken));
-        Assert.True(properties.Value.Metadata.TryGetValue("ContentSha256", out var storedHash));
-        Assert.Equal(originalHash, storedHash);
+        state.State = new TestState { Value = 50 };
+        await disabledStorage.WriteStateAsync(GrainType, _grainId, state);
 
-        await blob.UploadAsync(
-            originalContents,
-            new BlobUploadOptions
-            {
-                Conditions = new BlobRequestConditions { IfMatch = new ETag(initialETag) },
-                Metadata = new Dictionary<string, string>
-                {
-                    ["OrleansUpdateToken"] = updateToken,
-                    ["ContentSha256"] = originalHash,
-                },
-            },
-            TestContext.Current.CancellationToken);
+        // Stale write with idempotent writes enabled against a blob without metadata must still fail with InconsistentStateException.
+        var conflict = await Assert.ThrowsAsync<InconsistentStateException>(
+            () => enabledStorage.WriteStateAsync(GrainType, _grainId, staleEnabledState));
+        Assert.Equal(initialETag, conflict.CurrentEtag);
+        Assert.Equal(412, Assert.IsType<RequestFailedException>(conflict.InnerException).Status);
+        Assert.Equal(initialETag, staleEnabledState.ETag);
 
-        grainState.State = new TestState { Value = 99 };
-        grainState.ETag = initialETag;
+        var loaded = new GrainState<TestState>();
+        await enabledStorage.ReadStateAsync(GrainType, _grainId, loaded);
+        Assert.True(loaded.RecordExists);
+        Assert.NotNull(loaded.State);
+        Assert.Equal(50, loaded.State.Value);
 
-        var exception = await Assert.ThrowsAsync<InconsistentStateException>(
-            () => storage.WriteStateAsync(GrainType, _grainId, grainState));
+        loaded.State = new TestState { Value = 75 };
+        await enabledStorage.WriteStateAsync(GrainType, _grainId, loaded);
 
-        Assert.Contains("Blob storage condition not Satisfied", exception.Message);
+        var readByDisabled = new GrainState<TestState>();
+        await disabledStorage.ReadStateAsync(GrainType, _grainId, readByDisabled);
+        Assert.True(readByDisabled.RecordExists);
+        Assert.NotNull(readByDisabled.State);
+        Assert.Equal(75, readByDisabled.State.Value);
     }
 
     [Fact, TestCategory("Functional")]
@@ -230,32 +240,27 @@ public sealed class AzureBlobGrainStorageTests : AzureStorageBasicTests, IAsyncD
         await storage.WriteStateAsync(GrainType, _grainId, grainState);
 
         var initialETag = Assert.IsType<string>(grainState.ETag);
-        var originalContents = serializer.Serialize(grainState.State);
-        var originalHash = ComputeHashBase64(originalContents);
         var properties = await blob.GetPropertiesAsync(cancellationToken: TestContext.Current.CancellationToken);
         Assert.False(properties.Value.Metadata.ContainsKey("OrleansUpdateToken"));
         Assert.False(properties.Value.Metadata.ContainsKey("ContentSha256"));
 
-        await blob.UploadAsync(
-            originalContents,
-            new BlobUploadOptions
-            {
-                Conditions = new BlobRequestConditions { IfMatch = new ETag(initialETag) },
-                Metadata = new Dictionary<string, string>
-                {
-                    ["OrleansUpdateToken"] = Guid.NewGuid().ToString(),
-                    ["ContentSha256"] = originalHash,
-                },
-            },
-            TestContext.Current.CancellationToken);
+        var concurrentState = new GrainState<TestState>
+        {
+            ETag = initialETag,
+            RecordExists = true,
+            State = new TestState { Value = 43 },
+        };
+        await storage.WriteStateAsync(GrainType, _grainId, concurrentState);
 
         grainState.State = new TestState { Value = 99 };
-        grainState.ETag = initialETag;
 
         var exception = await Assert.ThrowsAsync<InconsistentStateException>(
             () => storage.WriteStateAsync(GrainType, _grainId, grainState));
 
-        Assert.Contains("Blob storage condition not Satisfied", exception.Message);
+        Assert.Equal(initialETag, exception.CurrentEtag);
+        Assert.Equal(412, Assert.IsType<RequestFailedException>(exception.InnerException).Status);
+        Assert.Equal(initialETag, grainState.ETag);
+        Assert.True(grainState.RecordExists);
     }
 
     private async Task AssertFailedReadDoesNotMutateStateAsync(
@@ -320,9 +325,6 @@ public sealed class AzureBlobGrainStorageTests : AzureStorageBasicTests, IAsyncD
 
     private static IGrainStorageSerializer CreateSetupSerializer()
         => new JsonGrainStorageSerializer(new OrleansJsonSerializer(Options.Create(new OrleansJsonSerializerOptions())));
-
-    private static string ComputeHashBase64(BinaryData contents)
-        => Convert.ToBase64String(SHA256.HashData(contents.ToArray()));
 
     private string GetBlobName() => $"{GrainType}-{_grainId}.json";
 

@@ -2,6 +2,7 @@
 using System;
 using System.Buffers;
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Security.Cryptography;
 using Azure;
 using Azure.Storage.Blobs;
@@ -24,6 +25,7 @@ namespace Orleans.Storage
     {
         private const string UpdateTokenMetadataKey = "OrleansUpdateToken";
         private const string ContentHashMetadataKey = "ContentSha256";
+        private static readonly string EmptyContentHashBase64 = ComputeHashBase64(BinaryData.Empty);
 
         private readonly ILogger logger;
         private readonly string name;
@@ -144,8 +146,10 @@ namespace Orleans.Storage
                 else
                 {
                     var contents = ConvertToStorageFormat(grainState.State);
-                    var localHashBase64 = options.EnableIdempotentWrites ? ComputeHashBase64(contents) : null;
-                    await WriteStateAndCreateContainerIfNotExists(grainType, grainId, grainState, contents, localHashBase64, updateToken, "application/octet-stream", blob, cancellationToken);
+                    var idempotentMetadata = updateToken is not null
+                        ? new IdempotentWriteMetadata(updateToken, ComputeHashBase64(contents))
+                        : (IdempotentWriteMetadata?)null;
+                    await WriteStateAndCreateContainerIfNotExists(grainType, grainId, grainState, contents, idempotentMetadata, "application/octet-stream", blob, cancellationToken);
                 }
 
                 LogTraceDataWritten(grainType, grainId, grainState.ETag, blobName, container.Name);
@@ -204,40 +208,33 @@ namespace Orleans.Storage
                 }
                 else
                 {
-                    var emptyHashBase64 = options.EnableIdempotentWrites ? ComputeHashBase64(BinaryData.Empty) : null;
-                    var updateToken = options.EnableIdempotentWrites ? Guid.NewGuid().ToString("N") : null;
+                    var idempotentMetadata = options.EnableIdempotentWrites
+                        ? new IdempotentWriteMetadata(Guid.NewGuid().ToString("N"), EmptyContentHashBase64)
+                        : (IdempotentWriteMetadata?)null;
                     var uploadOptions = new BlobUploadOptions
                     {
                         Conditions = conditions,
-                        Metadata = CreateWriteMetadata(updateToken, emptyHashBase64),
+                        Metadata = CreateWriteMetadata(idempotentMetadata),
                     };
 
                     try
                     {
                         var response = await blob.UploadAsync(BinaryData.Empty, uploadOptions, cancellationToken).ConfigureAwait(false);
                         grainState.ETag = response.Value.ETag.ToString();
-                        grainState.RecordExists = false;
                     }
                     catch (RequestFailedException ex) when (IsWriteConflict(ex))
                     {
-                        var attemptedETag = grainState.ETag;
-                        if (!CanVerifyIdempotentRetry(ex, conditions.IfNoneMatch == ETag.All)
-                            || !options.EnableIdempotentWrites
-                            || !await TryHandleIdempotentRetryAsync(blob, grainState, updateToken, emptyHashBase64, ex, cancellationToken).ConfigureAwait(false))
-                        {
-                            throw CreateInconsistentStateException(blob, grainState.ETag, ex);
-                        }
-
-                        LogWarningIdempotentRetryResolved(
+                        grainState.ETag = await ResolveUploadConflictOrThrowAsync(
+                            blob,
                             "clear",
-                            ex.Status,
-                            ex.ErrorCode,
                             grainType,
                             grainId,
-                            blob.Name,
                             container.Name,
-                            attemptedETag,
-                            grainState.ETag);
+                            grainState.ETag,
+                            conditions.IfNoneMatch == ETag.All,
+                            idempotentMetadata,
+                            ex,
+                            cancellationToken).ConfigureAwait(false);
                     }
                 }
 
@@ -253,7 +250,7 @@ namespace Orleans.Storage
             }
         }
 
-        private async Task WriteStateAndCreateContainerIfNotExists<T>(string grainType, GrainId grainId, IGrainState<T> grainState, BinaryData contents, string? localHashBase64, string? updateToken, string mimeType, BlobClient blob, CancellationToken cancellationToken)
+        private async Task WriteStateAndCreateContainerIfNotExists<T>(string grainType, GrainId grainId, IGrainState<T> grainState, BinaryData contents, IdempotentWriteMetadata? idempotentMetadata, string mimeType, BlobClient blob, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var container = this.blobContainerFactory.GetBlobContainerClient(grainId);
@@ -264,48 +261,43 @@ namespace Orleans.Storage
                     ? new BlobRequestConditions { IfNoneMatch = ETag.All }
                     : new BlobRequestConditions { IfMatch = new ETag(grainState.ETag) };
 
-                var options = new BlobUploadOptions
+                var uploadOptions = new BlobUploadOptions
                 {
                     HttpHeaders = new BlobHttpHeaders { ContentType = mimeType },
                     Conditions = conditions,
-                    Metadata = CreateWriteMetadata(updateToken, localHashBase64),
+                    Metadata = CreateWriteMetadata(idempotentMetadata),
                 };
 
+                string committedETag;
                 try
                 {
-                    var result = await blob.UploadAsync(contents, options, cancellationToken).ConfigureAwait(false);
-                    grainState.ETag = result.Value.ETag.ToString();
-                    grainState.RecordExists = true;
+                    var result = await blob.UploadAsync(contents, uploadOptions, cancellationToken).ConfigureAwait(false);
+                    committedETag = result.Value.ETag.ToString();
                 }
                 catch (RequestFailedException ex) when (IsWriteConflict(ex))
                 {
-                    var attemptedETag = grainState.ETag;
-                    if (CanVerifyIdempotentRetry(ex, conditions.IfNoneMatch == ETag.All)
-                        && this.options.EnableIdempotentWrites
-                        && await TryHandleIdempotentRetryAsync(blob, grainState, updateToken, localHashBase64, ex, cancellationToken).ConfigureAwait(false))
-                    {
-                        LogWarningIdempotentRetryResolved(
-                            "write",
-                            ex.Status,
-                            ex.ErrorCode,
-                            grainType,
-                            grainId,
-                            blob.Name,
-                            container.Name,
-                            attemptedETag,
-                            grainState.ETag);
-                        return;
-                    }
-
-                    throw CreateInconsistentStateException(blob, grainState.ETag, ex);
+                    committedETag = await ResolveUploadConflictOrThrowAsync(
+                        blob,
+                        "write",
+                        grainType,
+                        grainId,
+                        container.Name,
+                        grainState.ETag,
+                        conditions.IfNoneMatch == ETag.All,
+                        idempotentMetadata,
+                        ex,
+                        cancellationToken).ConfigureAwait(false);
                 }
+
+                grainState.ETag = committedETag;
+                grainState.RecordExists = true;
             }
             catch (RequestFailedException exception) when (exception.IsContainerNotFound())
             {
                 // if the container does not exist, create it, and make another attempt
                 LogTraceContainerNotFound(grainType, grainId, grainState.ETag, blob.Name, container.Name);
                 await container.CreateIfNotExistsAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
-                await WriteStateAndCreateContainerIfNotExists(grainType, grainId, grainState, contents, localHashBase64, updateToken, mimeType, blob, cancellationToken).ConfigureAwait(false);
+                await WriteStateAndCreateContainerIfNotExists(grainType, grainId, grainState, contents, idempotentMetadata, mimeType, blob, cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -319,57 +311,60 @@ namespace Orleans.Storage
                 var conditions = string.IsNullOrEmpty(grainState.ETag)
                     ? new BlobRequestConditions { IfNoneMatch = ETag.All }
                     : new BlobRequestConditions { IfMatch = new ETag(grainState.ETag) };
+
+                IdempotentWriteMetadata? idempotentMetadata = null;
+                RequestFailedException? writeConflict = null;
+                string? committedETag = null;
+
                 var bufferStream = PooledBufferStream.Rent();
                 try
                 {
                     await serializer.SerializeAsync(grainState.State, bufferStream, cancellationToken).ConfigureAwait(false);
-                    string? localHashBase64 = null;
-                    if (options.EnableIdempotentWrites)
+                    if (updateToken is not null)
                     {
-                        localHashBase64 = ComputeHashBase64(bufferStream);
+                        idempotentMetadata = new IdempotentWriteMetadata(updateToken, ComputeHashBase64(bufferStream));
                     }
 
                     var uploadOptions = new BlobUploadOptions
                     {
                         HttpHeaders = new BlobHttpHeaders { ContentType = mimeType },
                         Conditions = conditions,
-                        Metadata = CreateWriteMetadata(updateToken, localHashBase64),
+                        Metadata = CreateWriteMetadata(idempotentMetadata),
                     };
 
                     try
                     {
                         bufferStream.Position = 0;
                         var result = await blob.UploadAsync(bufferStream, uploadOptions, cancellationToken).ConfigureAwait(false);
-                        grainState.ETag = result.Value.ETag.ToString();
-                        grainState.RecordExists = true;
+                        committedETag = result.Value.ETag.ToString();
                     }
                     catch (RequestFailedException ex) when (IsWriteConflict(ex))
                     {
-                        var attemptedETag = grainState.ETag;
-                        if (CanVerifyIdempotentRetry(ex, conditions.IfNoneMatch == ETag.All)
-                            && this.options.EnableIdempotentWrites
-                            && await TryHandleIdempotentRetryAsync(blob, grainState, updateToken, localHashBase64, ex, cancellationToken).ConfigureAwait(false))
-                        {
-                            LogWarningIdempotentRetryResolved(
-                                "write",
-                                ex.Status,
-                                ex.ErrorCode,
-                                grainType,
-                                grainId,
-                                blob.Name,
-                                container.Name,
-                                attemptedETag,
-                                grainState.ETag);
-                            return;
-                        }
-
-                        throw CreateInconsistentStateException(blob, grainState.ETag, ex);
+                        writeConflict = ex;
                     }
                 }
                 finally
                 {
                     PooledBufferStream.Return(bufferStream);
                 }
+
+                if (writeConflict is not null)
+                {
+                    committedETag = await ResolveUploadConflictOrThrowAsync(
+                        blob,
+                        "write",
+                        grainType,
+                        grainId,
+                        container.Name,
+                        grainState.ETag,
+                        conditions.IfNoneMatch == ETag.All,
+                        idempotentMetadata,
+                        writeConflict,
+                        cancellationToken).ConfigureAwait(false);
+                }
+
+                grainState.ETag = committedETag;
+                grainState.RecordExists = true;
             }
             catch (RequestFailedException exception) when (exception.IsContainerNotFound())
             {
@@ -444,69 +439,135 @@ namespace Orleans.Storage
             => exception.IsPreconditionFailed() || exception.IsConflict() || exception.IsNotFound() && !exception.IsContainerNotFound();
 
         private static bool CanVerifyIdempotentRetry(RequestFailedException exception, bool isCreate)
-            => exception.IsPreconditionFailed() || isCreate && exception.Status == 409 && exception.ErrorCode == "BlobAlreadyExists";
+            => exception.IsPreconditionFailed() || isCreate && exception.IsBlobAlreadyExists();
 
         private static InconsistentStateException CreateInconsistentStateException(BlobClient blob, string? currentETag, Exception exception)
             => new($"Blob storage condition not Satisfied. BlobName: {blob.Name}, Container: {blob.BlobContainerName}, CurrentETag: {currentETag}", "Unknown", currentETag, exception);
 
-        private async Task<bool> TryHandleIdempotentRetryAsync<T>(BlobClient blob, IGrainState<T> grainState, string? updateToken, string? localHashBase64, RequestFailedException writeConflict, CancellationToken cancellationToken)
+        private async Task<string> ResolveUploadConflictOrThrowAsync(
+            BlobClient blob,
+            string operation,
+            string grainType,
+            GrainId grainId,
+            string containerName,
+            string? attemptedETag,
+            bool isCreate,
+            IdempotentWriteMetadata? idempotentMetadata,
+            RequestFailedException writeConflict,
+            CancellationToken cancellationToken)
         {
-            BlobProperties properties;
+            if (idempotentMetadata is not { } metadata || !CanVerifyIdempotentRetry(writeConflict, isCreate))
+            {
+                throw CreateInconsistentStateException(blob, attemptedETag, writeConflict);
+            }
+
+            BlobProperties? properties;
             try
             {
                 properties = (await blob.GetPropertiesAsync(cancellationToken: cancellationToken).ConfigureAwait(false)).Value;
             }
-            catch (RequestFailedException ex) when (ex.IsNotFound() && !cancellationToken.IsCancellationRequested)
-            {
-                return false;
-            }
             catch (Exception verificationException) when (verificationException is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var details = new AggregateException("The Azure Blob write conflict could not be verified.", writeConflict, verificationException);
-                throw CreateInconsistentStateException(blob, grainState.ETag, details);
+                if (verificationException is RequestFailedException notFound && notFound.IsNotFound())
+                {
+                    throw CreateInconsistentStateException(blob, attemptedETag, writeConflict);
+                }
+
+                var details = new AggregateException($"The Azure Blob {operation} conflict could not be verified.", writeConflict, verificationException);
+                throw CreateInconsistentStateException(blob, attemptedETag, details);
             }
 
-            if (updateToken is not null
-                && properties.Metadata.TryGetValue(UpdateTokenMetadataKey, out var storedToken)
-                && storedToken == updateToken
-                && localHashBase64 is not null
-                && properties.Metadata.TryGetValue(ContentHashMetadataKey, out var storedHash)
-                && storedHash == localHashBase64)
+            var committedETag = properties?.ETag is { } etag && etag != default ? etag.ToString() : null;
+            if (!string.IsNullOrEmpty(committedETag)
+                && TryGetMetadataValue(properties?.Metadata, UpdateTokenMetadataKey, out var storedToken)
+                && storedToken == metadata.UpdateToken
+                && TryGetMetadataValue(properties?.Metadata, ContentHashMetadataKey, out var storedHash)
+                && storedHash == metadata.ContentHashBase64)
             {
-                grainState.ETag = properties.ETag.ToString();
-                grainState.RecordExists = true;
-                return true;
+                LogWarningIdempotentRetryResolved(
+                    operation,
+                    writeConflict.Status,
+                    writeConflict.ErrorCode,
+                    grainType,
+                    grainId,
+                    blob.Name,
+                    containerName,
+                    attemptedETag,
+                    committedETag);
+                return committedETag;
             }
 
+            throw CreateInconsistentStateException(blob, attemptedETag, writeConflict);
+        }
+
+        private static bool TryGetMetadataValue(IDictionary<string, string>? metadata, string key, [NotNullWhen(true)] out string? value)
+        {
+            if (metadata is null)
+            {
+                value = null;
+                return false;
+            }
+
+            if (metadata.TryGetValue(key, out value))
+            {
+                return value is not null;
+            }
+
+            foreach (var entry in metadata)
+            {
+                if (string.Equals(entry.Key, key, StringComparison.OrdinalIgnoreCase))
+                {
+                    value = entry.Value;
+                    return value is not null;
+                }
+            }
+
+            value = null;
             return false;
         }
 
-        private Dictionary<string, string>? CreateWriteMetadata(string? updateToken, string? localHashBase64)
+        private static Dictionary<string, string>? CreateWriteMetadata(IdempotentWriteMetadata? idempotentMetadata)
         {
-            if (!options.EnableIdempotentWrites || updateToken is null || localHashBase64 is null)
+            if (idempotentMetadata is not { } metadata)
             {
                 return null;
             }
 
-            return new Dictionary<string, string>
+            return new Dictionary<string, string>(2)
             {
-                [UpdateTokenMetadataKey] = updateToken,
-                [ContentHashMetadataKey] = localHashBase64,
+                [UpdateTokenMetadataKey] = metadata.UpdateToken,
+                [ContentHashMetadataKey] = metadata.ContentHashBase64,
             };
         }
 
-        private static string ComputeHashBase64(BinaryData contents) => Convert.ToBase64String(SHA256.HashData(contents.ToMemory().Span));
+        private static string ComputeHashBase64(BinaryData contents)
+        {
+            Span<byte> hashBytes = stackalloc byte[SHA256.HashSizeInBytes];
+            SHA256.HashData(contents.ToMemory().Span, hashBytes);
+            return Convert.ToBase64String(hashBytes);
+        }
 
         private static string ComputeHashBase64(PooledBufferStream contents)
         {
-            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            Span<byte> hashBytes = stackalloc byte[SHA256.HashSizeInBytes];
             var sequence = contents.RentReadOnlySequence();
             try
             {
-                foreach (var segment in sequence)
+                if (sequence.IsSingleSegment)
                 {
-                    hash.AppendData(segment.Span);
+                    SHA256.HashData(sequence.FirstSpan, hashBytes);
+                }
+                else
+                {
+                    using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                    foreach (var segment in sequence)
+                    {
+                        hash.AppendData(segment.Span);
+                    }
+
+                    var written = hash.TryGetHashAndReset(hashBytes, out var bytesWritten);
+                    Debug.Assert(written && bytesWritten == SHA256.HashSizeInBytes);
                 }
             }
             finally
@@ -514,8 +575,10 @@ namespace Orleans.Storage
                 contents.ReturnReadOnlySequence(sequence);
             }
 
-            return Convert.ToBase64String(hash.GetHashAndReset());
+            return Convert.ToBase64String(hashBytes);
         }
+
+        private readonly record struct IdempotentWriteMetadata(string UpdateToken, string ContentHashBase64);
 
         /// <inheritdoc/>
         public void Participate(ISiloLifecycle lifecycle)

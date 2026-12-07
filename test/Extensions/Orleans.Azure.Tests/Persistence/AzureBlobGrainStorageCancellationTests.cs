@@ -16,6 +16,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Orleans;
 using Orleans.Configuration;
+using Orleans.Providers.Azure;
 using Orleans.Serialization;
 using Orleans.Serialization.Serializers;
 using Orleans.Storage;
@@ -338,6 +339,7 @@ public sealed class AzureBlobGrainStorageCancellationTests : IDisposable
     [InlineData(true, true)]
     public async Task IdempotentWrites_RecoverCommittedUpload(bool streaming, bool create)
     {
+        using var cancellation = new CancellationTokenSource();
         var serializer = streaming ? new StreamingSerializer() : new BinarySerializer();
         var storage = CreateStorage(Operation.Write, serializer, out _, enableIdempotentWrites: true);
         var state = CreateState();
@@ -348,9 +350,10 @@ public sealed class AzureBlobGrainStorageCancellationTests : IDisposable
         }
 
         _blob.FailFirstUploadAfterCommit = true;
-        await storage.WriteStateAsync(GrainType, TestGrainId, state, TestContext.Current.CancellationToken);
+        await storage.WriteStateAsync(GrainType, TestGrainId, state, cancellation.Token);
 
         Assert.Equal(2, _blob.RequestTokens.Count);
+        Assert.All(_blob.RequestTokens, token => Assert.Equal(cancellation.Token, token));
         Assert.Equal(StoredETag, state.ETag);
         Assert.True(state.RecordExists);
         Assert.NotNull(_blob.StoredMetadata);
@@ -359,12 +362,19 @@ public sealed class AzureBlobGrainStorageCancellationTests : IDisposable
         Assert.Equal(
             Convert.ToBase64String(System.Security.Cryptography.SHA256.HashData(_blob.UploadedContent!.ToMemory().Span)),
             _blob.StoredMetadata["ContentSha256"]);
+        Assert.Empty(_logger.Errors);
+        var warning = Assert.Single(_logger.Warnings);
+        Assert.Equal((int)AzureProviderErrorCode.AzureBlobProvider_IdempotentRetryResolved, warning.EventId.Id);
+        Assert.Contains("write", warning.Message);
+        Assert.Contains(create ? "409" : "412", warning.Message);
     }
 
-    [Fact]
-    public async Task IdempotentWrites_RecoverCommittedMultiSegmentStreamingUpload()
+    [Theory]
+    [InlineData(0)]
+    [InlineData(4_096 * 3 + 137)]
+    public async Task IdempotentWrites_RecoverCommittedStreamingUploadPayloads(int payloadLength)
     {
-        var payload = new byte[4_096 * 3 + 137];
+        var payload = new byte[payloadLength];
         for (var i = 0; i < payload.Length; i++)
         {
             payload[i] = (byte)(i % 251);
@@ -385,10 +395,16 @@ public sealed class AzureBlobGrainStorageCancellationTests : IDisposable
             _blob.StoredMetadata["ContentSha256"]);
         Assert.Equal(StoredETag, state.ETag);
         Assert.True(state.RecordExists);
+        Assert.Empty(_logger.Errors);
+        Assert.Single(_logger.Warnings);
     }
 
-    [Fact]
-    public async Task IdempotentWrites_RecoverCommittedUploadThroughSdkRetryPipeline()
+    [Theory]
+    [InlineData(Operation.Write, false, false)]
+    [InlineData(Operation.Write, false, true)]
+    [InlineData(Operation.Write, true, false)]
+    [InlineData(Operation.Overwrite, false, false)]
+    public async Task IdempotentWrites_RecoverCommittedUploadThroughSdkRetryPipeline(Operation operation, bool streaming, bool create)
     {
         using var handler = new IdempotentRetryHttpHandler();
         using var httpClient = new HttpClient(handler);
@@ -398,27 +414,72 @@ public sealed class AzureBlobGrainStorageCancellationTests : IDisposable
             Retry = { Mode = RetryMode.Fixed, MaxRetries = 1, Delay = TimeSpan.Zero, MaxDelay = TimeSpan.Zero },
         };
         var container = new BlobContainerClient(new Uri("https://unit.test/container"), clientOptions);
+        byte[]? streamingPayload = null;
+        if (streaming)
+        {
+            streamingPayload = new byte[4_096 * 3 + 137];
+            for (var i = 0; i < streamingPayload.Length; i++)
+            {
+                streamingPayload[i] = (byte)(i % 251);
+            }
+        }
+
         var storage = new AzureBlobGrainStorage(
             "cancellation-tests",
             new AzureBlobStorageOptions
             {
-                GrainStorageSerializer = new BinarySerializer(),
+                GrainStorageSerializer = streaming ? new StreamingSerializer(streamingPayload) : new BinarySerializer(),
+                DeleteStateOnClear = operation != Operation.Overwrite,
                 EnableIdempotentWrites = true,
             },
             new RetryTestContainerFactory(container),
             _services.GetRequiredService<IActivatorProvider>(),
             _logger);
         var state = CreateState();
+        var original = state.State;
+        if (create)
+        {
+            state.ETag = null;
+            state.RecordExists = false;
+        }
 
-        await storage.WriteStateAsync(GrainType, TestGrainId, state, TestContext.Current.CancellationToken);
+        await RunAsync(storage, state, operation, TestContext.Current.CancellationToken);
 
         Assert.Equal(2, handler.UploadRequests.Count);
-        Assert.All(handler.UploadRequests, request => Assert.Equal(InitialETag, request.IfMatch));
+        Assert.Equal(1, handler.HeadRequestCount);
+        if (create)
+        {
+            Assert.All(handler.UploadRequests, request => Assert.Equal("*", request.IfNoneMatch));
+        }
+        else
+        {
+            Assert.All(handler.UploadRequests, request => Assert.Equal(InitialETag, request.IfMatch));
+        }
+
         Assert.NotNull(handler.UploadRequests[0].UpdateToken);
         Assert.Equal(handler.UploadRequests[0].UpdateToken, handler.UploadRequests[1].UpdateToken);
         Assert.Equal(handler.UploadRequests[0].ContentHash, handler.UploadRequests[1].ContentHash);
+        Assert.Equal(handler.UploadRequests[0].Body, handler.UploadRequests[1].Body);
+        Assert.Equal(
+            Convert.ToBase64String(System.Security.Cryptography.SHA256.HashData(handler.UploadRequests[0].Body)),
+            handler.UploadRequests[0].ContentHash);
+        if (streamingPayload is not null)
+        {
+            Assert.Equal(streamingPayload, handler.UploadRequests[0].Body);
+        }
+
         Assert.Equal(IdempotentRetryHttpHandler.CommittedETag, state.ETag);
-        Assert.True(state.RecordExists);
+        Assert.Equal(operation == Operation.Write, state.RecordExists);
+        if (operation == Operation.Overwrite)
+        {
+            Assert.Empty(handler.UploadRequests[0].Body);
+            Assert.NotSame(original, state.State);
+            Assert.Equal(0, state.State!.Value);
+        }
+
+        Assert.Empty(_logger.Errors);
+        var warning = Assert.Single(_logger.Warnings);
+        Assert.Equal((int)AzureProviderErrorCode.AzureBlobProvider_IdempotentRetryResolved, warning.EventId.Id);
     }
 
     [Fact]
@@ -444,43 +505,62 @@ public sealed class AzureBlobGrainStorageCancellationTests : IDisposable
         var exception = await Assert.ThrowsAsync<InconsistentStateException>(
             () => storage.WriteStateAsync(GrainType, TestGrainId, staleState, TestContext.Current.CancellationToken));
 
+        Assert.Equal(4, _blob.RequestTokens.Count);
         Assert.Same(conflict, exception.InnerException);
         Assert.Equal(staleETag, staleState.ETag);
         Assert.True(staleState.RecordExists);
     }
 
-    [Fact]
-    public async Task IdempotentWrites_RejectHashMismatchForCurrentToken()
+    [Theory]
+    [InlineData(Operation.Write, false)]
+    [InlineData(Operation.Write, true)]
+    [InlineData(Operation.Overwrite, false)]
+    public async Task IdempotentWrites_RejectHashMismatchForCurrentToken(Operation operation, bool streaming)
     {
         _blob.FailFirstUploadAfterCommit = true;
         _blob.CorruptStoredHashAfterCommit = true;
-        var storage = CreateStorage(Operation.Write, new BinarySerializer(), out _, enableIdempotentWrites: true);
+        var serializer = streaming ? new StreamingSerializer() : new BinarySerializer();
+        var storage = CreateStorage(operation, serializer, out _, enableIdempotentWrites: true);
         var state = CreateState();
         var originalState = state.State;
 
         var exception = await Assert.ThrowsAsync<InconsistentStateException>(
-            () => storage.WriteStateAsync(GrainType, TestGrainId, state, TestContext.Current.CancellationToken));
+            () => RunAsync(storage, state, operation, TestContext.Current.CancellationToken));
 
+        Assert.Equal(2, _blob.RequestTokens.Count);
         Assert.Equal(412, Assert.IsType<RequestFailedException>(exception.InnerException).Status);
         AssertUnchanged(state, originalState);
     }
 
-    [Fact]
-    public async Task IdempotentWrites_DefaultsOffAndOmitsMetadata()
+    [Theory]
+    [InlineData(Operation.Write, false)]
+    [InlineData(Operation.Write, true)]
+    [InlineData(Operation.Overwrite, false)]
+    public async Task IdempotentWrites_DefaultsOffAndOmitsMetadata(Operation operation, bool streaming)
     {
-        var storage = CreateStorage(Operation.Write, new BinarySerializer(), out _);
+        var serializer = streaming ? new StreamingSerializer() : new BinarySerializer();
+        var storage = CreateStorage(operation, serializer, out _);
         var state = CreateState();
 
-        await storage.WriteStateAsync(GrainType, TestGrainId, state, TestContext.Current.CancellationToken);
+        await RunAsync(storage, state, operation, TestContext.Current.CancellationToken);
 
         Assert.Null(_blob.StoredMetadata);
     }
 
-    [Fact]
-    public async Task IdempotentTombstoneClear_RecoversCommittedUpload()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task IdempotentTombstoneClear_RecoversCommittedUpload(bool create)
     {
         var storage = CreateStorage(Operation.Overwrite, new BinarySerializer(), out _, enableIdempotentWrites: true);
         var state = CreateState();
+        var original = state.State;
+        if (create)
+        {
+            state.ETag = null;
+            state.RecordExists = false;
+        }
+
         _blob.FailFirstUploadAfterCommit = true;
 
         await storage.ClearStateAsync(GrainType, TestGrainId, state, TestContext.Current.CancellationToken);
@@ -488,18 +568,28 @@ public sealed class AzureBlobGrainStorageCancellationTests : IDisposable
         Assert.Equal(2, _blob.RequestTokens.Count);
         Assert.Equal(StoredETag, state.ETag);
         Assert.False(state.RecordExists);
+        Assert.NotSame(original, state.State);
         Assert.Equal(0, state.State!.Value);
+        Assert.Empty(_blob.UploadedContent!.ToArray());
         Assert.NotNull(_blob.StoredMetadata);
+        Assert.True(_blob.StoredMetadata.ContainsKey("OrleansUpdateToken"));
         Assert.Equal(Convert.ToBase64String(System.Security.Cryptography.SHA256.HashData(ReadOnlySpan<byte>.Empty)), _blob.StoredMetadata["ContentSha256"]);
+        Assert.Empty(_logger.Errors);
+        var warning = Assert.Single(_logger.Warnings);
+        Assert.Equal((int)AzureProviderErrorCode.AzureBlobProvider_IdempotentRetryResolved, warning.EventId.Id);
+        Assert.Contains("clear", warning.Message);
     }
 
-    [Fact]
-    public async Task IdempotentWrites_PreserveOriginalConflictWhenVerificationFails()
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task IdempotentWrites_RejectNullMetadataOrDefaultETagDuringVerification(bool nullMetadata, bool defaultETag)
     {
         var conflict = new RequestFailedException(412, "Condition failed.", "ConditionNotMet", null);
-        var verificationFailure = new RequestFailedException(403, "Access denied.", "AuthorizationFailure", null);
-        _blob.NextUploadException = conflict;
-        _blob.GetPropertiesException = verificationFailure;
+        _blob.FailFirstUploadAfterCommit = !nullMetadata;
+        _blob.NextUploadException = nullMetadata ? conflict : null;
+        _blob.ReturnNullMetadataOnGetProperties = nullMetadata;
+        _blob.ReturnDefaultETagOnGetProperties = defaultETag;
         var storage = CreateStorage(Operation.Write, new BinarySerializer(), out _, enableIdempotentWrites: true);
         var state = CreateState();
         var originalState = state.State;
@@ -507,7 +597,102 @@ public sealed class AzureBlobGrainStorageCancellationTests : IDisposable
         var exception = await Assert.ThrowsAsync<InconsistentStateException>(
             () => storage.WriteStateAsync(GrainType, TestGrainId, state, TestContext.Current.CancellationToken));
 
+        Assert.Equal(2, _blob.RequestTokens.Count);
+        if (nullMetadata)
+        {
+            Assert.Same(conflict, exception.InnerException);
+        }
+        else
+        {
+            Assert.Equal(412, Assert.IsType<RequestFailedException>(exception.InnerException).Status);
+        }
+
+        AssertUnchanged(state, originalState);
+    }
+
+    [Fact]
+    public async Task IdempotentWrites_RecoverWithLowercaseMetadataKeys()
+    {
+        _blob.FailFirstUploadAfterCommit = true;
+        _blob.ReturnLowercaseMetadataOnGetProperties = true;
+        var storage = CreateStorage(Operation.Write, new BinarySerializer(), out _, enableIdempotentWrites: true);
+        var state = CreateState();
+
+        await storage.WriteStateAsync(GrainType, TestGrainId, state, TestContext.Current.CancellationToken);
+
+        Assert.Equal(2, _blob.RequestTokens.Count);
+        Assert.Equal(StoredETag, state.ETag);
+        Assert.True(state.RecordExists);
+        Assert.Empty(_logger.Errors);
+        Assert.Single(_logger.Warnings);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task IdempotentWrites_HandleNotFoundDuringVerification(bool callerCanceled)
+    {
+        using var cancellation = new CancellationTokenSource();
+        var conflict = new RequestFailedException(412, "Condition failed.", "ConditionNotMet", null);
+        var notFound = new RequestFailedException(404, "Blob not found.", "BlobNotFound", null);
+        _blob.NextUploadException = conflict;
+        _blob.OnRequest = _ =>
+        {
+            if (_blob.RequestTokens.Count == 2)
+            {
+                if (callerCanceled)
+                {
+                    cancellation.Cancel();
+                }
+
+                return Task.FromException(notFound);
+            }
+
+            return Task.CompletedTask;
+        };
+        var storage = CreateStorage(Operation.Write, new BinarySerializer(), out _, enableIdempotentWrites: true);
+        var state = CreateState();
+        var originalState = state.State;
+
+        if (callerCanceled)
+        {
+            var canceled = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => storage.WriteStateAsync(GrainType, TestGrainId, state, cancellation.Token));
+            Assert.Equal(cancellation.Token, canceled.CancellationToken);
+            Assert.Empty(_logger.Errors);
+        }
+        else
+        {
+            var exception = await Assert.ThrowsAsync<InconsistentStateException>(
+                () => storage.WriteStateAsync(GrainType, TestGrainId, state, cancellation.Token));
+            Assert.Same(conflict, exception.InnerException);
+        }
+
+        Assert.Equal(2, _blob.RequestTokens.Count);
+        Assert.All(_blob.RequestTokens, token => Assert.Equal(cancellation.Token, token));
+        AssertUnchanged(state, originalState);
+    }
+
+    [Theory]
+    [InlineData(Operation.Write, false)]
+    [InlineData(Operation.Write, true)]
+    [InlineData(Operation.Overwrite, false)]
+    public async Task IdempotentWrites_PreserveOriginalConflictWhenVerificationFails(Operation operation, bool streaming)
+    {
+        var conflict = new RequestFailedException(412, "Condition failed.", "ConditionNotMet", null);
+        var verificationFailure = new RequestFailedException(403, "Access denied.", "AuthorizationFailure", null);
+        _blob.NextUploadException = conflict;
+        _blob.GetPropertiesException = verificationFailure;
+        var serializer = streaming ? new StreamingSerializer() : new BinarySerializer();
+        var storage = CreateStorage(operation, serializer, out _, enableIdempotentWrites: true);
+        var state = CreateState();
+        var originalState = state.State;
+
+        var exception = await Assert.ThrowsAsync<InconsistentStateException>(
+            () => RunAsync(storage, state, operation, TestContext.Current.CancellationToken));
+
         var aggregate = Assert.IsType<AggregateException>(exception.InnerException);
+        Assert.Contains(operation == Operation.Overwrite ? "clear" : "write", aggregate.Message);
         Assert.Contains(conflict, aggregate.InnerExceptions);
         Assert.Contains(verificationFailure, aggregate.InnerExceptions);
         AssertUnchanged(state, originalState);
@@ -561,25 +746,95 @@ public sealed class AzureBlobGrainStorageCancellationTests : IDisposable
             () => storage.WriteStateAsync(GrainType, TestGrainId, state, cancellation.Token));
 
         Assert.Equal(cancellation.Token, exception.CancellationToken);
+        Assert.All(_blob.RequestTokens, token => Assert.Equal(cancellation.Token, token));
         AssertUnchanged(state, originalState);
         Assert.Empty(_logger.Errors);
     }
 
     [Fact]
-    public async Task IdempotentWrites_DoNotVerifyUnrelatedCreateConflict()
+    public async Task IdempotentWrites_PropagateInFlightCallerCancellationDuringVerification()
     {
-        var conflict = new RequestFailedException(409, "Lease is missing.", "LeaseIdMissing", null);
-        _blob.NextUploadException = conflict;
+        using var cancellation = new CancellationTokenSource();
+        var expected = new OperationCanceledException("Caller canceled verification.", cancellation.Token);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _blob.NextUploadException = new RequestFailedException(412, "Condition failed.", "ConditionNotMet", null);
+        _blob.OnRequest = token => _blob.RequestTokens.Count == 2
+            ? AwaitCancellationAsync(token, cancellation.Token, started, expected)
+            : Task.CompletedTask;
         var storage = CreateStorage(Operation.Write, new BinarySerializer(), out _, enableIdempotentWrites: true);
         var state = CreateState();
-        state.ETag = null;
-        state.RecordExists = false;
+        var originalState = state.State;
+
+        var writeTask = storage.WriteStateAsync(GrainType, TestGrainId, state, cancellation.Token);
+        await started.Task;
+        cancellation.Cancel();
+
+        var actual = await Assert.ThrowsAsync<OperationCanceledException>(() => writeTask);
+        Assert.Same(expected, actual);
+        Assert.All(_blob.RequestTokens, token => Assert.Equal(cancellation.Token, token));
+        AssertUnchanged(state, originalState);
+        Assert.Empty(_logger.Errors);
+    }
+
+    [Theory]
+    [InlineData(Operation.Write, false, true, 409, "LeaseIdMissing")]
+    [InlineData(Operation.Write, true, true, 409, "LeaseIdMissing")]
+    [InlineData(Operation.Overwrite, false, true, 409, "LeaseIdMissing")]
+    [InlineData(Operation.Write, false, false, 409, "BlobAlreadyExists")]
+    [InlineData(Operation.Write, false, false, 404, "BlobNotFound")]
+    [InlineData(Operation.Delete, false, false, 412, "ConditionNotMet")]
+    public async Task IdempotentWrites_DoNotVerifyNonRecoverableConflicts(
+        Operation operation,
+        bool streaming,
+        bool create,
+        int status,
+        string errorCode)
+    {
+        var conflict = new RequestFailedException(status, "Conflict.", errorCode, null);
+        _blob.NextUploadException = conflict;
+        var serializer = streaming ? new StreamingSerializer() : new BinarySerializer();
+        var storage = CreateStorage(operation, serializer, out var factory, enableIdempotentWrites: true);
+        var state = CreateState();
+        if (create)
+        {
+            state.ETag = null;
+            state.RecordExists = false;
+        }
 
         var exception = await Assert.ThrowsAsync<InconsistentStateException>(
-            () => storage.WriteStateAsync(GrainType, TestGrainId, state, TestContext.Current.CancellationToken));
+            () => RunAsync(storage, state, operation, TestContext.Current.CancellationToken));
 
         Assert.Same(conflict, exception.InnerException);
         Assert.Single(_blob.RequestTokens);
+        Assert.Empty(factory.Container.CreateTokens);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task IdempotentWrites_ContainerNotFoundRetry_PreservesTokenAndRecovers(bool streaming)
+    {
+        var serializer = streaming ? new StreamingSerializer() : new BinarySerializer();
+        var storage = CreateStorage(Operation.Write, serializer, out var factory, enableIdempotentWrites: true);
+        var state = CreateState();
+        state.ETag = null;
+        state.RecordExists = false;
+        _blob.FailFirstUploadWithMissingContainer = true;
+        _blob.FailFirstUploadAfterCommit = true;
+
+        await storage.WriteStateAsync(GrainType, TestGrainId, state, TestContext.Current.CancellationToken);
+
+        Assert.Single(factory.Container.CreateTokens);
+        Assert.Equal(3, _blob.RequestTokens.Count);
+        Assert.Equal(StoredETag, state.ETag);
+        Assert.True(state.RecordExists);
+        Assert.NotNull(_blob.StoredMetadata);
+        Assert.True(_blob.StoredMetadata.ContainsKey("OrleansUpdateToken"));
+        Assert.Equal(
+            Convert.ToBase64String(System.Security.Cryptography.SHA256.HashData(_blob.UploadedContent!.ToMemory().Span)),
+            _blob.StoredMetadata["ContentSha256"]);
+        Assert.Empty(_logger.Errors);
+        Assert.Single(_logger.Warnings);
     }
 
     [Theory]
@@ -865,39 +1120,48 @@ public sealed class AzureBlobGrainStorageCancellationTests : IDisposable
         private string? _committedUpdateToken;
         private string? _committedContentHash;
 
-        public List<(string? UpdateToken, string? ContentHash, string? IfMatch)> UploadRequests { get; } = [];
+        public List<(string? UpdateToken, string? ContentHash, string? IfMatch, string? IfNoneMatch, byte[] Body)> UploadRequests { get; } = [];
 
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        public int HeadRequestCount { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             if (request.Method == HttpMethod.Put)
             {
                 var updateToken = GetHeader(request, "x-ms-meta-orleansupdatetoken");
                 var contentHash = GetHeader(request, "x-ms-meta-contentsha256");
                 var ifMatch = GetHeader(request, "If-Match");
-                UploadRequests.Add((updateToken, contentHash, ifMatch));
+                var ifNoneMatch = GetHeader(request, "If-None-Match");
+                var body = request.Content is { } content
+                    ? await content.ReadAsByteArrayAsync(cancellationToken)
+                    : [];
+                UploadRequests.Add((updateToken, contentHash, ifMatch, ifNoneMatch, body));
 
                 if (UploadRequests.Count == 1)
                 {
                     _committedUpdateToken = updateToken;
                     _committedContentHash = contentHash;
-                    var transientFailure = new HttpResponseMessage(HttpStatusCode.InternalServerError)
+                    return new HttpResponseMessage(HttpStatusCode.InternalServerError)
                     {
-                        Content = new StringContent("<Error><Code>InternalError</Code></Error>"),
+                        Content = new StringContent("<Error><Code>InternalError</Code><Message>Internal error.</Message></Error>", System.Text.Encoding.UTF8, "application/xml"),
                     };
-                    return Task.FromResult(transientFailure);
                 }
 
-                var conflict = new HttpResponseMessage(HttpStatusCode.PreconditionFailed)
+                var isCreate = ifNoneMatch == "*";
+                var status = isCreate ? HttpStatusCode.Conflict : HttpStatusCode.PreconditionFailed;
+                var errorCode = isCreate ? "BlobAlreadyExists" : "ConditionNotMet";
+                var conflict = new HttpResponseMessage(status)
                 {
-                    Content = new StringContent("<Error><Code>ConditionNotMet</Code></Error>"),
+                    Content = new StringContent($"<Error><Code>{errorCode}</Code><Message>{errorCode}</Message></Error>", System.Text.Encoding.UTF8, "application/xml"),
                 };
-                conflict.Headers.TryAddWithoutValidation("x-ms-error-code", "ConditionNotMet");
+                conflict.Headers.TryAddWithoutValidation("x-ms-error-code", errorCode);
                 conflict.Headers.TryAddWithoutValidation("x-ms-request-id", "retry-conflict");
-                return Task.FromResult(conflict);
+                return conflict;
             }
 
             if (request.Method == HttpMethod.Head)
             {
+                HeadRequestCount++;
                 var properties = new HttpResponseMessage(HttpStatusCode.OK);
                 properties.Headers.TryAddWithoutValidation("ETag", CommittedETag);
                 if (_committedUpdateToken is { } updateToken)
@@ -910,7 +1174,7 @@ public sealed class AzureBlobGrainStorageCancellationTests : IDisposable
                     properties.Headers.TryAddWithoutValidation("x-ms-meta-contentsha256", contentHash);
                 }
 
-                return Task.FromResult(properties);
+                return properties;
             }
 
             throw new InvalidOperationException($"Unexpected Azure Blob request: {request.Method} {request.RequestUri}");
@@ -978,6 +1242,12 @@ public sealed class AzureBlobGrainStorageCancellationTests : IDisposable
 
         public bool CorruptStoredHashAfterCommit { get; set; }
 
+        public bool ReturnNullMetadataOnGetProperties { get; set; }
+
+        public bool ReturnLowercaseMetadataOnGetProperties { get; set; }
+
+        public bool ReturnDefaultETagOnGetProperties { get; set; }
+
         public RequestFailedException? NextUploadException { get; set; }
 
         public Exception? GetPropertiesException { get; set; }
@@ -1006,7 +1276,20 @@ public sealed class AzureBlobGrainStorageCancellationTests : IDisposable
                 throw exception;
             }
 
-            return Response.FromValue(BlobsModelFactory.BlobProperties(eTag: new ETag(CurrentETag), metadata: StoredMetadata), null!);
+            var etag = ReturnDefaultETagOnGetProperties ? default : new ETag(CurrentETag);
+            IDictionary<string, string>? metadata = ReturnNullMetadataOnGetProperties ? null : StoredMetadata;
+            if (ReturnLowercaseMetadataOnGetProperties && metadata is not null)
+            {
+                var lowercase = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (var entry in metadata)
+                {
+                    lowercase[entry.Key.ToLowerInvariant()] = entry.Value;
+                }
+
+                metadata = lowercase;
+            }
+
+            return Response.FromValue(BlobsModelFactory.BlobProperties(eTag: etag, metadata: metadata), null!);
         }
 
         public override async Task<Response<BlobDownloadStreamingResult>> DownloadStreamingAsync(
@@ -1077,6 +1360,12 @@ public sealed class AzureBlobGrainStorageCancellationTests : IDisposable
         {
             Conditions = conditions;
             await ObserveRequestAsync(cancellationToken);
+            if (NextUploadException is { } exception)
+            {
+                NextUploadException = null;
+                throw exception;
+            }
+
             return Response.FromValue(true, null!);
         }
 
@@ -1162,6 +1451,8 @@ public sealed class AzureBlobGrainStorageCancellationTests : IDisposable
     {
         public List<Exception> Errors { get; } = [];
 
+        public List<(EventId EventId, string Message)> Warnings { get; } = [];
+
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
 
         public bool IsEnabled(LogLevel logLevel) => true;
@@ -1172,6 +1463,10 @@ public sealed class AzureBlobGrainStorageCancellationTests : IDisposable
             {
                 Assert.NotNull(exception);
                 Errors.Add(exception);
+            }
+            else if (logLevel == LogLevel.Warning)
+            {
+                Warnings.Add((eventId, formatter(state, exception)));
             }
         }
     }

@@ -73,9 +73,10 @@ namespace Orleans.Configuration
         public bool DeleteStateOnClear { get; set; } = true;
 
         /// <summary>
-        /// Gets or sets a value indicating whether to enable idempotent writes using metadata tokens and SHA-256 content hashing.
-        /// When set to <c>true</c>, transient network failures that occur after Azure Blob Storage commits a write can be validated and treated as successful instead of surfacing false-positive HTTP 412 (Precondition Failed) exceptions.
-        /// Idempotent writes are disabled by default.
+        /// Gets or sets a value indicating whether to enable idempotent retry recovery for conditional blob uploads using per-operation metadata tokens and SHA-256 content hashes.
+        /// When set to <see langword="true"/>, each <see cref="IGrainStorage.WriteStateAsync{T}(string, GrainId, IGrainState{T})"/> and tombstone <see cref="IGrainStorage.ClearStateAsync{T}(string, GrainId, IGrainState{T})"/> (when <see cref="DeleteStateOnClear"/> is <see langword="false"/>) attaches provider-owned blob metadata; if a within-call retry returns HTTP 412 (Precondition Failed) or a create-conflict HTTP 409 (BlobAlreadyExists), the provider verifies the stored metadata via a blob properties lookup and treats the operation as successful when it matches instead of throwing <see cref="InconsistentStateException"/>.
+        /// Enabling this option assumes Orleans exclusively owns the blob metadata and issues an additional properties lookup on upload conflicts.
+        /// Defaults to <see langword="false"/>.
         /// </summary>
         public bool EnableIdempotentWrites { get; set; } = false;
 
