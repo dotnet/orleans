@@ -957,17 +957,21 @@ internal sealed partial class ActivationData :
 
         try
         {
+            // Start the deactivation activity outside _lock so ActivityStarted listeners cannot run under _lock or mutate state mid-record.
+            if (State is ActivationState.Active)
+            {
+                var parentContext = currentActivity?.Context;
+                deactivateActivity = parentContext is { } parent
+                    ? ActivitySources.LifecycleGrainSource.StartActivity(ActivityNames.DeactivateGrain, ActivityKind.Internal, parentContext: parent)
+                    : ActivitySources.LifecycleGrainSource.StartActivity(ActivityNames.DeactivateGrain);
+            }
+
             lock (_lock)
             {
                 // Migration requests are accepted once activation completes, until teardown reaches Dehydrating (including from
                 // OnDeactivateAsync or lifecycle OnStop, e.g. during silo shutdown or DeactivateOnIdle).
                 if (State is ActivationState.Active)
                 {
-                    var parentContext = currentActivity?.Context;
-                    deactivateActivity = parentContext is { } parent
-                        ? ActivitySources.LifecycleGrainSource.StartActivity(ActivityNames.DeactivateGrain, ActivityKind.Internal, parentContext: parent)
-                        : ActivitySources.LifecycleGrainSource.StartActivity(ActivityNames.DeactivateGrain);
-
                     var reason = new DeactivationReason(DeactivationReasonCode.Migrating, "Migrating to a new location.");
                     scheduledCommand = RecordDeactivationLocked(
                         reason,
@@ -977,17 +981,20 @@ internal sealed partial class ActivationData :
                         skipDirectoryUnregister: false,
                         out pendingToCancel,
                         out deactivationReason);
+                    Debug.Assert(scheduledCommand is not null, "An Active activation must schedule a deactivation command.");
 
                     // Record the dehydration context atomically with deactivation so DehydrateAsync sees it.
                     DehydrationContext ??= new(_shared.SerializerSessionPool, requestContext);
                 }
                 else if (State is ActivationState.Deactivating or ActivationState.Stopping && GetFlag(CompletedActivationFlag))
                 {
+                    deactivateActivity?.Stop();
                     DehydrationContext ??= new(_shared.SerializerSessionPool, requestContext);
                     return true;
                 }
                 else
                 {
+                    deactivateActivity?.Stop();
                     return false;
                 }
             }

@@ -619,6 +619,54 @@ public class ActivationStateMachineTests(ActivationStateMachineTests.Fixture fix
         executor.AssertQuiescent();
     }
 
+    /// <summary>
+    /// If an <see cref="ActivityListener.ActivityStarted"/> callback synchronously completes forced disposal while
+    /// <c>TryStartMigration</c> starts its deactivation activity, <c>TryStartMigration</c> returns <see langword="false"/> without
+    /// installing a migration context or leaving callers waiting for a deactivation which was never scheduled.
+    /// </summary>
+    [Fact]
+    public async Task TryStartMigration_ForcedDisposalInActivityStartedListener_ReturnsFalseWithoutLeakingContext()
+    {
+        await using var executor = new ActivationLifecycleExecutor(fixture);
+        await executor.Execute(ActivationLifecycleOperation.Activate);
+        await executor.Execute(ActivationLifecycleOperation.Release);
+        await executor.Execute(ActivationLifecycleOperation.Release);
+        await executor.Execute(ActivationLifecycleOperation.Release);
+        var activation = executor.Activation!;
+        Assert.Equal(ActivationState.Active, activation.State);
+
+        var listenerDisposed = false;
+        Task? disposalTask = null;
+        var callerFlow = new AsyncLocal<bool> { Value = true };
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = static source => source.Name == ActivitySources.LifecycleActivitySourceName,
+            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStarted = started =>
+            {
+                if (started.OperationName == ActivityNames.DeactivateGrain && callerFlow.Value && !listenerDisposed)
+                {
+                    listenerDisposed = true;
+                    disposalTask = activation.DisposeAsync().AsTask();
+                    disposalTask.GetAwaiter().GetResult();
+                }
+            },
+        };
+        ActivitySource.AddActivityListener(listener);
+
+        var accepted = activation.TryStartMigration(requestContext: null, Cancellation);
+        Assert.True(listenerDisposed);
+        Assert.NotNull(disposalTask);
+        Assert.True(disposalTask.IsCompletedSuccessfully);
+        Assert.False(accepted);
+        Assert.Equal(ActivationState.Destroyed, activation.State);
+        Assert.False(activation.IsDeactivationRequested);
+        Assert.False(activation.Deactivated.IsCompleted);
+
+        fixture.Catalog.UnregisterMessageTarget(activation);
+        executor.AssertQuiescent();
+    }
+
     private sealed class BlockingDeactivatingObserver(
         ActivationData target,
         TaskCompletionSource entered,
