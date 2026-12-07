@@ -1487,12 +1487,50 @@ public class ActivationDataMigrationTestsRuntimeMetrics
     }
 
     /// <summary>
-    /// <c>TryStartMigration</c> returns <c>false</c> when an activation is already deactivating for a non-migration reason.
+    /// <c>TryStartMigration</c> returns <c>true</c> and migrates when called during <c>OnDeactivateAsync</c> of a completed activation.
     /// </summary>
     [Fact]
-    public async Task Runtime_TryStartMigrationDuringNonMigrationTeardown_IsRejected()
+    public async Task Runtime_TryStartMigrationDuringDeactivating_Migrates()
     {
         await using var fixture = new MetricsFixture("directory-rehydrate-migrate-during-deactivate", siloCount: 2);
+        await fixture.InitializeAsync();
+        var primaryServices = fixture.PrimaryServices;
+        var secondaryServices = ((InProcessSiloHandle)Assert.Single(fixture.HostedCluster.SecondarySilos)).SiloHost.Services;
+        var primaryControl = primaryServices.GetRequiredService<LifecycleControl>();
+        var secondaryControl = secondaryServices.GetRequiredService<LifecycleControl>();
+        primaryControl.MigrationTarget = Assert.Single(fixture.HostedCluster.SecondarySilos).SiloAddress;
+        var id = GetCall(fixture.GrainFactory, "ordinary", Random.Shared.Next(100_000, int.MaxValue)).Reference.GrainId;
+        var activation = Assert.IsType<ActivationData>(primaryServices.GetRequiredService<Catalog>().GetOrCreateActivation(id, null));
+        try
+        {
+            var registration = await primaryControl.DirectoryEntered.Task.WaitAsync(Timeout, TestCancellation);
+            primaryControl.DirectoryResponse.TrySetResult(registration);
+            await activation.WaitForActivationReadyAsync(TestCancellation).AsTask().WaitAsync(Timeout, TestCancellation);
+
+            activation.Deactivate(new(DeactivationReasonCode.ApplicationRequested, "Normal deactivation."), TestCancellation);
+            var targetRegistration = await secondaryControl.DirectoryEntered.Task.WaitAsync(Timeout, TestCancellation);
+            secondaryControl.DirectoryResponse.TrySetResult(targetRegistration);
+            await activation.Deactivated.WaitAsync(Timeout, TestCancellation);
+
+            Assert.True(primaryControl.MigrationAccepted);
+            Assert.Equal(ActivationState.Destroyed, activation.State);
+            Assert.Equal(["register", "start", "activate", "deactivate", "stop", "dehydrate"], primaryControl.Events);
+        }
+        finally
+        {
+            primaryControl.DirectoryResponse.TrySetResult(null);
+            secondaryControl.DirectoryResponse.TrySetResult(null);
+            await activation.DisposeAsync();
+        }
+    }
+
+    /// <summary>
+    /// <c>TryStartMigration</c> returns <c>false</c> when called during <c>Stopping</c> after activation setup failed.
+    /// </summary>
+    [Fact]
+    public async Task Runtime_TryStartMigrationDuringFailedSetupStopping_IsRejected()
+    {
+        await using var fixture = new MetricsFixture("directory-rehydrate-migrate-during-failed-stop", siloCount: 2);
         await fixture.InitializeAsync();
         var services = fixture.PrimaryServices;
         var control = services.GetRequiredService<LifecycleControl>();
@@ -1503,14 +1541,11 @@ public class ActivationDataMigrationTestsRuntimeMetrics
         {
             var registration = await control.DirectoryEntered.Task.WaitAsync(Timeout, TestCancellation);
             control.DirectoryResponse.TrySetResult(registration);
-            await activation.WaitForActivationReadyAsync(TestCancellation).AsTask().WaitAsync(Timeout, TestCancellation);
-
-            activation.Deactivate(new(DeactivationReasonCode.ApplicationRequested, "Normal deactivation."), TestCancellation);
             await activation.Deactivated.WaitAsync(Timeout, TestCancellation);
 
             Assert.False(control.MigrationAccepted);
             Assert.Equal(ActivationState.Destroyed, activation.State);
-            Assert.Equal(["register", "start", "activate", "deactivate", "stop", "unregister"], control.Events);
+            Assert.Equal(["register", "start", "activate", "stop", "unregister"], control.Events);
         }
         finally
         {
@@ -2486,6 +2521,13 @@ public class ActivationDataMigrationTestsRuntimeMetrics
                 _ =>
                 {
                     control.Events.Enqueue("stop");
+                    if (control.Mode == "directory-rehydrate-migrate-during-failed-stop")
+                    {
+                        var activation = (ActivationData)context;
+                        activation.ForwardingAddress = control.MigrationTarget;
+                        control.MigrationAccepted = activation.TryStartMigration(requestContext: null, CancellationToken.None);
+                    }
+
                     return Task.CompletedTask;
                 });
 
@@ -2522,6 +2564,11 @@ public class ActivationDataMigrationTestsRuntimeMetrics
         {
             Interlocked.Increment(ref control.ActivationInvocations);
             control.Events.Enqueue("activate");
+            if (control.Mode == "directory-rehydrate-migrate-during-failed-stop")
+            {
+                throw control.Failure;
+            }
+
             return Task.CompletedTask;
         }
 

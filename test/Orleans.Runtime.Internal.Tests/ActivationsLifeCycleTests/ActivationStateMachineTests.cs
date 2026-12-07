@@ -516,6 +516,190 @@ public class ActivationStateMachineTests(ActivationStateMachineTests.Fixture fix
         }
     }
 
+    /// <summary>
+    /// Teardown must not start or emit <see cref="GrainLifecycleEvents.Deactivated"/> before the initial deactivation callouts
+    /// (<see cref="GrainLifecycleEvents.Deactivating"/>) finish, even when setup finishes or an incoming request independently wakes the loop.
+    /// </summary>
+    [Fact]
+    public async Task DeactivationCalloutBlocked_GatesTeardownUntilCalloutsComplete()
+    {
+        await using var executor = new ActivationLifecycleExecutor(fixture);
+        await executor.Execute(ActivationLifecycleOperation.Activate);
+        var activation = executor.Activation!;
+        Assert.Equal(ActivationState.Registering, activation.State);
+
+        var deactivatingEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseDeactivating = new ManualResetEventSlim(false);
+        var orderedEvents = new ConcurrentQueue<string>();
+
+        using var subscription = GrainLifecycleEvents.AllEvents.Subscribe(new BlockingDeactivatingObserver(
+            activation,
+            deactivatingEntered,
+            releaseDeactivating,
+            orderedEvents));
+
+        // Request deactivation from another thread so its Deactivating callout blocks while the activation loop stays free.
+        var deactivateCall = Task.Run(() =>
+            activation.Deactivate(new(DeactivationReasonCode.ApplicationRequested, "Blocked callout test."), Cancellation),
+            Cancellation);
+
+        await deactivatingEntered.Task.WaitAsync(Timeout, Cancellation);
+
+        // Independently finish Registering (so ActivateAsync exits and ProcessOperationsAsync advances to Command.Deactivate)
+        // and queue a local request to wake _workSignal while Deactivating is still blocked.
+        executor.Gate.Release();
+        var grain = Assert.IsAssignableFrom<IGrainBase>(activation.GrainInstance);
+        var wakeRequest = grain.RunRequestAsync(_ => Task.CompletedTask, Cancellation);
+
+        // Give the activation scheduler time to process the wakeups; teardown must remain gated until Deactivating returns.
+        await activation.RunOrQueueTask(() => Task.CompletedTask).WaitAsync(Timeout, Cancellation);
+        Assert.Equal(ActivationState.Registering, activation.State);
+        Assert.False(executor.Gate.TryReadObservation(out var prematurePhase), $"Teardown ran prematurely into {prematurePhase}.");
+        Assert.False(activation.Deactivated.IsCompleted);
+        Assert.Equal(["deactivating-enter"], orderedEvents);
+
+        // Unblock the Deactivating callout; teardown now proceeds to Unregistering and Destroyed.
+        releaseDeactivating.Set();
+        await deactivateCall.WaitAsync(Timeout, Cancellation);
+
+        Assert.Equal(ActivationState.Unregistering, await executor.Gate.ReadObservation());
+        Assert.Equal(ActivationState.Destroyed, (await executor.Execute(ActivationLifecycleOperation.Release)).Phase);
+        await Assert.ThrowsAnyAsync<Exception>(() => wakeRequest.WaitAsync(Timeout, Cancellation));
+
+        Assert.Equal(["deactivating-enter", "deactivating-exit", "deactivated"], orderedEvents);
+        executor.AssertQuiescent();
+    }
+
+    /// <summary>
+    /// When silo shutdown runs <see cref="Orleans.Runtime.Placement.Rebalancing.ActivationRebalancerMonitor"/> while the rebalancer worker
+    /// is still in setup, shutdown waits for setup to settle and then either migrates/deactivates it or completes cleanly if setup failed.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ActivationRebalancerMonitor_ShutdownWhileWorkerSettingUp_CompletesCleanly(bool setupSucceeds)
+    {
+        var startEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var startRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var migrationStageReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var builder = new InProcessTestClusterBuilder(1);
+        builder.ConfigureSilo((_, silo) =>
+        {
+            silo.AddActivationRebalancer();
+            silo.Services.AddKeyedSingleton<TimeProvider>(TimeProviderNames.SystemTimers, new FakeTimeProvider());
+            silo.Services.AddKeyedSingleton<TimeProvider>(TimeProviderNames.ActivationManagement, new FakeTimeProvider());
+            silo.Services.AddSingleton<IConfigureGrainContextProvider>(sp =>
+                new RebalancerStartGateConfigurator(
+                    sp.GetRequiredService<GrainTypeResolver>(),
+                    startEntered,
+                    startRelease));
+            silo.Services.AddSingleton<ILifecycleParticipant<ISiloLifecycle>>(
+                new SiloShutdownStageProbe(ServiceLifecycleStage.GrainDeactivation + 2, migrationStageReached));
+        });
+
+        await using var cluster = builder.Build();
+        await cluster.DeployAsync(Cancellation);
+
+        var silo = cluster.Silos[0];
+        var catalog = silo.ServiceProvider.GetRequiredService<Catalog>();
+        var rebalancerId = silo.ServiceProvider.GetRequiredService<IGrainFactory>().GetGrain<Orleans.Placement.Rebalancing.IActivationRebalancerWorker>(0).GetGrainId();
+        var workerActivation = Assert.IsType<ActivationData>(catalog.GetOrCreateActivation(rebalancerId, requestContextData: null));
+
+        // Wait until the rebalancer worker is paused in Starting.
+        await startEntered.Task.WaitAsync(Timeout, Cancellation);
+        Assert.Equal(ActivationState.Starting, workerActivation.State);
+
+        // Start silo shutdown while the worker is still in setup, and wait until shutdown reaches the rebalancer migration stage.
+        var stopTask = cluster.StopSiloAsync(silo, Cancellation);
+        await migrationStageReached.Task.WaitAsync(Timeout, Cancellation);
+
+        // Release setup (succeeding or failing) and ensure shutdown finishes promptly without hanging on Deactivated.
+        if (setupSucceeds)
+        {
+            startRelease.TrySetResult();
+        }
+        else
+        {
+            startRelease.TrySetException(new InvalidOperationException("Injected rebalancer setup failure."));
+        }
+
+        await stopTask.WaitAsync(Timeout, Cancellation);
+        Assert.Equal(ActivationState.Destroyed, workerActivation.State);
+    }
+
+    private sealed class BlockingDeactivatingObserver(
+        ActivationData target,
+        TaskCompletionSource entered,
+        ManualResetEventSlim release,
+        ConcurrentQueue<string> orderedEvents) : IObserver<GrainLifecycleEvents.LifecycleEvent>
+    {
+        public void OnCompleted()
+        {
+        }
+
+        public void OnError(Exception error)
+        {
+        }
+
+        public void OnNext(GrainLifecycleEvents.LifecycleEvent value)
+        {
+            if (!ReferenceEquals(value.GrainContext, target))
+            {
+                return;
+            }
+
+            if (value is GrainLifecycleEvents.Deactivating)
+            {
+                orderedEvents.Enqueue("deactivating-enter");
+                entered.TrySetResult();
+                release.Wait(Timeout);
+                orderedEvents.Enqueue("deactivating-exit");
+            }
+            else if (value is GrainLifecycleEvents.Deactivated)
+            {
+                orderedEvents.Enqueue("deactivated");
+            }
+        }
+    }
+
+    private sealed class SiloShutdownStageProbe(int stage, TaskCompletionSource stageReached) : ILifecycleParticipant<ISiloLifecycle>
+    {
+        public void Participate(ISiloLifecycle lifecycle) =>
+            lifecycle.Subscribe(
+                nameof(SiloShutdownStageProbe),
+                stage,
+                _ => Task.CompletedTask,
+                _ =>
+                {
+                    stageReached.TrySetResult();
+                    return Task.CompletedTask;
+                });
+    }
+
+    private sealed class RebalancerStartGateConfigurator(
+        GrainTypeResolver resolver,
+        TaskCompletionSource startEntered,
+        TaskCompletionSource startRelease) : IConfigureGrainContextProvider, IConfigureGrainContext
+    {
+        private readonly GrainType _rebalancerType = resolver.GetGrainType(typeof(Orleans.Runtime.Placement.Rebalancing.ActivationRebalancerWorker));
+
+        public bool TryGetConfigurator(GrainType grainType, GrainProperties properties, [NotNullWhen(true)] out IConfigureGrainContext? configurator)
+        {
+            configurator = grainType == _rebalancerType ? this : null;
+            return configurator is not null;
+        }
+
+        public void Configure(IGrainContext context) =>
+            context.ObservableLifecycle.Subscribe(
+                nameof(RebalancerStartGateConfigurator),
+                GrainLifecycleStage.SetupState,
+                ct =>
+                {
+                    startEntered.TrySetResult();
+                    return startRelease.Task.WaitAsync(ct);
+                });
+    }
+
     private sealed class ThrowingLifecycleObserver(ActivationData target, bool onDeactivating, bool onDeactivated)
         : IObserver<GrainLifecycleEvents.LifecycleEvent>
     {
@@ -784,11 +968,11 @@ internal static class ActivationLifecycleModel
     };
 
     /// <summary>
-    /// Gets whether a migration request is accepted: only while Active, or idempotently while already migrating before Dehydrating.
+    /// Gets whether a migration request is accepted: once activation completes, until teardown reaches Dehydrating.
     /// </summary>
     public static bool AcceptsMigration(ActivationLifecycleModelState state) =>
         state.Phase is ActivationState.Active
-        || (state.Phase is ActivationState.Deactivating or ActivationState.Stopping && state.MigrationRequested);
+        || (state.Phase is ActivationState.Deactivating or ActivationState.Stopping && state.CompletedActivation);
 
     public static void Apply(ActivationLifecycleOperation kind, ActivationLifecycleModelState state)
     {

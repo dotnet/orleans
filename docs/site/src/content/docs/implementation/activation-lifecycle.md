@@ -61,7 +61,7 @@ The state machine enforces these rules:
 - A deactivation request during setup is recorded intent. It cancels the setup phase's token, setup stops at its next phase boundary, and the deactivation operation enters teardown. A canceled `Starting` or `Activating` phase fails. A deactivation request while the activation is `Active` enters `Deactivating` immediately.
 - Forced disposal is reserved for terminal silo/DI container teardown (such as `ActivationDirectory` disposal). It moves an activation directly to `Disposing`, skips the phases which have not run, and disposes the activation's resources while coordinating with any concurrent deactivation so both observe completed resource disposal.
 
-For example, an activation which finds a competing registration enters teardown at `Disposing` and leaves the directory unchanged, while an activation whose `OnActivateAsync` throws runs lifecycle stop, unregisters, and disposes without running `OnDeactivateAsync`. Migration requests are accepted once the activation is `Active` (or idempotently while already migrating before `Dehydrating`) and rejected during setup or non-migration teardown.
+For example, an activation which finds a competing registration enters teardown at `Disposing` and leaves the directory unchanged, while an activation whose `OnActivateAsync` throws runs lifecycle stop, unregisters, and disposes without running `OnDeactivateAsync`. Migration requests are accepted once activation completes, until teardown reaches `Dehydrating` (including from `OnDeactivateAsync` or lifecycle `OnStop`), and rejected during setup, failed-setup teardown, or once dehydration begins.
 
 ## Creation and activation
 

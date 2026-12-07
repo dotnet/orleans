@@ -60,20 +60,21 @@ internal sealed partial class ActivationData :
     private bool _exclusiveSectionOpen;
     private bool _isInWorkingSet = true;
     private byte _state;
-    private byte _flags;
+    private ushort _flags;
     private CoarseStopwatch _busyDuration;
     private CoarseStopwatch _idleDuration;
     private GrainReference? _selfReference;
     private IActivationCollectionRegistration? _collectionRegistration;
 
-    private const byte IsStuckProcessingMessageFlag = 1 << 0;
-    private const byte IsStuckDeactivatingFlag = 1 << 1;
-    private const byte IsDeactivationRequestedFlag = 1 << 2;
-    private const byte IsDisposalClaimedFlag = 1 << 3;
-    private const byte IsResourcesDisposedFlag = 1 << 4;
-    private const byte SkipDirectoryUnregisterFlag = 1 << 5;
-    private const byte HasRehydrationContextFlag = 1 << 6;
-    private const byte HasTimersFlag = 1 << 7;
+    private const ushort IsStuckProcessingMessageFlag = 1 << 0;
+    private const ushort IsStuckDeactivatingFlag = 1 << 1;
+    private const ushort IsDeactivationRequestedFlag = 1 << 2;
+    private const ushort IsDisposalClaimedFlag = 1 << 3;
+    private const ushort IsResourcesDisposedFlag = 1 << 4;
+    private const ushort SkipDirectoryUnregisterFlag = 1 << 5;
+    private const ushort HasRehydrationContextFlag = 1 << 6;
+    private const ushort HasTimersFlag = 1 << 7;
+    private const ushort CompletedActivationFlag = 1 << 8;
 
     // Tracks the activation currently executing DisposeResourcesAsync on this async flow so reentrant DisposeAsync calls
     // (such as _serviceScope.DisposeAsync disposing ActivationData when resolved as scoped IGrainContext) do not self-deadlock.
@@ -223,13 +224,13 @@ internal sealed partial class ActivationData :
     /// </summary>
     internal bool IsTerminating => IsDeactivationRequested || State.IsDisposingOrDestroyed();
 
-    private bool GetFlag(byte flag) => (Volatile.Read(ref _flags) & flag) != 0;
+    private bool GetFlag(ushort flag) => (Volatile.Read(ref _flags) & flag) != 0;
 
-    private void SetFlag(byte flag, bool value)
+    private void SetFlag(ushort flag, bool value)
     {
         Debug.Assert(_lock.IsHeldByCurrentThread);
         var flags = _flags;
-        Volatile.Write(ref _flags, value ? (byte)(flags | flag) : (byte)(flags & ~flag));
+        Volatile.Write(ref _flags, value ? (ushort)(flags | flag) : (ushort)(flags & ~flag));
     }
 
     IActivationCollectionRegistration ICollectibleGrainContext.GetOrSetCollectionRegistration(IActivationCollectionRegistration registration)
@@ -617,9 +618,11 @@ internal sealed partial class ActivationData :
             {
                 // Deactivation arrived after OnActivateAsync returned and passed its cancellation check.
                 // Activation committed, so FinishDeactivating enters teardown at Deactivating.
+                SetFlag(CompletedActivationFlag, true);
                 return ActivationCompletionOutcome.Deactivating;
             }
 
+            SetFlag(CompletedActivationFlag, true);
             SetState(ActivationState.Active);
             _idleDuration = CoarseStopwatch.StartNew();
             _shared.InternalRuntime.ActivationWorkingSet.OnActivated(this);
@@ -939,13 +942,14 @@ internal sealed partial class ActivationData :
         Activity? deactivateActivity = null;
         (object[]? Buffer, int Count) pendingToCancel = default;
         DeactivationReason deactivationReason = default;
-        var scheduled = false;
+        Command.Deactivate? scheduledCommand = null;
 
         try
         {
             lock (_lock)
             {
-                // Only an active activation (or one already deactivating for migration before Dehydrating) accepts a migration request.
+                // Migration requests are accepted once activation completes, until teardown reaches Dehydrating (including from
+                // OnDeactivateAsync or lifecycle OnStop, e.g. during silo shutdown or DeactivateOnIdle).
                 if (State is ActivationState.Active)
                 {
                     var parentContext = currentActivity?.Context;
@@ -954,7 +958,7 @@ internal sealed partial class ActivationData :
                         : ActivitySources.LifecycleGrainSource.StartActivity(ActivityNames.DeactivateGrain);
 
                     var reason = new DeactivationReason(DeactivationReasonCode.Migrating, "Migrating to a new location.");
-                    scheduled = RecordDeactivationLocked(
+                    scheduledCommand = RecordDeactivationLocked(
                         reason,
                         deactivateActivity,
                         cancellationToken,
@@ -966,8 +970,9 @@ internal sealed partial class ActivationData :
                     // Record the dehydration context atomically with deactivation so DehydrateAsync sees it.
                     DehydrationContext ??= new(_shared.SerializerSessionPool, requestContext);
                 }
-                else if (State is ActivationState.Deactivating or ActivationState.Stopping && DeactivationReason.ReasonCode == DeactivationReasonCode.Migrating)
+                else if (State is ActivationState.Deactivating or ActivationState.Stopping && GetFlag(CompletedActivationFlag))
                 {
+                    DehydrationContext ??= new(_shared.SerializerSessionPool, requestContext);
                     return true;
                 }
                 else
@@ -976,14 +981,14 @@ internal sealed partial class ActivationData :
                 }
             }
 
-            if (scheduled)
+            if (scheduledCommand is not null)
             {
-                InvokeDeactivationCallouts(pendingToCancel, deactivationReason);
+                InvokeDeactivationCallouts(scheduledCommand, pendingToCancel, deactivationReason);
             }
 
             return true;
         }
-        catch (Exception ex) when (!scheduled)
+        catch (Exception ex) when (scheduledCommand is null)
         {
             SetActivityError(deactivateActivity, ex, "Error deactivating grain");
             deactivateActivity?.Stop();
@@ -1024,13 +1029,13 @@ internal sealed partial class ActivationData :
             : ActivitySources.LifecycleGrainSource.StartActivity(ActivityNames.DeactivateGrain);
         (object[]? Buffer, int Count) pendingToCancel = default;
         DeactivationReason deactivationReason = default;
-        var scheduled = false;
+        Command.Deactivate? scheduledCommand = null;
 
         try
         {
             lock (_lock)
             {
-                scheduled = RecordDeactivationLocked(
+                scheduledCommand = RecordDeactivationLocked(
                     reason,
                     deactivateActivity,
                     cancellationToken,
@@ -1040,12 +1045,12 @@ internal sealed partial class ActivationData :
                     out deactivationReason);
             }
 
-            if (scheduled)
+            if (scheduledCommand is not null)
             {
-                InvokeDeactivationCallouts(pendingToCancel, deactivationReason);
+                InvokeDeactivationCallouts(scheduledCommand, pendingToCancel, deactivationReason);
             }
         }
-        catch (Exception ex) when (!scheduled)
+        catch (Exception ex) when (scheduledCommand is null)
         {
             SetActivityError(deactivateActivity, ex, "Error deactivating grain");
             deactivateActivity?.Stop();
@@ -1057,7 +1062,7 @@ internal sealed partial class ActivationData :
         }
     }
 
-    private bool RecordDeactivationLocked(
+    private Command.Deactivate? RecordDeactivationLocked(
         DeactivationReason reason,
         Activity? deactivateActivity,
         CancellationToken cancellationToken,
@@ -1078,7 +1083,7 @@ internal sealed partial class ActivationData :
         if (state.IsDisposingOrDestroyed())
         {
             deactivateActivity?.Stop();
-            return false;
+            return null;
         }
 
         var requested = IsDeactivationRequested;
@@ -1135,18 +1140,19 @@ internal sealed partial class ActivationData :
         if (command is null)
         {
             deactivateActivity?.Stop();
-            return false;
+            return null;
         }
 
         // Snapshot earlier operations to cancel outside the lock, then enqueue the deactivation operation before any callout runs
-        // so forced disposal from a callout finds and cancels it, and signaling waits until observers have been notified.
+        // so forced disposal from a callout finds and cancels it. Command execution waits on command.WaitForCalloutsAsync() until
+        // observers have been notified.
         pendingToCancel = SnapshotPendingOperationsLocked();
         _pendingOperations ??= new();
         _pendingOperations.Enqueue(command);
-        return true;
+        return command;
     }
 
-    private void InvokeDeactivationCallouts((object[]? Buffer, int Count) pendingToCancel, DeactivationReason deactivationReason)
+    private void InvokeDeactivationCallouts(Command.Deactivate command, (object[]? Buffer, int Count) pendingToCancel, DeactivationReason deactivationReason)
     {
         try
         {
@@ -1163,6 +1169,7 @@ internal sealed partial class ActivationData :
         }
         finally
         {
+            command.CompleteCallouts();
             _workSignal.Signal();
         }
     }
@@ -1966,6 +1973,7 @@ internal sealed partial class ActivationData :
                             await ActivateAsync(command.RequestContext, command.Metrics, command.CancellationToken).SuppressThrowing();
                             break;
                         case Command.Deactivate command:
+                            await command.WaitForCalloutsAsync();
                             await FinishDeactivating(command, command.CancellationToken).SuppressThrowing();
                             break;
                         case Command.Delay command:
@@ -3856,7 +3864,14 @@ internal sealed partial class ActivationData :
 
         public sealed class Deactivate(CancellationTokenSource cts, Activity? activity) : Command(cts)
         {
+            private readonly TaskCompletionSource _calloutsCompleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
             public Activity? Activity { get; } = activity;
+
+            public ValueTask WaitForCalloutsAsync() =>
+                _calloutsCompleted.Task.IsCompleted ? ValueTask.CompletedTask : new ValueTask(_calloutsCompleted.Task);
+
+            public void CompleteCallouts() => _calloutsCompleted.TrySetResult();
         }
 
         public sealed class Activate(Dictionary<string, object>? requestContext, CancellationTokenSource cts, CatalogInstruments.ActivationMetricTracker metrics) : Command(cts)
