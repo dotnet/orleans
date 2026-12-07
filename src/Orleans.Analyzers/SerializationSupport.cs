@@ -101,6 +101,11 @@ internal sealed class SerializationSupport
                     if (kind is { } registrationKind && implemented.TypeArguments[0] is { } target
                         && target is INamedTypeSymbol or IArrayTypeSymbol or ITypeParameterSymbol)
                     {
+                        if (target.SpecialType == SpecialType.System_Object)
+                        {
+                            continue;
+                        }
+
                         if (registrationKind == RegistrationKind.FieldCodec && target is IArrayTypeSymbol
                             && arrayCodec is not null && SymbolEqualityComparer.Default.Equals(type.OriginalDefinition, arrayCodec))
                         {
@@ -213,6 +218,16 @@ internal sealed class SerializationSupport
     public bool TryGetSupport(ITypeSymbol type, Requirement requirement, out ImmutableArray<CodecDependency> dependencies,
         out ITypeSymbol? surrogate, out bool ambiguous, out bool exceededLimit)
     {
+        if (requirement == Requirement.Field && type.SpecialType == SpecialType.System_Object)
+        {
+            // CodecProvider returns the intrinsic ObjectCodec before consulting registrations.
+            dependencies = ImmutableArray<CodecDependency>.Empty;
+            surrogate = null;
+            ambiguous = false;
+            exceededLimit = false;
+            return true;
+        }
+
         var candidates = new List<SupportCandidate>();
         if (type is INamedTypeSymbol named)
         {
@@ -224,7 +239,9 @@ internal sealed class SerializationSupport
 
             if (requirement == Requirement.Field && named.IsReferenceType)
             {
-                for (var baseType = named.BaseType; baseType is not null; baseType = baseType.BaseType)
+                for (var baseType = named.BaseType;
+                    baseType is { SpecialType: not SpecialType.System_Object };
+                    baseType = baseType.BaseType)
                 {
                     if (AddMatches(baseType, true))
                     {

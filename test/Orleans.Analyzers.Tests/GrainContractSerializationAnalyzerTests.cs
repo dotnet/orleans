@@ -799,6 +799,40 @@ public class GrainContractSerializationAnalyzerTests : DiagnosticAnalyzerTestBas
         """);
 
     [Fact]
+    public async Task ObjectDerivedTypeCodec_DoesNotSupportUnannotatedTypes()
+    {
+        var (diagnostics, _) = await GetDiagnosticsAsync(CodecSource + """
+            public class Request { }
+            [RegisterSerializer] public class ObjectDerivedCodec : Codec<object>, Orleans.Serialization.Codecs.IDerivedTypeCodec { }
+            public interface IContract : IGrain { Task Send(Request request); }
+            """);
+        Assert.Contains("'Request'", Assert.Single(diagnostics).GetMessage());
+    }
+
+    [Fact]
+    public async Task ParameterTargetDerivedCodec_DoesNotFallBackThroughSystemObject()
+    {
+        var (diagnostics, _) = await GetDiagnosticsAsync(CodecSource + """
+            public class Request { public Request(int value) { } }
+            [RegisterSerializer] public class AnyDerivedCodec<T> : Codec<T>, Orleans.Serialization.Codecs.IDerivedTypeCodec
+                where T : class, new() { }
+            public interface IContract : IGrain { Task Send(Request request); }
+            """);
+        Assert.Contains("'Request'", Assert.Single(diagnostics).GetMessage());
+    }
+
+    [Fact]
+    public Task ObjectReturn_UsesIntrinsicObjectCodecBeforeParameterTargetConverter() => AssertNoDiagnostics("""
+        public struct MissingSurrogate { }
+        [RegisterConverter] public class AnyConverter<T> : IConverter<T, MissingSurrogate>
+        {
+            public T ConvertFromSurrogate(in MissingSurrogate value) => default;
+            public MissingSurrogate ConvertToSurrogate(in T value) => default;
+        }
+        public interface IContract : IGrain { Task<object> Read(); }
+        """);
+
+    [Fact]
     public async Task GeneratedSerializerIntermediateBase_OutranksParameterTargetDerivedCodec()
     {
         var (diagnostics, _) = await GetDiagnosticsAsync(CodecSource + """
