@@ -77,7 +77,7 @@ public class GrainContractSerializationAnalyzerTests : DiagnosticAnalyzerTestBas
     public Task RegisteredArrayCodec_DoesNotRequireAnElementCodec() => AssertNoDiagnostics(CodecSource + """
         public class Missing { }
         [RegisterSerializer] public class ArrayCodec : Codec<Missing[]> { }
-        public interface IContract : IGrain { Task Send(Missing[] request); }
+        public interface IContract : IGrain { Task<Missing[]> Read(); }
         """);
 
     [Fact]
@@ -89,7 +89,7 @@ public class GrainContractSerializationAnalyzerTests : DiagnosticAnalyzerTestBas
             public Missing[] ConvertFromSurrogate(in Surrogate value) => [];
             public Surrogate ConvertToSurrogate(in Missing[] value) => default;
         }
-        public interface IContract : IGrain { Task Send(Missing[] request); }
+        public interface IContract : IGrain { Task<Missing[]> Read(); }
         """);
 
     [Fact]
@@ -102,10 +102,135 @@ public class GrainContractSerializationAnalyzerTests : DiagnosticAnalyzerTestBas
                 public int[] ConvertFromSurrogate(in MissingSurrogate value) => [];
                 public MissingSurrogate ConvertToSurrogate(in int[] value) => new();
             }
-            public interface IContract : IGrain { Task Send(int[] request); }
+            public interface IContract : IGrain { Task<int[]> Read(); }
             """);
         Assert.Contains("'MissingSurrogate'", Assert.Single(diagnostics).GetMessage());
     }
+
+    [Fact]
+    public async Task GeneratedModelArrayMember_RequiresElementCodecDespiteRegisteredArrayCodec()
+    {
+        var (diagnostics, _) = await GetDiagnosticsAsync(CodecSource + """
+            public class Missing { }
+            [RegisterSerializer] public class CustomArrayCodec : Codec<Missing[]> { }
+            [GenerateSerializer] public class Request { [Id(0)] public Missing[] Values { get; set; } }
+            public interface IContract : IGrain { Task Send(Request request); }
+            """);
+        Assert.Contains("'Missing'", Assert.Single(diagnostics).GetMessage());
+    }
+
+    [Fact]
+    public async Task GeneratedModelWellKnownCollectionMember_RequiresElementCodecDespiteRegisteredCollectionCodec()
+    {
+        var (diagnostics, _) = await GetDiagnosticsAsync(CodecSource + """
+            public class Missing { }
+            [RegisterSerializer] public class CustomListCodec : Codec<System.Collections.Generic.List<Missing>> { }
+            [GenerateSerializer] public class Request { [Id(0)] public System.Collections.Generic.List<Missing> Values { get; set; } }
+            public interface IContract : IGrain { Task Send(Request request); }
+            """);
+        Assert.Contains("'Missing'", Assert.Single(diagnostics).GetMessage());
+    }
+
+    [Fact]
+    public async Task DirectRpcArrayParameter_RequiresElementCodecDespiteRegisteredArrayCodec()
+    {
+        var (diagnostics, _) = await GetDiagnosticsAsync(CodecSource + """
+            public class Missing { }
+            [RegisterSerializer] public class CustomArrayCodec : Codec<Missing[]> { }
+            public interface IContract : IGrain { Task Send(Missing[] request); }
+            """);
+        Assert.Contains("'Missing'", Assert.Single(diagnostics).GetMessage());
+    }
+
+    [Fact]
+    public Task GenericModelField_UsesRegisteredArrayCodec() => AssertNoDiagnostics(CodecSource + """
+        public class Missing { }
+        [RegisterSerializer] public class CustomArrayCodec : Codec<Missing[]> { }
+        [GenerateSerializer] public class Box<T> { [Id(0)] public T Value { get; set; } }
+        public interface IContract : IGrain { Task Send(Box<Missing[]> request); }
+        """);
+
+    [Fact]
+    public async Task HashSetCodec_ChecksConstructedComparerDependency()
+    {
+        var (diagnostics, _) = await GetDiagnosticsAsync("""
+            public struct MissingSurrogate { }
+            [RegisterConverter] public class ComparerConverter : IConverter<System.Collections.Generic.IEqualityComparer<int>, MissingSurrogate>
+            {
+                public System.Collections.Generic.IEqualityComparer<int> ConvertFromSurrogate(in MissingSurrogate value) => null;
+                public MissingSurrogate ConvertToSurrogate(in System.Collections.Generic.IEqualityComparer<int> value) => default;
+            }
+            public interface IContract : IGrain { Task Send(System.Collections.Generic.HashSet<int> request); }
+            """);
+        Assert.Contains("'MissingSurrogate'", Assert.Single(diagnostics).GetMessage());
+    }
+
+    [Fact]
+    public async Task DictionaryCodec_ChecksConstructedComparerDependency()
+    {
+        var (diagnostics, _) = await GetDiagnosticsAsync("""
+            public struct MissingSurrogate { }
+            [RegisterConverter] public class ComparerConverter : IConverter<System.Collections.Generic.IEqualityComparer<int>, MissingSurrogate>
+            {
+                public System.Collections.Generic.IEqualityComparer<int> ConvertFromSurrogate(in MissingSurrogate value) => null;
+                public MissingSurrogate ConvertToSurrogate(in System.Collections.Generic.IEqualityComparer<int> value) => default;
+            }
+            public interface IContract : IGrain { Task Send(System.Collections.Generic.Dictionary<int, string> request); }
+            """);
+        Assert.Contains("'MissingSurrogate'", Assert.Single(diagnostics).GetMessage());
+    }
+
+    [Fact]
+    public async Task CancellationTokenResponse_ReportsMissingSerializer()
+    {
+        var (diagnostics, _) = await GetDiagnosticsAsync("""
+            public interface IContract : IGrain { Task<System.Threading.CancellationToken> Read(); }
+            """);
+        Assert.Contains("'CancellationToken'", Assert.Single(diagnostics).GetMessage());
+    }
+
+    [Fact]
+    public async Task CancellationTokenModelMember_ReportsMissingSerializer()
+    {
+        var (diagnostics, _) = await GetDiagnosticsAsync("""
+            [GenerateSerializer] public class Request { [Id(0)] public System.Threading.CancellationToken Token { get; set; } }
+            public interface IContract : IGrain { Task Send(Request request); }
+            """);
+        Assert.Contains("'CancellationToken'", Assert.Single(diagnostics).GetMessage());
+    }
+
+    [Fact]
+    public async Task CancellationTokenState_ReportsMissingSerializer()
+    {
+        var (diagnostics, _) = await GetDiagnosticsAsync("""
+            public class Implementation : Grain<System.Threading.CancellationToken> { }
+            """);
+        var diagnostic = Assert.Single(diagnostics);
+        Assert.Equal(GrainContractSerializationAnalyzer.StateRuleId, diagnostic.Id);
+        Assert.Contains("'CancellationToken'", diagnostic.GetMessage());
+    }
+
+    [Fact]
+    public async Task GenericContractCancellationTokenParameter_ReportsMissingSerializer()
+    {
+        var (diagnostics, _) = await GetDiagnosticsAsync("""
+            public interface IContract<T> : IGrain { Task Send(T request); }
+            public class Implementation : Grain, IContract<System.Threading.CancellationToken>
+            {
+                public Task Send(System.Threading.CancellationToken request) => Task.CompletedTask;
+            }
+            """);
+        Assert.Contains("'CancellationToken'", Assert.Single(diagnostics).GetMessage());
+    }
+
+    [Fact]
+    public Task GrainCancellationToken_IsAcceptedInResponseAndMember() => AssertNoDiagnostics("""
+        [GenerateSerializer] public class Request { [Id(0)] public GrainCancellationToken Token { get; set; } }
+        public interface IContract : IGrain
+        {
+            Task<GrainCancellationToken> Read(Request request);
+        }
+        """);
 
     [Fact]
     public Task DerivedTypeCodec_SupportsDerivedContractTypes() => AssertNoDiagnostics(CodecSource + """
@@ -930,7 +1055,7 @@ public class GrainContractSerializationAnalyzerTests : DiagnosticAnalyzerTestBas
     public Task ClassConstrainedTypeParameterCodec_SupportsArrayWithoutCheckingElement() => AssertNoDiagnostics(CodecSource + """
         public class MissingElement { }
         [RegisterSerializer] public class ClassCodec<T> : Codec<T> where T : class { }
-        public interface IContract : IGrain { Task Send(MissingElement[] request); }
+        public interface IContract : IGrain { Task<MissingElement[]> Read(); }
         """);
 
     [Fact]
@@ -944,7 +1069,7 @@ public class GrainContractSerializationAnalyzerTests : DiagnosticAnalyzerTestBas
                 public T ConvertFromSurrogate(in MissingSurrogate value) => default;
                 public MissingSurrogate ConvertToSurrogate(in T value) => default;
             }
-            public interface IContract : IGrain { Task Send(MissingElement[] request); }
+            public interface IContract : IGrain { Task<MissingElement[]> Read(); }
             """);
 
         var diagnostic = Assert.Single(diagnostics);
@@ -1581,10 +1706,47 @@ public class GrainContractSerializationAnalyzerTests : DiagnosticAnalyzerTestBas
         Assert.Equal(23, migrated.State.Number);
     }
 
+    [Fact]
+    public void GeneratedArrayMember_RuntimeSerializationStillRequiresElementCodec()
+    {
+        using var services = new ServiceCollection()
+            .AddSerializer(builder => builder.Services.Configure<Orleans.Serialization.Configuration.TypeManifestOptions>(
+                options => options.FieldCodecs.Add(typeof(LocalOnlyArrayCodec))))
+            .BuildServiceProvider();
+        var serializer = services.GetRequiredService<Serializer>();
+
+        // Top-level IFieldCodec<LocalOnly[]> uses the registered custom array codec...
+        var directPayload = serializer.SerializeToArray(Array.Empty<LocalOnly>());
+        Assert.Empty(serializer.Deserialize<LocalOnly[]>(directPayload)!);
+
+        // ...while a generated model with a concrete LocalOnly[] member resolves ArrayCodec<LocalOnly>, which requires IFieldCodec<LocalOnly>.
+        Assert.Throws<CodecNotFoundException>(() => serializer.SerializeToArray(new ArrayMemberHolder { Values = [] }));
+    }
+
     public class LocalOnly { }
     public class JsonOnlyState { public int Number { get; set; } }
     [GenerateSerializer] public class Envelope<T> { [Id(0)] public int Number { get; set; } }
     [GenerateSerializer] public class MigratableState { [Id(0)] public int Number { get; set; } }
+    [GenerateSerializer] public class ArrayMemberHolder { [Id(0)] public LocalOnly[]? Values { get; set; } }
+
+    public sealed class LocalOnlyArrayCodec : Orleans.Serialization.Codecs.IFieldCodec<LocalOnly[]>
+    {
+        public LocalOnly[] ReadValue<TInput>(ref Orleans.Serialization.Buffers.Reader<TInput> reader,
+            Orleans.Serialization.WireProtocol.Field field)
+        {
+            Orleans.Serialization.Codecs.ReferenceCodec.MarkValueField(reader.Session);
+            reader.ReadVarUInt32();
+            return [];
+        }
+
+        public void WriteField<TBufferWriter>(ref Orleans.Serialization.Buffers.Writer<TBufferWriter> writer,
+            uint fieldIdDelta, Type? expectedType, LocalOnly[]? value) where TBufferWriter : System.Buffers.IBufferWriter<byte>
+        {
+            Orleans.Serialization.Codecs.ReferenceCodec.MarkValueField(writer.Session);
+            writer.WriteFieldHeader(fieldIdDelta, expectedType, typeof(LocalOnly[]), Orleans.Serialization.WireProtocol.WireType.VarInt);
+            writer.WriteVarUInt32((uint)(value?.Length ?? 0));
+        }
+    }
 
     private static async Task<ImmutableArray<Diagnostic>> RunAnalyzerAsync(Compilation compilation, DiagnosticAnalyzer analyzer,
         CancellationToken cancellationToken)

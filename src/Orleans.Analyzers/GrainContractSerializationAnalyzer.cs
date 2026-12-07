@@ -117,9 +117,14 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
 
                     foreach (var parameter in method.Parameters)
                     {
+                        if (symbols.IsCancellationToken(parameter.OriginalDefinition.Type))
+                        {
+                            continue;
+                        }
+
                         var parameterSyntax = parameter.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax(context.CancellationToken) as ParameterSyntax;
                         AnalyzeGraph(context, parameter.Type, parameterSyntax?.Type?.GetLocation() ?? fallback,
-                            method, ContractRule, symbols, serializers);
+                            method, ContractRule, symbols, serializers, parameter.OriginalDefinition.Type);
                     }
                 }
             }
@@ -182,11 +187,13 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
     }
 
     private static void AnalyzeGraph(SymbolAnalysisContext context, ITypeSymbol root, Location location, ISymbol owner,
-        DiagnosticDescriptor rule, SerializationSymbols symbols, SerializationSupport serializers)
+        DiagnosticDescriptor rule, SerializationSymbols symbols, SerializationSupport serializers,
+        ITypeSymbol? rootDeclaredType = null)
     {
+        const int generatedFieldRequirementBit = 1 << 3;
         var pending = new Stack<PendingType>();
         var visited = new Dictionary<ITypeSymbol, int>(SymbolEqualityComparer.Default);
-        pending.Push(new(root, 0, SerializationSupport.Requirement.Field, null));
+        pending.Push(new(root, 0, SerializationSupport.Requirement.Field, null, rootDeclaredType));
         while (pending.Count > 0)
         {
             context.CancellationToken.ThrowIfCancellationRequested();
@@ -204,7 +211,10 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
                 continue;
             }
 
-            var requirementMask = 1 << (int)item.Requirement;
+            var usesGeneratedField = item.Requirement == SerializationSupport.Requirement.Field
+                && item.DeclaredType is { } declaredFieldType
+                && serializers.UsesGeneratedFieldCodec(declaredFieldType);
+            var requirementMask = usesGeneratedField ? generatedFieldRequirementBit : 1 << (int)item.Requirement;
             if (visited.TryGetValue(type, out var visitedRequirements) && (visitedRequirements & requirementMask) != 0)
             {
                 continue;
@@ -227,13 +237,30 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
                 continue;
             }
 
+            if (usesGeneratedField && serializers.TryGetGeneratedFieldSupport(type, item.DeclaredType!,
+                out var generatedDependencies, out var generatedExceededLimit))
+            {
+                if (generatedExceededLimit)
+                {
+                    Report(root, "the serialized type graph exceeds the static traversal limit; verify serialization and suppress this warning if appropriate");
+                    break;
+                }
+
+                foreach (var dependency in generatedDependencies)
+                {
+                    pending.Push(new(dependency.Type, item.Depth + 1, dependency.Requirement, null));
+                }
+
+                continue;
+            }
+
             // Generated enum serializers implement only IFieldCodec<T>, not IValueSerializer<T> or IBaseCodec<T>.
             var attribute = named is not null
                 && (named.TypeKind != TypeKind.Enum || item.Requirement == SerializationSupport.Requirement.Field)
                 ? symbols.GetAttribute(named, symbols.GenerateSerializer)
                 : null;
             if (attribute is null && serializers.TryGetSupport(type, item.Requirement,
-                out var inspectedArguments, out var surrogate, out var ambiguous, out var exceededLimit))
+                out var dependencies, out var surrogate, out var ambiguous, out var exceededLimit))
             {
                 if (exceededLimit)
                 {
@@ -253,9 +280,9 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
                         new(type, item.ConverterPath)));
                 }
 
-                foreach (var argument in inspectedArguments)
+                foreach (var dependency in dependencies)
                 {
-                    pending.Push(new(argument, item.Depth + 1, SerializationSupport.Requirement.Field, null));
+                    pending.Push(new(dependency.Type, item.Depth + 1, dependency.Requirement, null));
                 }
 
                 continue;
@@ -336,9 +363,9 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
                 pending.Push(new(baseType, item.Depth + 1, SerializationSupport.Requirement.Base, null));
             }
 
-            foreach (var memberType in symbols.GetSerializedMembers(namedType, attribute))
+            foreach (var (memberType, declaredMemberType) in symbols.GetSerializedMembers(namedType, attribute))
             {
-                pending.Push(new(memberType, item.Depth + 1, SerializationSupport.Requirement.Field, null));
+                pending.Push(new(memberType, item.Depth + 1, SerializationSupport.Requirement.Field, null, declaredMemberType));
             }
         }
 
@@ -357,7 +384,8 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
         }
     }
 
-    private sealed record PendingType(ITypeSymbol Type, int Depth, SerializationSupport.Requirement Requirement, ConverterPath? ConverterPath);
+    private sealed record PendingType(ITypeSymbol Type, int Depth, SerializationSupport.Requirement Requirement,
+        ConverterPath? ConverterPath, ITypeSymbol? DeclaredType = null);
 
     private sealed record ConverterPath(ITypeSymbol Type, ConverterPath? Parent);
 
@@ -400,6 +428,7 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
         private readonly INamedTypeSymbol? _constructor;
         private readonly INamedTypeSymbol? _activatorConstructor;
         private readonly INamedTypeSymbol? _case;
+        private readonly INamedTypeSymbol? _cancellationToken;
         private readonly IAssemblySymbol _assembly;
         private readonly bool _implicitProperties;
         private readonly bool _metadataImportAll;
@@ -428,11 +457,12 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
             _constructor = compilation.GetTypeByMetadataName("Orleans.OrleansConstructorAttribute");
             _activatorConstructor = compilation.GetTypeByMetadataName("Microsoft.Extensions.DependencyInjection.ActivatorUtilitiesConstructorAttribute");
             _case = compilation.GetTypeByMetadataName("Orleans.CaseAttribute");
+            _cancellationToken = compilation.GetTypeByMetadataName("System.Threading.CancellationToken");
             StatefulGrain = compilation.GetTypeByMetadataName("Orleans.Grain`1");
             PersistentState = compilation.GetTypeByMetadataName("Orleans.Runtime.IPersistentState`1");
-            foreach (var name in new[] { "System.Threading.CancellationToken", "Orleans.GrainCancellationToken" })
+            if (compilation.GetTypeByMetadataName("Orleans.GrainCancellationToken") is { } grainCancellationToken)
             {
-                if (compilation.GetTypeByMetadataName(name) is { } type) _leaves.Add(type);
+                _leaves.Add(grainCancellationToken);
             }
 
             foreach (var name in new[] { "System.Threading.Tasks.Task", "System.Threading.Tasks.Task`1",
@@ -448,12 +478,17 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
         public bool IsGrainContract(INamedTypeSymbol type) => Implements(type, _grain) || Implements(type, _observer);
         public bool IsGrainImplementation(INamedTypeSymbol type) => IsGrainContract(type) || Implements(type, _grainBase);
         public bool IsReturnWrapper(ITypeSymbol type) => type is INamedTypeSymbol named && _returnWrappers.Contains(named.OriginalDefinition);
+        public bool IsCancellationToken(ITypeSymbol type) => _cancellationToken is not null
+            && SymbolEqualityComparer.Default.Equals(type, _cancellationToken);
         public bool IsLeaf(INamedTypeSymbol type) => !type.IsGenericType && IsBuiltInSpecialType(type.SpecialType)
             || _leaves.Contains(type) || Implements(type, _addressable);
         public bool IsAbstractReference(INamedTypeSymbol type) => type.TypeKind == TypeKind.Interface
             || type.TypeKind == TypeKind.Class && type.IsAbstract;
         public bool IsSerializerTransparent(INamedTypeSymbol type) => GetAttribute(type, _serializerTransparent) is not null;
-        public bool CanInspectMembers(INamedTypeSymbol type) => !type.DeclaringSyntaxReferences.IsEmpty || _metadataImportAll;
+        public bool CanInspectMembers(INamedTypeSymbol type) => !type.DeclaringSyntaxReferences.IsEmpty
+            || _metadataImportAll
+            || type.IsValueType && type.ContainingAssembly.Name == "Orleans.Serialization"
+                && type.ContainingNamespace.ToDisplayString() == "Orleans.Serialization.Codecs";
 
         private static bool IsBuiltInSpecialType(SpecialType specialType) => specialType is
             SpecialType.System_Object or SpecialType.System_Void or SpecialType.System_Boolean or SpecialType.System_Char
@@ -610,7 +645,7 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
         public AttributeData? GetAttribute(ISymbol symbol, INamedTypeSymbol? attribute) => symbol.GetAttributes()
             .FirstOrDefault(candidate => SymbolEqualityComparer.Default.Equals(candidate.AttributeClass, attribute));
 
-        public IEnumerable<ITypeSymbol> GetSerializedMembers(INamedTypeSymbol type, AttributeData attribute)
+        public IEnumerable<(ITypeSymbol Type, ITypeSymbol DeclaredType)> GetSerializedMembers(INamedTypeSymbol type, AttributeData attribute)
         {
             // FieldIdAssignmentHelper removes excluded members before deciding whether explicit IDs disable implicit IDs.
             var members = type.GetMembers().Where(member => !member.IsStatic && !member.IsAbstract
@@ -625,14 +660,14 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
             {
                 if (member is IFieldSymbol field && GetAttribute(field, _id) is not null)
                 {
-                    yield return field.Type;
+                    yield return (field.Type, field.OriginalDefinition.Type);
                 }
                 else if (member is IPropertySymbol { IsIndexer: false } property
                     && (GetAttribute(property, _id) is not null
                         || implicitProperties && IsImplicitlySerialized(property, members)
                         || constructorParameters.Any(parameter => MatchesParameter(property, parameter))))
                 {
-                    yield return property.Type;
+                    yield return (property.Type, property.OriginalDefinition.Type);
                 }
             }
         }

@@ -20,11 +20,16 @@ internal sealed class SerializationSupport
     private readonly Dictionary<INamedTypeSymbol, List<Registration>> _registrations = new(SymbolEqualityComparer.Default);
     private readonly List<Registration> _parameterRegistrations = [];
     private readonly List<Registration> _arrayRegistrations = [];
+    private readonly HashSet<ITypeSymbol> _staticCodecTargets = new(SymbolEqualityComparer.Default);
+    private readonly Dictionary<INamedTypeSymbol, GeneratedCodecInfo> _wellKnownCodecs = new(SymbolEqualityComparer.Default);
+    private readonly GeneratedCodecInfo? _arrayCodecInfo;
 
-    private SerializationSupport(Compilation compilation, INamedTypeSymbol generateSerializer)
+    private SerializationSupport(Compilation compilation, INamedTypeSymbol generateSerializer,
+        GeneratedCodecInfo? arrayCodecInfo)
     {
         _compilation = compilation;
         _generateSerializer = generateSerializer;
+        _arrayCodecInfo = arrayCodecInfo;
     }
 
     internal enum Requirement
@@ -34,9 +39,10 @@ internal sealed class SerializationSupport
         Value
     }
 
+    internal readonly record struct CodecDependency(ITypeSymbol Type, Requirement Requirement);
+
     public static SerializationSupport Create(Compilation compilation, INamedTypeSymbol generateSerializer, CancellationToken cancellationToken)
     {
-        var result = new SerializationSupport(compilation, generateSerializer);
         var annotations = generateSerializer.ContainingAssembly;
         var registerSerializer = compilation.GetTypeByMetadataName("Orleans.RegisterSerializerAttribute");
         var registerConverter = compilation.GetTypeByMetadataName("Orleans.RegisterConverterAttribute");
@@ -46,6 +52,12 @@ internal sealed class SerializationSupport
         var converter = compilation.GetTypeByMetadataName("Orleans.IConverter`2");
         var derivedTypeCodec = compilation.GetTypeByMetadataName("Orleans.Serialization.Codecs.IDerivedTypeCodec");
         var arrayCodec = compilation.GetTypeByMetadataName("Orleans.Serialization.Codecs.ArrayCodec`1");
+        var arrayCodecInfo = arrayCodec is not null
+            ? new GeneratedCodecInfo(arrayCodec, GetCodecDependencies(arrayCodec, fieldCodec, baseCodec, valueSerializer))
+            : null;
+        var result = new SerializationSupport(compilation, generateSerializer, arrayCodecInfo);
+        PopulateStaticCodecTargets(compilation, result._staticCodecTargets);
+        PopulateWellKnownCodecs(compilation, fieldCodec, baseCodec, valueSerializer, result._wellKnownCodecs);
         foreach (var assembly in compilation.SourceModule.ReferencedAssemblySymbols.Prepend(compilation.Assembly))
         {
             // Assemblies without a reference to the annotations cannot declare a registration.
@@ -98,8 +110,8 @@ internal sealed class SerializationSupport
                         var registration = new Registration(target,
                             registrationKind == RegistrationKind.Converter ? implemented.TypeArguments[1] : null,
                             assembly.Name == "Orleans.Serialization"
-                                ? GetInspectedTypeParameters(type, fieldCodec, baseCodec, valueSerializer)
-                                : ImmutableArray<ITypeParameterSymbol>.Empty,
+                                ? GetCodecDependencies(type, fieldCodec, baseCodec, valueSerializer)
+                                : ImmutableArray<CodecDependency>.Empty,
                             type, registrationKind,
                             supportsDerivedTypes && registrationKind == RegistrationKind.FieldCodec);
                         if (target is IArrayTypeSymbol)
@@ -128,7 +140,77 @@ internal sealed class SerializationSupport
         return result;
     }
 
-    public bool TryGetSupport(ITypeSymbol type, Requirement requirement, out ImmutableArray<ITypeSymbol> inspectArguments,
+    /// <summary>
+    /// Matches concrete static, array, and well-known codecs emitted directly by <c>SerializerGenerator</c>,
+    /// bypassing <c>CodecProvider</c> lookup for the declared field type.
+    /// </summary>
+    public bool UsesGeneratedFieldCodec(ITypeSymbol declaredType)
+    {
+        if (_staticCodecTargets.Contains(declaredType))
+        {
+            return true;
+        }
+
+        if (declaredType is IArrayTypeSymbol { IsSZArray: true })
+        {
+            return true;
+        }
+
+        return declaredType is INamedTypeSymbol named
+            && (_wellKnownCodecs.ContainsKey(named) || _wellKnownCodecs.ContainsKey(named.OriginalDefinition));
+    }
+
+    public bool TryGetGeneratedFieldSupport(ITypeSymbol constructedType, ITypeSymbol declaredType,
+        out ImmutableArray<CodecDependency> dependencies, out bool exceededLimit)
+    {
+        if (_staticCodecTargets.Contains(declaredType))
+        {
+            dependencies = ImmutableArray<CodecDependency>.Empty;
+            exceededLimit = false;
+            return true;
+        }
+
+        if (declaredType is IArrayTypeSymbol { IsSZArray: true } && constructedType is IArrayTypeSymbol constructedArray)
+        {
+            if (_arrayCodecInfo is { } arrayInfo && arrayInfo.Implementation.TypeParameters.Length == 1)
+            {
+                var arguments = new Dictionary<ITypeParameterSymbol, ITypeSymbol>(SymbolEqualityComparer.Default)
+                {
+                    [arrayInfo.Implementation.TypeParameters[0]] = constructedArray.ElementType
+                };
+                exceededLimit = !TrySubstituteDependencies(arrayInfo.Dependencies, arguments, out dependencies);
+                return true;
+            }
+
+            dependencies = [new(constructedArray.ElementType, Requirement.Field)];
+            exceededLimit = false;
+            return true;
+        }
+
+        if (declaredType is INamedTypeSymbol declaredNamed && constructedType is INamedTypeSymbol constructedNamed
+            && (_wellKnownCodecs.TryGetValue(declaredNamed, out var wellKnown)
+                || _wellKnownCodecs.TryGetValue(declaredNamed.OriginalDefinition, out wellKnown)))
+        {
+            var arguments = new Dictionary<ITypeParameterSymbol, ITypeSymbol>(SymbolEqualityComparer.Default);
+            var typeParameters = wellKnown.Implementation.TypeParameters;
+            if (typeParameters.Length == constructedNamed.TypeArguments.Length)
+            {
+                for (var i = 0; i < typeParameters.Length; i++)
+                {
+                    arguments[typeParameters[i]] = constructedNamed.TypeArguments[i];
+                }
+            }
+
+            exceededLimit = !TrySubstituteDependencies(wellKnown.Dependencies, arguments, out dependencies);
+            return true;
+        }
+
+        dependencies = ImmutableArray<CodecDependency>.Empty;
+        exceededLimit = false;
+        return false;
+    }
+
+    public bool TryGetSupport(ITypeSymbol type, Requirement requirement, out ImmutableArray<CodecDependency> dependencies,
         out ITypeSymbol? surrogate, out bool ambiguous, out bool exceededLimit)
     {
         var candidates = new List<SupportCandidate>();
@@ -178,18 +260,18 @@ internal sealed class SerializationSupport
                     && candidate.Registration.Kind == RegistrationKind.Converter).ToList()
                 : null;
             exceededLimit = equalPriorityConverters is not null
-                ? equalPriorityConverters.Any(static candidate => candidate.SurrogateExceededLimit)
-                : selected.SurrogateExceededLimit;
+                ? equalPriorityConverters.Any(static candidate => candidate.ExceededLimit)
+                : selected.ExceededLimit;
             ambiguous = !exceededLimit
                 && equalPriorityConverters is not null
                 && equalPriorityConverters.Any(candidate =>
                     !SymbolEqualityComparer.Default.Equals(candidate.Surrogate, selected.Surrogate));
-            inspectArguments = selected.InspectedArguments;
+            dependencies = exceededLimit ? ImmutableArray<CodecDependency>.Empty : selected.Dependencies;
             surrogate = ambiguous || exceededLimit ? null : selected.Surrogate;
             return true;
         }
 
-        inspectArguments = ImmutableArray<ITypeSymbol>.Empty;
+        dependencies = ImmutableArray<CodecDependency>.Empty;
         surrogate = null;
         ambiguous = false;
         exceededLimit = false;
@@ -265,70 +347,138 @@ internal sealed class SerializationSupport
             var targetSpecificity = SymbolEqualityComparer.Default.Equals(registration.Target, candidateType) ? 0
                 : registration.Target is ITypeParameterSymbol ? 2
                 : 1;
-            var inspectedArguments = registration.InspectedTypeParameters
-                .Where(arguments.ContainsKey)
-                .Select(parameter => arguments[parameter])
-                .ToImmutableArray();
             var surrogateExceededLimit = !TrySubstitute(registration.Surrogate, arguments, out var substitutedSurrogate);
+            var dependenciesExceededLimit = !TrySubstituteDependencies(registration.Dependencies, arguments, out var substitutedDependencies);
             candidate = new(registration, Priority(registration.Kind, requirement, derivedType),
-                targetSpecificity, substitutedSurrogate, surrogateExceededLimit, inspectedArguments);
+                targetSpecificity, substitutedSurrogate, surrogateExceededLimit || dependenciesExceededLimit, substitutedDependencies);
             return true;
         }
     }
 
-    private static ImmutableArray<ITypeParameterSymbol> GetInspectedTypeParameters(INamedTypeSymbol implementation,
+    private static void PopulateStaticCodecTargets(Compilation compilation, HashSet<ITypeSymbol> targets)
+    {
+        foreach (var specialType in new[]
+        {
+            SpecialType.System_Object, SpecialType.System_Boolean, SpecialType.System_Char,
+            SpecialType.System_Byte, SpecialType.System_SByte, SpecialType.System_Int16,
+            SpecialType.System_Int32, SpecialType.System_Int64, SpecialType.System_UInt16,
+            SpecialType.System_UInt32, SpecialType.System_UInt64, SpecialType.System_String,
+            SpecialType.System_Single, SpecialType.System_Double, SpecialType.System_Decimal,
+            SpecialType.System_DateTime
+        })
+        {
+            targets.Add(compilation.GetSpecialType(specialType));
+        }
+
+        var byteType = compilation.GetSpecialType(SpecialType.System_Byte);
+        targets.Add(compilation.CreateArrayTypeSymbol(byteType, 1));
+        if (compilation.GetTypeByMetadataName("System.ReadOnlyMemory`1") is { } readOnlyMemory)
+        {
+            targets.Add(readOnlyMemory.Construct(byteType));
+        }
+
+        if (compilation.GetTypeByMetadataName("System.Memory`1") is { } memory)
+        {
+            targets.Add(memory.Construct(byteType));
+        }
+
+        foreach (var name in new[]
+        {
+            "System.TimeSpan", "System.DateTimeOffset", "System.DateOnly", "System.TimeOnly",
+            "System.Guid", "System.Type", "System.Net.IPAddress", "System.Net.IPEndPoint",
+            "System.UInt128", "System.Int128", "System.Half", "System.Uri"
+        })
+        {
+            if (compilation.GetTypeByMetadataName(name) is { } type)
+            {
+                targets.Add(type);
+            }
+        }
+    }
+
+    private static void PopulateWellKnownCodecs(Compilation compilation, INamedTypeSymbol? fieldCodec,
+        INamedTypeSymbol? baseCodec, INamedTypeSymbol? valueSerializer,
+        Dictionary<INamedTypeSymbol, GeneratedCodecInfo> wellKnownCodecs)
+    {
+        Add("System.Exception", "Orleans.Serialization.ExceptionCodec");
+        Add("System.Collections.Generic.Dictionary`2", "Orleans.Serialization.Codecs.DictionaryCodec`2");
+        Add("System.Collections.Generic.List`1", "Orleans.Serialization.Codecs.ListCodec`1");
+        Add("System.Collections.Generic.HashSet`1", "Orleans.Serialization.Codecs.HashSetCodec`1");
+        Add(compilation.GetSpecialType(SpecialType.System_Nullable_T), "Orleans.Serialization.Codecs.NullableCodec`1");
+
+        void Add(object targetOrName, string codecName)
+        {
+            var target = targetOrName as INamedTypeSymbol ?? compilation.GetTypeByMetadataName((string)targetOrName);
+            if (target is not null && compilation.GetTypeByMetadataName(codecName) is { } codec)
+            {
+                wellKnownCodecs[target] = new(codec, GetCodecDependencies(codec, fieldCodec, baseCodec, valueSerializer));
+            }
+        }
+    }
+
+    private static ImmutableArray<CodecDependency> GetCodecDependencies(INamedTypeSymbol implementation,
         INamedTypeSymbol? fieldCodec, INamedTypeSymbol? baseCodec, INamedTypeSymbol? valueSerializer)
     {
-        // Inspect only arguments used by injected serializer services; comparer codecs, for example, carry T without serializing it.
-        var result = ImmutableArray.CreateBuilder<ITypeParameterSymbol>();
-        var seen = new HashSet<ITypeParameterSymbol>(SymbolEqualityComparer.Default);
-        var implementationParameters = new HashSet<ITypeParameterSymbol>(GetTypeParameters(implementation), SymbolEqualityComparer.Default);
+        // Preserve each complete injected serializer dependency type and required contract kind.
+        var result = ImmutableArray.CreateBuilder<CodecDependency>();
+        var seen = new List<CodecDependency>();
         foreach (var constructor in implementation.InstanceConstructors)
         {
             foreach (var parameter in constructor.Parameters)
             {
-                AddDependencies(parameter.Type, false);
+                if (parameter.Type is not INamedTypeSymbol { TypeArguments.Length: 1 } named)
+                {
+                    continue;
+                }
+
+                var requirement = fieldCodec is not null && SymbolEqualityComparer.Default.Equals(named.OriginalDefinition, fieldCodec)
+                    ? Requirement.Field
+                    : baseCodec is not null && SymbolEqualityComparer.Default.Equals(named.OriginalDefinition, baseCodec)
+                        ? Requirement.Base
+                        : valueSerializer is not null && SymbolEqualityComparer.Default.Equals(named.OriginalDefinition, valueSerializer)
+                            ? Requirement.Value
+                            : (Requirement?)null;
+                if (requirement is not { } requiredKind)
+                {
+                    continue;
+                }
+
+                var dependency = new CodecDependency(named.TypeArguments[0], requiredKind);
+                if (!seen.Any(existing => existing.Requirement == dependency.Requirement
+                    && SymbolEqualityComparer.Default.Equals(existing.Type, dependency.Type)))
+                {
+                    seen.Add(dependency);
+                    result.Add(dependency);
+                }
             }
         }
 
         return result.ToImmutable();
+    }
 
-        void AddDependencies(ITypeSymbol type, bool isDependency)
+    private bool TrySubstituteDependencies(ImmutableArray<CodecDependency> dependencies,
+        Dictionary<ITypeParameterSymbol, ITypeSymbol> arguments, out ImmutableArray<CodecDependency> substituted)
+    {
+        if (dependencies.IsEmpty)
         {
-            if (type is ITypeParameterSymbol parameter)
-            {
-                if (isDependency && implementationParameters.Contains(parameter) && seen.Add(parameter))
-                {
-                    result.Add(parameter);
-                }
-
-                return;
-            }
-
-            if (type is IArrayTypeSymbol array)
-            {
-                AddDependencies(array.ElementType, isDependency);
-                return;
-            }
-
-            if (type is not INamedTypeSymbol named)
-            {
-                return;
-            }
-
-            var isCodecDependency = fieldCodec is not null && SymbolEqualityComparer.Default.Equals(named.OriginalDefinition, fieldCodec)
-                || baseCodec is not null && SymbolEqualityComparer.Default.Equals(named.OriginalDefinition, baseCodec)
-                || valueSerializer is not null && SymbolEqualityComparer.Default.Equals(named.OriginalDefinition, valueSerializer);
-            foreach (var argument in named.TypeArguments)
-            {
-                AddDependencies(argument, isDependency || isCodecDependency);
-            }
-
-            if (named.ContainingType is { } containing)
-            {
-                AddDependencies(containing, isDependency || isCodecDependency);
-            }
+            substituted = ImmutableArray<CodecDependency>.Empty;
+            return true;
         }
+
+        var builder = ImmutableArray.CreateBuilder<CodecDependency>(dependencies.Length);
+        foreach (var dependency in dependencies)
+        {
+            if (!TrySubstitute(dependency.Type, arguments, out var substitutedType) || substitutedType is null)
+            {
+                substituted = ImmutableArray<CodecDependency>.Empty;
+                return false;
+            }
+
+            builder.Add(new(substitutedType, dependency.Requirement));
+        }
+
+        substituted = builder.MoveToImmutable();
+        return true;
     }
 
     private static bool Supports(RegistrationKind kind, Requirement requirement, bool isValueType) => requirement switch
@@ -539,9 +689,11 @@ internal sealed class SerializationSupport
         Converter
     }
 
-    private sealed record Registration(ITypeSymbol Target, ITypeSymbol? Surrogate, ImmutableArray<ITypeParameterSymbol> InspectedTypeParameters,
+    private sealed record GeneratedCodecInfo(INamedTypeSymbol Implementation, ImmutableArray<CodecDependency> Dependencies);
+
+    private sealed record Registration(ITypeSymbol Target, ITypeSymbol? Surrogate, ImmutableArray<CodecDependency> Dependencies,
         INamedTypeSymbol Implementation, RegistrationKind Kind, bool SupportsDerivedTypes);
 
     private sealed record SupportCandidate(Registration Registration, int Priority, int TargetSpecificity, ITypeSymbol? Surrogate,
-        bool SurrogateExceededLimit, ImmutableArray<ITypeSymbol> InspectedArguments);
+        bool ExceededLimit, ImmutableArray<CodecDependency> Dependencies);
 }
