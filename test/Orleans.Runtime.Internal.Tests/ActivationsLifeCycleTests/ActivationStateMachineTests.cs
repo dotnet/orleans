@@ -667,6 +667,68 @@ public class ActivationStateMachineTests(ActivationStateMachineTests.Fixture fix
         executor.AssertQuiescent();
     }
 
+    /// <summary>
+    /// If <see cref="ActivityListener.ActivityStarted"/> triggers deactivation and <see cref="ActivityListener.ActivityStopped"/>
+    /// forces disposal when <c>TryStartMigration</c> stops its unused activity outside <c>_lock</c>, disposal cleans up the installed
+    /// migration context and deactivation still completes cleanly.
+    /// </summary>
+    [Fact]
+    public async Task TryStartMigration_ForcedDisposalInActivityStoppedListener_CleansUpContextAndCompletesDeactivation()
+    {
+        await using var executor = new ActivationLifecycleExecutor(fixture);
+        await executor.Execute(ActivationLifecycleOperation.Activate);
+        await executor.Execute(ActivationLifecycleOperation.Release);
+        await executor.Execute(ActivationLifecycleOperation.Release);
+        await executor.Execute(ActivationLifecycleOperation.Release);
+        var activation = executor.Activation!;
+        Assert.Equal(ActivationState.Active, activation.State);
+
+        Activity? migrationActivity = null;
+        var disposedInStop = false;
+        Task? disposalTask = null;
+        var callerFlow = new AsyncLocal<bool> { Value = true };
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = static source => source.Name == ActivitySources.LifecycleActivitySourceName,
+            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStarted = started =>
+            {
+                if (started.OperationName == ActivityNames.DeactivateGrain && callerFlow.Value && migrationActivity is null)
+                {
+                    migrationActivity = started;
+                    activation.Deactivate(new(DeactivationReasonCode.ApplicationRequested, "Deactivated during StartActivity."), Cancellation);
+                }
+            },
+            ActivityStopped = stopped =>
+            {
+                if (ReferenceEquals(stopped, migrationActivity) && !disposedInStop)
+                {
+                    disposedInStop = true;
+                    disposalTask = activation.DisposeAsync().AsTask();
+                    disposalTask.GetAwaiter().GetResult();
+                }
+            },
+        };
+        ActivitySource.AddActivityListener(listener);
+
+        var accepted = activation.TryStartMigration(requestContext: null, Cancellation);
+        Assert.True(accepted);
+        Assert.True(disposedInStop);
+        Assert.NotNull(disposalTask);
+        Assert.True(disposalTask.IsCompletedSuccessfully);
+        Assert.Equal(ActivationState.Destroyed, activation.State);
+
+        // Release the gated OnDeactivateAsync callback if FinishDeactivating entered it before forced disposal, then verify Deactivated completes.
+        executor.Gate.ReleaseAll();
+        await activation.Deactivated.WaitAsync(Timeout, Cancellation);
+        while (executor.Gate.TryReadObservation(out _))
+        {
+        }
+
+        Assert.False(fixture.HostedCluster.TryGetGrainContext(activation.GrainId, out _));
+        executor.AssertQuiescent();
+    }
+
     private sealed class BlockingDeactivatingObserver(
         ActivationData target,
         TaskCompletionSource entered,

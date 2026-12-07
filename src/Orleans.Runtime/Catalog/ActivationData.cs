@@ -955,9 +955,10 @@ internal sealed partial class ActivationData :
         DeactivationReason deactivationReason = default;
         Command.Deactivate? scheduledCommand = null;
 
+        var accepted = false;
         try
         {
-            // Start the deactivation activity outside _lock so ActivityStarted listeners cannot run under _lock or mutate state mid-record.
+            // Start and stop the deactivation activity outside _lock so ActivityListener callbacks cannot run under _lock.
             if (State is ActivationState.Active)
             {
                 var parentContext = currentActivity?.Context;
@@ -985,17 +986,12 @@ internal sealed partial class ActivationData :
 
                     // Record the dehydration context atomically with deactivation so DehydrateAsync sees it.
                     DehydrationContext ??= new(_shared.SerializerSessionPool, requestContext);
+                    accepted = true;
                 }
                 else if (State is ActivationState.Deactivating or ActivationState.Stopping && GetFlag(CompletedActivationFlag))
                 {
-                    deactivateActivity?.Stop();
                     DehydrationContext ??= new(_shared.SerializerSessionPool, requestContext);
-                    return true;
-                }
-                else
-                {
-                    deactivateActivity?.Stop();
-                    return false;
+                    accepted = true;
                 }
             }
 
@@ -1004,16 +1000,20 @@ internal sealed partial class ActivationData :
                 InvokeDeactivationCallouts(scheduledCommand, pendingToCancel, deactivationReason);
             }
 
-            return true;
+            return accepted;
         }
         catch (Exception ex) when (scheduledCommand is null)
         {
             SetActivityError(deactivateActivity, ex, "Error deactivating grain");
-            deactivateActivity?.Stop();
             throw;
         }
         finally
         {
+            if (scheduledCommand is null)
+            {
+                deactivateActivity?.Stop();
+            }
+
             Activity.Current = currentActivity;
         }
     }
@@ -1071,11 +1071,15 @@ internal sealed partial class ActivationData :
         catch (Exception ex) when (scheduledCommand is null)
         {
             SetActivityError(deactivateActivity, ex, "Error deactivating grain");
-            deactivateActivity?.Stop();
             throw;
         }
         finally
         {
+            if (scheduledCommand is null)
+            {
+                deactivateActivity?.Stop();
+            }
+
             Activity.Current = currentActivity;
         }
     }
@@ -1100,7 +1104,6 @@ internal sealed partial class ActivationData :
 
         if (state.IsDisposingOrDestroyed())
         {
-            deactivateActivity?.Stop();
             return null;
         }
 
@@ -1157,7 +1160,6 @@ internal sealed partial class ActivationData :
 
         if (command is null)
         {
-            deactivateActivity?.Stop();
             return null;
         }
 
