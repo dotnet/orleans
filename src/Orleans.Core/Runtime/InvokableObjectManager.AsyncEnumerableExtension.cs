@@ -362,7 +362,18 @@ internal partial class InvokableObjectManager
                     do
                     {
                         // Check if the enumerator has a result ready synchronously.
-                        var moveNext = typedEnumerator.MoveNextAsync();
+                        // Normalize synchronous MoveNextAsync exceptions into a faulted ValueTask so any
+                        // already-buffered prefix is delivered before surfacing the error on the next pull.
+                        ValueTask<bool> moveNext;
+                        try
+                        {
+                            moveNext = typedEnumerator.MoveNextAsync();
+                        }
+                        catch (Exception exception)
+                        {
+                            moveNext = ValueTask.FromException<bool>(exception);
+                        }
+
                         if (moveNext.IsCompletedSuccessfully)
                         {
                             var hasValue = moveNext.Result;

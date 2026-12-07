@@ -1797,19 +1797,25 @@ public class AsyncEnumerableObserverCallTests(AsyncEnumerableTestFixture fixture
             var cancellationToken = TestContext.Current.CancellationToken;
             var enumerator = observerRef.GetGatedEnumerable(cancellationToken).GetAsyncEnumerator(cancellationToken);
 
-            Assert.True(await enumerator.MoveNextAsync().AsTask().WaitAsync(TestTimeout));
+            Task? disposeTask = null;
+            try
+            {
+                Assert.True(await enumerator.MoveNextAsync().AsTask().WaitAsync(TestTimeout));
 
-            // Start DisposeAsync. It will cancel the token, but the finally block is gated.
-            var disposeTask = enumerator.DisposeAsync().AsTask();
+                // Start DisposeAsync. It will cancel the token, but the finally block is gated.
+                disposeTask = enumerator.DisposeAsync().AsTask();
 
-            // Wait for the producer's finally block to run.
-            await observerImpl.GatedFinallyStarted.Task.WaitAsync(TestTimeout);
+                // Wait for the producer's finally block to run.
+                await observerImpl.GatedFinallyStarted.Task.WaitAsync(TestTimeout);
 
-            // DisposeAsync must NOT complete yet because teardown is gated.
-            Assert.False(disposeTask.IsCompleted);
-
-            // Release the gate.
-            observerImpl.GatedFinallyFinished.TrySetResult();
+                // DisposeAsync must NOT complete yet because teardown is gated.
+                Assert.False(disposeTask.IsCompleted);
+            }
+            finally
+            {
+                // Always release the gate so deregistration and fixture shutdown cannot hang on failure.
+                observerImpl.GatedFinallyFinished.TrySetResult();
+            }
 
             // Now DisposeAsync should complete.
             await disposeTask.WaitAsync(TestTimeout);

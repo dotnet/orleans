@@ -116,6 +116,45 @@ public class AsyncEnumerableGrainObserverExtensionTests
     }
 
     [Fact]
+    public async Task StartEnumeration_SynchronousThrowAfterBufferedElement_DeliversPrefixBeforeError()
+    {
+        await using var extension = CreateExtension();
+        var requestId = Guid.NewGuid();
+        var expectedError = new InvalidOperationException("boom");
+        var enumerator = new SynchronousThrowAfterFirstEnumerator(expectedError);
+        var request = new TestAsyncEnumerableRequest<int>(() => enumerator, maxBatchSize: 10);
+
+        var first = await extension.StartEnumeration(requestId, request, CancellationToken.None);
+        Assert.Equal(EnumerationResult.Element, first.Status);
+        Assert.Equal(1, first.Value);
+
+        var second = await extension.MoveNext<int>(requestId, CancellationToken.None);
+        Assert.Equal(EnumerationResult.Error, second.Status);
+        Assert.Same(expectedError, second.Value);
+    }
+
+    private sealed class SynchronousThrowAfterFirstEnumerator(Exception error) : IAsyncEnumerable<int>, IAsyncEnumerator<int>
+    {
+        private int _step;
+
+        public int Current => 1;
+
+        public IAsyncEnumerator<int> GetAsyncEnumerator(CancellationToken cancellationToken = default) => this;
+
+        public ValueTask<bool> MoveNextAsync()
+        {
+            if (_step++ == 0)
+            {
+                return ValueTask.FromResult(true);
+            }
+
+            throw error;
+        }
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    [Fact]
     public async Task StartEnumeration_AfterDispose_Throws()
     {
         await using var extension = CreateExtension();

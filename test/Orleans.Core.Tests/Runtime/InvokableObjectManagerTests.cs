@@ -751,6 +751,82 @@ public class InvokableObjectManagerTests
         fixture.AssertResponseCount(1);
     }
 
+    [Fact]
+    public async Task StopAsync_WaitsForInProgressDeregistrationDisposal()
+    {
+        await using var fixture = new ManagerFixture(registerObserver: true);
+        var producerStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finallyStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseCleanup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var requestId = Guid.NewGuid();
+
+        var body = new TestInvokable("started")
+        {
+            Body = async request =>
+            {
+                var context = Assert.IsAssignableFrom<IGrainContext>(request.TargetHolder);
+                var extension = (IAsyncEnumerableGrainExtension)context.GetComponent(typeof(IAsyncEnumerableGrainExtension))!;
+                var (status, value) = await extension.StartEnumeration(
+                    requestId,
+                    new GatedCleanupAsyncEnumerableRequest(producerStarted, finallyStarted, releaseCleanup),
+                    CancellationToken.None);
+
+                Assert.Equal(EnumerationResult.Element, status);
+                Assert.Equal(1, Assert.IsType<int>(value));
+                return Response.FromResult("started");
+            }
+        };
+
+        try
+        {
+            var message = fixture.Request(11, body);
+            fixture.Manager.Dispatch(message);
+
+            await fixture.WaitForResponseAsync(message);
+            await fixture.WaitAsync(producerStarted.Task, "11: producer parked waiting for cancellation");
+            fixture.AssertSuccess(message, body, "started");
+
+            Assert.True(fixture.Manager.TryDeregister(fixture.ObserverId));
+            await fixture.WaitAsync(finallyStarted.Task, "deregistered observer cleanup entered finally");
+
+            var stop = fixture.StopAsync();
+            fixture.AssertPending(stop, "deregistered observer cleanup held");
+
+            releaseCleanup.TrySetResult();
+            await fixture.WaitAsync(stop, "deregistered observer cleanup completed");
+        }
+        finally
+        {
+            releaseCleanup.TrySetResult();
+        }
+    }
+
+    private sealed class GatedCleanupAsyncEnumerableRequest(
+        TaskCompletionSource producerStarted,
+        TaskCompletionSource finallyStarted,
+        TaskCompletionSource releaseCleanup)
+        : TestAsyncEnumerableRequest<int>(() => IterateAsync(producerStarted, finallyStarted, releaseCleanup), maxBatchSize: 2)
+    {
+        private static async IAsyncEnumerable<int> IterateAsync(
+            TaskCompletionSource producerStarted,
+            TaskCompletionSource finallyStarted,
+            TaskCompletionSource releaseCleanup,
+            [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            try
+            {
+                yield return 1;
+                producerStarted.TrySetResult();
+                await Task.Delay(Timeout.Infinite, cancellationToken);
+            }
+            finally
+            {
+                finallyStarted.TrySetResult();
+                await releaseCleanup.Task;
+            }
+        }
+    }
+
     private sealed class ParkedAsyncEnumerableRequest<T>(T first, TaskCompletionSource producerStarted)
         : TestAsyncEnumerableRequest<T>(() => IterateAsync(first, producerStarted), maxBatchSize: 1)
     {
