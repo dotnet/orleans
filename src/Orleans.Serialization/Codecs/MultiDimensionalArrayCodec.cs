@@ -1,7 +1,6 @@
 using System;
 using System.Buffers;
 using System.Diagnostics.CodeAnalysis;
-using System.Runtime.CompilerServices;
 using Orleans.Serialization.Buffers;
 using Orleans.Serialization.Cloning;
 using Orleans.Serialization.GeneratedCodeHelpers;
@@ -194,7 +193,6 @@ namespace Orleans.Serialization.Codecs
         }
 
         [System.Diagnostics.CodeAnalysis.DoesNotReturn]
-        [MethodImpl(MethodImplOptions.NoInlining)]
         private static void ThrowInvalidSizeException(int[] lengths, long remaining) => throw new IndexOutOfRangeException(
             $"Declared dimensions [{string.Join(", ", lengths)}] require more elements than the remaining length of the input, {remaining}.");
 
@@ -212,7 +210,6 @@ namespace Orleans.Serialization.Codecs
         }
 
         [DoesNotReturn]
-        [MethodImpl(MethodImplOptions.NoInlining)]
         private static void ThrowNonZeroLowerBoundsNotSupported() => throw new NotSupportedException(
             "Serialization of multi-dimensional arrays with non-zero lower bounds is not supported.");
     }

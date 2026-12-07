@@ -37,15 +37,12 @@ internal sealed partial class ActivationData :
     IGrainManagementExtension,
     IGrainCallCancellationExtension,
     ICallChainReentrantGrainContext,
+    IGrainRequestAdmission,
     IAsyncDisposable,
     IDisposable
 {
     internal const string GrainAddressMigrationContextKey = "sys.addr";
-#if NET10_0_OR_GREATER
     private readonly Lock _lock = new();
-#else
-    private readonly object _lock = new();
-#endif
     private readonly GrainTypeSharedContext _shared;
     private readonly IServiceScope _serviceScope;
     private readonly WorkItemGroup _workItemGroup;
@@ -57,6 +54,10 @@ internal sealed partial class ActivationData :
     private Message? _blockingRequest;
     private int _runningNonAlwaysInterleaveCount;
     private int _runningNonAlwaysInterleaveWritableCount;
+
+    // Whether an exclusive section is open: only requests which always interleave, and requests on the section holder's call
+    // chain, start. See IGrainRequestAdmission.EnterExclusiveSectionAsync.
+    private bool _exclusiveSectionOpen;
     private bool _isInWorkingSet = true;
     private CoarseStopwatch _busyDuration;
     private CoarseStopwatch _idleDuration;
@@ -219,7 +220,9 @@ internal sealed partial class ActivationData :
         lock (_lock)
         {
             var waitingCount = _waitingRequests.Count;
-            return (waitingCount, waitingCount == 0 && _runningRequests.Count == 0);
+
+            // An open exclusive section runs code, such as a transaction, which needn't be a request.
+            return (waitingCount, waitingCount == 0 && _runningRequests.Count == 0 && !_exclusiveSectionOpen);
         }
     }
 
@@ -472,11 +475,7 @@ internal sealed partial class ActivationData :
 
     private void SetState(ActivationState state)
     {
-#if NET10_0_OR_GREATER
         Debug.Assert(_lock.IsHeldByCurrentThread);
-#else
-        Debug.Assert(Monitor.IsEntered(_lock));
-#endif
         State = state;
         if (state is ActivationState.Valid or ActivationState.Invalid)
         {
@@ -547,6 +546,7 @@ internal sealed partial class ActivationData :
     public void DelayDeactivation(TimeSpan timespan)
     {
         var rescheduleCollection = false;
+        DateTime? shortenedKeepAliveUntil = null;
         lock (_lock)
         {
             if (timespan == TimeSpan.MaxValue || timespan == Timeout.InfiniteTimeSpan)
@@ -564,13 +564,24 @@ internal sealed partial class ActivationData :
             }
             else
             {
-                KeepAliveUntil = GrainRuntime.TimeProvider.GetUtcNow().UtcDateTime + timespan;
+                var keepAliveUntil = GrainRuntime.TimeProvider.GetUtcNow().UtcDateTime + timespan;
+                if (keepAliveUntil < KeepAliveUntil)
+                {
+                    shortenedKeepAliveUntil = keepAliveUntil;
+                }
+
+                KeepAliveUntil = keepAliveUntil;
             }
         }
 
         if (rescheduleCollection)
         {
             _shared.InternalRuntime.ActivationCollector.TryRescheduleCollection(this);
+        }
+        else if (shortenedKeepAliveUntil is { } deadline)
+        {
+            // A collection pass may already have scheduled this activation at the previous deadline.
+            _shared.InternalRuntime.ActivationCollector.AdvanceCollection(this, deadline);
         }
     }
 
@@ -1204,12 +1215,12 @@ internal sealed partial class ActivationData :
                         // not decoded on this silo.
                         if (canInterleave is not null && !IsCompatibleInterfaceVersion(message, out var currentVersion))
                         {
-                            if (i > 0 || _runningRequests.Count > 0)
+                            if (i > 0 || _runningRequests.Count > 0 || _exclusiveSectionOpen)
                             {
                                 // Requests queued ahead of this one have not started yet. Deactivating now would forward
                                 // them to a new activation, so wait until they start to preserve their order.
-                                // Running requests must also finish first: a deactivating activation stops dispatching
-                                // interleaved requests, including cancellation of this one.
+                                // Running requests and open exclusive sections must also finish first: a deactivating
+                                // activation stops dispatching interleaved requests, including cancellation of this one.
                                 // An incompatible body cannot be inspected by the interleaving predicate, so do not infer
                                 // that this request is blocked by a stuck running request.
                                 ++i;
@@ -1233,12 +1244,12 @@ internal sealed partial class ActivationData :
                         // compatibility from headers before dequeueing and decoding its body.
                         if (canInterleave is null && !IsCompatibleInterfaceVersion(message, out currentVersion))
                         {
-                            if (i > 0 || _runningRequests.Count > 0)
+                            if (i > 0 || _runningRequests.Count > 0 || _exclusiveSectionOpen)
                             {
-                                // Requests queued ahead of this one have not started yet, or running work must finish first
-                                // so interleaved requests (including cancellation) can still be dispatched. Because
-                                // MayInvokeRequest returned true, this incompatible request is not blocked by a running
-                                // request, so do not trigger stuck-activation detection.
+                                // Requests queued ahead of this one have not started yet, or running work / an exclusive
+                                // section must finish first so interleaved requests (including cancellation) can still be
+                                // dispatched. Because MayInvokeRequest returned true, this incompatible request is not
+                                // blocked by a running request, so do not trigger stuck-activation detection.
                                 ++i;
                                 continue;
                             }
@@ -1313,7 +1324,6 @@ internal sealed partial class ActivationData :
 
             void CheckForStuckBlockingRequest(Message waitingMessage)
             {
-                Debug.Assert(_blockingRequest is not null);
                 if (_blockingRequest is null)
                 {
                     return;
@@ -1411,6 +1421,19 @@ internal sealed partial class ActivationData :
 
         bool MayInvokeRequest(Message incoming, GrainCanInterleave? canInterleave)
         {
+            if (_exclusiveSectionOpen)
+            {
+                // Only requests which always interleave and requests on the section holder's call chain start while an
+                // exclusive section is open.
+                if (incoming.IsAlwaysInterleave)
+                {
+                    return true;
+                }
+
+                var reentrancyId = incoming.GetReentrancyId();
+                return reentrancyId != Guid.Empty && reentrancyId == _extras?.ExclusiveSectionReentrancyId;
+            }
+
             if (_runningRequests.Count == 0)
             {
                 return true;
@@ -1762,6 +1785,146 @@ internal sealed partial class ActivationData :
         _workSignal.Signal();
     }
 
+    // The holder's call chain is read here, synchronously in the caller's flow.
+    ValueTask<IDisposable> IGrainRequestAdmission.EnterExclusiveSectionAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var reentrancyId = RequestContext.ReentrancyId;
+        ExclusiveSectionWaiter waiter;
+        lock (_lock)
+        {
+            if (!_exclusiveSectionOpen)
+            {
+                Debug.Assert(_extras?.ExclusiveSectionWaiters is not { Count: > 0 }, "Sections wait only while one is open.");
+                Debug.Assert(_extras is not { } extras || extras.ExclusiveSectionReentrancyId == Guid.Empty, "Only an open section has a call chain.");
+                _exclusiveSectionOpen = true;
+                if (reentrancyId != Guid.Empty)
+                {
+                    (_extras ??= new()).ExclusiveSectionReentrancyId = reentrancyId;
+                }
+
+                return new(new ExclusiveSection(this));
+            }
+
+            var waiters = (_extras ??= new()).ExclusiveSectionWaiters ??= new();
+            if (waiters.Closed is { } closed)
+            {
+                return ValueTask.FromException<IDisposable>(closed);
+            }
+
+            waiter = new(reentrancyId);
+            waiters.Enqueue(waiter);
+        }
+
+        return WaitAsync(this, waiter, cancellationToken);
+
+        static async ValueTask<IDisposable> WaitAsync(ActivationData activation, ExclusiveSectionWaiter waiter, CancellationToken cancellationToken)
+        {
+            // A canceled waiter stays queued, and the next exit skips it.
+            using (cancellationToken.UnsafeRegister(static (state, token) => ((ExclusiveSectionWaiter)state!).TrySetCanceled(token), waiter))
+            {
+                await waiter.Task;
+            }
+
+            return new ExclusiveSection(activation);
+        }
+    }
+
+    // Closes the open section, or hands it, with its holder's call chain, to the next waiting section, which keeps it open.
+    private void ExitExclusiveSection()
+    {
+        bool signal;
+        lock (_lock)
+        {
+            Debug.Assert(_exclusiveSectionOpen);
+            var next = HandOffExclusiveSection();
+            if (_extras is { } extras)
+            {
+                extras.ExclusiveSectionReentrancyId = next?.ReentrancyId ?? Guid.Empty;
+            }
+
+            _exclusiveSectionOpen = next is not null;
+
+            // Requests which waited for the section, or which are on the next holder's call chain, can start now.
+            signal = _waitingRequests.Count > 0 && (next is null || next.ReentrancyId != Guid.Empty);
+        }
+
+        if (signal)
+        {
+            _workSignal.Signal();
+        }
+    }
+
+    // Returns the first waiting section which accepts the open section, or null when none waits. Must be called under _lock.
+    private ExclusiveSectionWaiter? HandOffExclusiveSection()
+    {
+        if (_extras?.ExclusiveSectionWaiters is not { } waiters)
+        {
+            return null;
+        }
+
+        while (waiters.TryDequeue(out var next))
+        {
+            if (next.TrySetResult())
+            {
+                return next;
+            }
+        }
+
+        if (waiters.Closed is null)
+        {
+            _extras.ExclusiveSectionWaiters = null;
+        }
+
+        return null;
+    }
+
+    // Faults the sections which wait once the activation finishes deactivating: the open section's code may never end, since
+    // deactivation doesn't wait for code which isn't a request, and later sections can't open.
+    private void CloseExclusiveSections()
+    {
+        lock (_lock)
+        {
+            if (!_exclusiveSectionOpen)
+            {
+                return;
+            }
+
+            var waiters = (_extras ??= new()).ExclusiveSectionWaiters ??= new();
+            var closed = waiters.Closed ??= new InvalidOperationException($"Activation {this} is deactivating, so it opens no more exclusive sections.");
+            while (waiters.TryDequeue(out var waiter))
+            {
+                waiter.TrySetException(closed);
+            }
+        }
+    }
+
+    // An open exclusive section of an activation, which disposing closes once.
+    private sealed class ExclusiveSection(ActivationData activation) : IDisposable
+    {
+        private ActivationData? _activation = activation;
+
+        public void Dispose()
+        {
+            var activation = _activation;
+            _activation = null;
+            activation?.ExitExclusiveSection();
+        }
+    }
+
+    // A section which waits for the open section to close, with the call-chain reentrancy ID of the code which requested it.
+    private sealed class ExclusiveSectionWaiter(Guid reentrancyId) : TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+    {
+        public Guid ReentrancyId { get; } = reentrancyId;
+    }
+
+    // The sections which wait for the open section to close, in the order in which they were requested.
+    private sealed class ExclusiveSectionWaiters : Queue<ExclusiveSectionWaiter>
+    {
+        // Set once the activation finishes deactivating, after which sections which would wait fault.
+        public Exception? Closed { get; set; }
+    }
+
     /// <summary>
     /// Restarts the idle period and ensures the activation is in the working set. Must be called under <see cref="_lock"/>.
     /// </summary>
@@ -1946,7 +2109,7 @@ internal sealed partial class ActivationData :
         var metrics = CatalogInstruments.ActivationMetricTracker.Start(_shared.CatalogInstruments, IsUsingGrainDirectory, _shared.GrainTypeMetricName);
         var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         cts.CancelAfter(_shared.InternalRuntime.CollectionOptions.Value.ActivationTimeout);
-
+        ActivationTimeoutEvents.EmitScheduled(this, cancellationToken, cts, _shared.Logger);
         ScheduleOperation(new Command.Activate(requestContext, cts, metrics));
     }
 
@@ -2265,6 +2428,9 @@ internal sealed partial class ActivationData :
 
                 // Stop timers from firing.
                 DisposeTimers();
+
+                // Code which waits to run exclusively won't run on this activation.
+                CloseExclusiveSections();
 
                 // If the grain was valid when deactivation started, call OnDeactivateAsync.
                 if (deactivateCommand.PreviousState == ActivationState.Valid)
@@ -2762,6 +2928,21 @@ internal sealed partial class ActivationData :
         /// </summary>
         public DehydrationContextHolder? DehydrationContext { get => GetValueOrDefault<DehydrationContextHolder>(nameof(DehydrationContext)); set => SetOrRemoveValue(nameof(DehydrationContext), value); }
 
+        /// <summary>
+        /// The exclusive sections which wait for the open exclusive section to close.
+        /// </summary>
+        public ExclusiveSectionWaiters? ExclusiveSectionWaiters { get => GetValueOrDefault<ExclusiveSectionWaiters>(nameof(ExclusiveSectionWaiters)); set => SetOrRemoveValue(nameof(ExclusiveSectionWaiters), value); }
+
+        /// <summary>
+        /// The call-chain reentrancy ID of the open exclusive section's holder, which is <see cref="Guid.Empty"/> when no section
+        /// is open or its holder has no call chain. Only a non-empty ID is stored.
+        /// </summary>
+        public Guid ExclusiveSectionReentrancyId
+        {
+            get => TryGetValue(nameof(ExclusiveSectionReentrancyId), out var id) ? (Guid)id : Guid.Empty;
+            set => SetOrRemoveValue(nameof(ExclusiveSectionReentrancyId), value == Guid.Empty ? null : value);
+        }
+
         private DeactivationInfo? GetDeactivationInfoOrDefault() => GetValueOrDefault<DeactivationInfo>(nameof(DeactivationInfo));
         private DeactivationInfo EnsureDeactivationInfo()
         {
@@ -2816,11 +2997,7 @@ internal sealed partial class ActivationData :
     private abstract class Command(CancellationTokenSource cts) : IDisposable
     {
         private bool _disposed;
-#if NET10_0_OR_GREATER
         private readonly Lock _lock = new();
-#else
-        private readonly object _lock = new();
-#endif
         private readonly CancellationTokenSource _cts = cts;
         public CancellationToken CancellationToken => _cts.Token;
 

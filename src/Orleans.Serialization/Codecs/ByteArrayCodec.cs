@@ -17,11 +17,7 @@ namespace Orleans.Serialization.Codecs
     [RegisterSerializer]
     public sealed partial class BitArrayCodec : IFieldCodec<BitArray>
     {
-#if NET10_0_OR_GREATER
-#elif NET8_0_OR_GREATER
-        [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "m_array")]
-        extern static ref int[] GetSetArray(BitArray bitArray);
-#else
+#if !NET10_0_OR_GREATER
         private static int[] GetSetArray(BitArray bitArray) => (typeof(BitArray).GetField("m_array", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(bitArray) as int[])!;
 #endif
 
@@ -63,7 +59,6 @@ namespace Orleans.Serialization.Codecs
             return result!;
         }
 
-        [MethodImpl(MethodImplOptions.NoInlining)]
         private static void ThrowInvalidSizeException(uint numBytes) => throw new IndexOutOfRangeException(
             $"The declared BitArray length, {numBytes} bytes, exceeds the maximum supported length.");
 
@@ -479,7 +474,6 @@ namespace Orleans.Serialization.Codecs
         }
 
         [System.Diagnostics.CodeAnalysis.DoesNotReturn]
-        [MethodImpl(MethodImplOptions.NoInlining)]
         private static void ThrowInvalidSizeException(uint length) => throw new IndexOutOfRangeException(
             $"The declared PooledBuffer length, {length}, exceeds the maximum supported length, {int.MaxValue}.");
     }

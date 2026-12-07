@@ -811,18 +811,24 @@ namespace Orleans.Connections.Transport.Security
 
     public partial interface ITlsHandshakeFeature
     {
+        [System.Obsolete("KeyExchangeAlgorithm, KeyExchangeStrength, CipherAlgorithm, CipherStrength, HashAlgorithm and HashStrength properties are obsolete. Use NegotiatedCipherSuite instead.", DiagnosticId = "SYSLIB0058", UrlFormat = "https://aka.ms/dotnet-warnings/{0}")]
         System.Security.Authentication.CipherAlgorithmType CipherAlgorithm { get; }
 
+        [System.Obsolete("KeyExchangeAlgorithm, KeyExchangeStrength, CipherAlgorithm, CipherStrength, HashAlgorithm and HashStrength properties are obsolete. Use NegotiatedCipherSuite instead.", DiagnosticId = "SYSLIB0058", UrlFormat = "https://aka.ms/dotnet-warnings/{0}")]
         int CipherStrength { get; }
 
+        [System.Obsolete("KeyExchangeAlgorithm, KeyExchangeStrength, CipherAlgorithm, CipherStrength, HashAlgorithm and HashStrength properties are obsolete. Use NegotiatedCipherSuite instead.", DiagnosticId = "SYSLIB0058", UrlFormat = "https://aka.ms/dotnet-warnings/{0}")]
         System.Security.Authentication.HashAlgorithmType HashAlgorithm { get; }
 
+        [System.Obsolete("KeyExchangeAlgorithm, KeyExchangeStrength, CipherAlgorithm, CipherStrength, HashAlgorithm and HashStrength properties are obsolete. Use NegotiatedCipherSuite instead.", DiagnosticId = "SYSLIB0058", UrlFormat = "https://aka.ms/dotnet-warnings/{0}")]
         int HashStrength { get; }
 
         string HostName { get; }
 
+        [System.Obsolete("KeyExchangeAlgorithm, KeyExchangeStrength, CipherAlgorithm, CipherStrength, HashAlgorithm and HashStrength properties are obsolete. Use NegotiatedCipherSuite instead.", DiagnosticId = "SYSLIB0058", UrlFormat = "https://aka.ms/dotnet-warnings/{0}")]
         System.Security.Authentication.ExchangeAlgorithmType KeyExchangeAlgorithm { get; }
 
+        [System.Obsolete("KeyExchangeAlgorithm, KeyExchangeStrength, CipherAlgorithm, CipherStrength, HashAlgorithm and HashStrength properties are obsolete. Use NegotiatedCipherSuite instead.", DiagnosticId = "SYSLIB0058", UrlFormat = "https://aka.ms/dotnet-warnings/{0}")]
         int KeyExchangeStrength { get; }
 
         System.Net.Security.TlsCipherSuite? NegotiatedCipherSuite { get; }
@@ -1269,7 +1275,9 @@ namespace Orleans.Messaging
         System.TimeSpan MaxStaleness { get; }
 
         System.Threading.Tasks.Task<System.Collections.Generic.IList<System.Uri>> GetGateways();
+        System.Threading.Tasks.Task<System.Collections.Generic.IList<System.Uri>> GetGatewaysAsync(System.Threading.CancellationToken cancellationToken = default);
         System.Threading.Tasks.Task InitializeGatewayListProvider();
+        System.Threading.Tasks.Task InitializeGatewayListProviderAsync(System.Threading.CancellationToken cancellationToken = default);
     }
 
     public partial class StaticGatewayListProvider : IGatewayListProvider
@@ -1282,7 +1290,11 @@ namespace Orleans.Messaging
 
         public System.Threading.Tasks.Task<System.Collections.Generic.IList<System.Uri>> GetGateways() { throw null; }
 
+        public System.Threading.Tasks.Task<System.Collections.Generic.IList<System.Uri>> GetGatewaysAsync(System.Threading.CancellationToken cancellationToken = default) { throw null; }
+
         public System.Threading.Tasks.Task InitializeGatewayListProvider() { throw null; }
+
+        public System.Threading.Tasks.Task InitializeGatewayListProviderAsync(System.Threading.CancellationToken cancellationToken = default) { throw null; }
     }
 }
 

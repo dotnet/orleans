@@ -18,7 +18,7 @@ namespace OrleansCodeGen.TestProject
         private static readonly global::System.Reflection.MethodInfo MethodBackingField = OrleansGeneratedCodeHelper.GetMethodInfoOrDefault(typeof(global::TestProject.IMyGrainWithGuidKey), "GetGuidValue", null, null);
         public override string GetMethodName() => "GetGuidValue";
         public override string GetInterfaceName() => "TestProject.IMyGrainWithGuidKey";
-        public override string GetActivityName() => "IMyGrainWithGuidKey/GetGuidValue";
+        public override string GetActivityName() => "TestProject.IMyGrainWithGuidKey/GetGuidValue";
         public override global::System.Type GetInterfaceType() => typeof(global::TestProject.IMyGrainWithGuidKey);
         public override global::System.Reflection.MethodInfo GetMethod() => MethodBackingField;
         public override void SetTarget(global::Orleans.Serialization.Invocation.ITargetHolder holder) => _target = (global::TestProject.IMyGrainWithGuidKey)holder.GetTarget();
@@ -53,7 +53,7 @@ namespace OrleansCodeGen.TestProject
         private static readonly global::System.Reflection.MethodInfo MethodBackingField = OrleansGeneratedCodeHelper.GetMethodInfoOrDefault(typeof(global::TestProject.IMyGrainWithStringKey), "GetStringKey", null, null);
         public override string GetMethodName() => "GetStringKey";
         public override string GetInterfaceName() => "TestProject.IMyGrainWithStringKey";
-        public override string GetActivityName() => "IMyGrainWithStringKey/GetStringKey";
+        public override string GetActivityName() => "TestProject.IMyGrainWithStringKey/GetStringKey";
         public override global::System.Type GetInterfaceType() => typeof(global::TestProject.IMyGrainWithStringKey);
         public override global::System.Reflection.MethodInfo GetMethod() => MethodBackingField;
         public override void SetTarget(global::Orleans.Serialization.Invocation.ITargetHolder holder) => _target = (global::TestProject.IMyGrainWithStringKey)holder.GetTarget();
@@ -88,7 +88,7 @@ namespace OrleansCodeGen.TestProject
         private static readonly global::System.Reflection.MethodInfo MethodBackingField = OrleansGeneratedCodeHelper.GetMethodInfoOrDefault(typeof(global::TestProject.IMyGrainWithGuidCompoundKey), "GetGuidAndStringKey", null, null);
         public override string GetMethodName() => "GetGuidAndStringKey";
         public override string GetInterfaceName() => "TestProject.IMyGrainWithGuidCompoundKey";
-        public override string GetActivityName() => "IMyGrainWithGuidCompoundKey/GetGuidAndStringKey";
+        public override string GetActivityName() => "TestProject.IMyGrainWithGuidCompoundKey/GetGuidAndStringKey";
         public override global::System.Type GetInterfaceType() => typeof(global::TestProject.IMyGrainWithGuidCompoundKey);
         public override global::System.Reflection.MethodInfo GetMethod() => MethodBackingField;
         public override void SetTarget(global::Orleans.Serialization.Invocation.ITargetHolder holder) => _target = (global::TestProject.IMyGrainWithGuidCompoundKey)holder.GetTarget();
@@ -123,7 +123,7 @@ namespace OrleansCodeGen.TestProject
         private static readonly global::System.Reflection.MethodInfo MethodBackingField = OrleansGeneratedCodeHelper.GetMethodInfoOrDefault(typeof(global::TestProject.IMyGrainWithIntegerCompoundKey), "GetIntegerAndStringKey", null, null);
         public override string GetMethodName() => "GetIntegerAndStringKey";
         public override string GetInterfaceName() => "TestProject.IMyGrainWithIntegerCompoundKey";
-        public override string GetActivityName() => "IMyGrainWithIntegerCompoundKey/GetIntegerAndStringKey";
+        public override string GetActivityName() => "TestProject.IMyGrainWithIntegerCompoundKey/GetIntegerAndStringKey";
         public override global::System.Type GetInterfaceType() => typeof(global::TestProject.IMyGrainWithIntegerCompoundKey);
         public override global::System.Reflection.MethodInfo GetMethod() => MethodBackingField;
         public override void SetTarget(global::Orleans.Serialization.Invocation.ITargetHolder holder) => _target = (global::TestProject.IMyGrainWithIntegerCompoundKey)holder.GetTarget();

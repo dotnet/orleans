@@ -109,11 +109,19 @@ namespace Orleans.Runtime
             return Task.CompletedTask;
         }
 
+        /// <summary>Signals cancellation of <see cref="StoppedCancellationTokenSource"/> on the service scheduler.</summary>
+        internal void SignalStop()
+        {
+#pragma warning disable CA1849 // Derived-service callbacks run on this calling scheduler and complete before the status transition.
+            StoppedCancellationTokenSource.Cancel();
+#pragma warning restore CA1849
+        }
+
         /// <summary>Invoked when service is being stopped</summary>
         /// <returns>A <see cref="Task"/> representing the work performed.</returns>
         public virtual Task Stop()
         {
-            StoppedCancellationTokenSource.Cancel();
+            SignalStop();
 
             LogInformationServiceStopping(Logger, typeName);
             Status = GrainServiceStatus.Stopped;

@@ -1267,12 +1267,10 @@ namespace Orleans.Serialization.Buffers
         private static void ThrowNotSupportedInput() => throw new NotSupportedException($"Type {typeof(TInput)} is not supported");
 
         [DoesNotReturn]
-        [MethodImpl(MethodImplOptions.NoInlining)]
         private static void ThrowInvalidSizeException(uint length, long remaining) => throw new IndexOutOfRangeException(
             $"Declared length, {length}, is greater than the remaining length of the input, {remaining}.");
 
         [DoesNotReturn]
-        [MethodImpl(MethodImplOptions.NoInlining)]
         private static void ThrowArgumentOutOfRangeException(int count) => throw new ArgumentOutOfRangeException(
             nameof(count), count, "The count must not be negative.");
     }
