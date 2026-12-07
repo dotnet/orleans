@@ -54,6 +54,17 @@ public static class CassandraJournalStorageHostingExtensions
             options.Configure(configure);
         }
 
+        if (!services.Any(service => service.IsKeyedService
+            && service.ServiceType == typeof(CassandraJournalStorageOptionsValidator)
+            && Equals(service.ServiceKey, name)))
+        {
+            services.AddKeyedSingleton<CassandraJournalStorageOptionsValidator>(name, (serviceProvider, _) =>
+                new CassandraJournalStorageOptionsValidator(
+                    serviceProvider.GetJournalStorageOptions<CassandraJournalStorageOptions>(name).Value, name));
+            services.AddTransient<IConfigurationValidator>(serviceProvider =>
+                serviceProvider.GetRequiredKeyedService<CassandraJournalStorageOptionsValidator>(name));
+        }
+
         return builder;
     }
 }

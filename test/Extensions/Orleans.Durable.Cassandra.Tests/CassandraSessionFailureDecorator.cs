@@ -2,6 +2,7 @@ using System.Net;
 using Cassandra;
 using Cassandra.DataStax.Graph;
 using Cassandra.Metrics;
+using Orleans.Durable.Journaling.Tests;
 
 namespace Tester.Cassandra.Journaling;
 
@@ -14,6 +15,7 @@ internal enum FailureInjectionTiming
 internal sealed class CassandraSessionFailureDecorator : ISession
 {
     private readonly ISession _inner;
+    private readonly JournalStorageFaultInjector? _conformanceFaults;
     private Func<IStatement, bool>? _predicate;
     private Exception? _failure;
     private FailureInjectionTiming _timing;
@@ -22,8 +24,11 @@ internal sealed class CassandraSessionFailureDecorator : ISession
     private int _matchedStatements;
     private int _injectedFailures;
 
-    public CassandraSessionFailureDecorator(ISession inner)
-        => _inner = inner ?? throw new ArgumentNullException(nameof(inner));
+    public CassandraSessionFailureDecorator(ISession inner, JournalStorageFaultInjector? conformanceFaults = null)
+    {
+        _inner = inner ?? throw new ArgumentNullException(nameof(inner));
+        _conformanceFaults = conformanceFaults;
+    }
 
     public int MatchedStatements => Volatile.Read(ref _matchedStatements);
     public int InjectedFailures => Volatile.Read(ref _injectedFailures);
@@ -72,15 +77,27 @@ internal sealed class CassandraSessionFailureDecorator : ISession
 
     private Task<RowSet> ExecuteAsync(IStatement statement, Func<Task<RowSet>> execute)
     {
-        if (!TryInjectFailure(statement, out var failure, out var timing))
+        if (TryInjectFailure(statement, out var failure, out var timing))
         {
-            return execute();
+            return timing == FailureInjectionTiming.BeforeExecution
+                ? Task.FromException<RowSet>(failure!)
+                : ExecuteThenFailAsync(execute, failure!);
         }
 
-        return timing == FailureInjectionTiming.BeforeExecution
-            ? Task.FromException<RowSet>(failure!)
-            : ExecuteThenFailAsync(execute, failure!);
+        if (_conformanceFaults is not null
+            && IsWriteStatement(statement)
+            && _conformanceFaults.TryTake(JournalStorageFaultKind.LoseResponse))
+        {
+            return ExecuteThenFailAsync(execute, new TimeoutException("Injected lost Cassandra response."));
+        }
+
+        return execute();
     }
+
+    private static bool IsWriteStatement(IStatement statement)
+        => statement is BatchStatement
+            || (statement is BoundStatement bound
+                && !bound.PreparedStatement.QueryString.TrimStart().StartsWith("SELECT", StringComparison.OrdinalIgnoreCase));
 
     private static async Task<RowSet> ExecuteThenFailAsync(Func<Task<RowSet>> execute, Exception failure)
     {

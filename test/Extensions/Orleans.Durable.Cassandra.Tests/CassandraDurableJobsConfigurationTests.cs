@@ -1,10 +1,12 @@
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
+using Orleans;
 using Orleans.Durable.Jobs;
 using Orleans.Durable.Journaling;
 using Orleans.Durable.Journaling.Json;
 using Orleans.Hosting;
+using Orleans.Runtime;
 using TestExtensions;
 using Xunit;
 
@@ -89,6 +91,48 @@ public sealed class CassandraDurableJobsConfigurationTests
         var jsonOptions = serviceProvider.GetRequiredService<IOptions<JsonJournalOptions>>().Value;
         var durableJobsJsonContextType = typeof(DurableJob).Assembly.GetType("Orleans.Durable.Jobs.DurableJobsJsonContext", throwOnError: true)!;
         Assert.Contains(jsonOptions.SerializerOptions.TypeInfoResolverChain, resolver => durableJobsJsonContextType.IsInstanceOfType(resolver));
+    }
+
+    [Fact]
+    public void CassandraJournalStorageOptions_RejectsInvalidBoundsAndIdentifiers()
+    {
+        Assert.Throws<ArgumentException>(() => new CassandraJournalStorageOptions { TableName = "1bad" }.Validate());
+        Assert.Throws<ArgumentException>(() => new CassandraJournalStorageOptions { TableName = "bad-name" }.Validate());
+        var whitespaceCatalog = Assert.Throws<ArgumentException>(() => new CassandraJournalStorageOptions { CatalogTableName = " " }.Validate());
+        Assert.Equal(nameof(CassandraJournalStorageOptions.CatalogTableName), whitespaceCatalog.ParamName);
+        Assert.Throws<ArgumentOutOfRangeException>(() => new CassandraJournalStorageOptions { MaxAppendBytes = 0 }.Validate());
+        Assert.Throws<ArgumentOutOfRangeException>(() => new CassandraJournalStorageOptions { RowSizeBytes = 0 }.Validate());
+        Assert.Throws<ArgumentOutOfRangeException>(() => new CassandraJournalStorageOptions { CompactionAppendCount = 0 }.Validate());
+        Assert.Throws<ArgumentOutOfRangeException>(() => new CassandraJournalStorageOptions { CompactionThresholdBytes = 0 }.Validate());
+        Assert.Throws<ArgumentOutOfRangeException>(() => new CassandraJournalStorageOptions { ReadPageSize = 0 }.Validate());
+        Assert.Throws<ArgumentException>(() => new CassandraJournalStorageOptions().ConfigureClient(" ", "orleans"));
+        Assert.Throws<ArgumentException>(() => new CassandraJournalStorageOptions().ConfigureClient("Contact Points=localhost", " "));
+        Assert.Throws<ArgumentNullException>(() => new CassandraJournalStorageOptions().ConfigureClient(sessionFactory: null!));
+    }
+
+    [Fact]
+    public void AddCassandraJournalStorage_RegistersKeyedValidatorsAndRejectsMissingClient()
+    {
+        var builder = new TestSiloBuilder();
+        builder.AddCassandraJournalStorage();
+        builder.AddCassandraJournalStorage("named", options =>
+        {
+            options.TableName = "named_journal";
+            options.ConfigureClient(_ => throw new InvalidOperationException("Not called during validation."));
+        });
+
+        using var serviceProvider = builder.Services.BuildServiceProvider();
+        var validators = serviceProvider.GetServices<IConfigurationValidator>().ToArray();
+        Assert.Equal(2, validators.Length);
+        Assert.Throws<OrleansConfigurationException>(() => validators[0].ValidateConfiguration());
+        validators[1].ValidateConfiguration();
+
+        Assert.Throws<ArgumentNullException>(() => ((ISiloBuilder)null!).AddCassandraJournalStorage());
+        Assert.Throws<ArgumentException>(() => builder.AddCassandraJournalStorage(" ", _ => { }));
+        Assert.Throws<ArgumentNullException>(() => ((ISiloBuilder)null!).UseCassandraDurableJobs(_ => { }));
+        Assert.Throws<ArgumentNullException>(() => builder.UseCassandraDurableJobs(null!));
+        Assert.Throws<ArgumentNullException>(() => ((IServiceCollection)null!).UseCassandraDurableJobs(_ => { }));
+        Assert.Throws<ArgumentNullException>(() => builder.Services.UseCassandraDurableJobs(null!));
     }
 
     private sealed class TestSiloBuilder : ISiloBuilder

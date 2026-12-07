@@ -20,16 +20,13 @@ siloBuilder.UseCassandraDurableJobs(options =>
 
 `UseCassandraDurableJobs` supports both `ISiloBuilder` and
 `IServiceCollection`. It configures Cassandra journal storage and registers
-the journal-backed Durable Jobs services and JSON metadata. The provider creates
-the journal table and its sharded catalog index at silo startup. The Cassandra
-identity needs permission to create both tables, including when tables are
-pre-provisioned.
+the journal-backed Durable Jobs services and JSON metadata. The provider checks
+`system_schema.tables` at silo startup and creates the journal table and its
+sharded catalog index when missing.
 
-The catalog index uses 32 hash partitions to spread catalog writes. The index
-retains journal IDs after deletion so a failed or concurrent create cannot make
-a live journal undiscoverable; catalog listing checks each indexed ID against
-its current header and does not return deleted journals. Index storage grows
-with the number of distinct journal IDs ever registered, and rows are not
-reclaimed automatically. By default, the catalog table name is the journal
-table name with `_catalog` appended; set `CatalogTableName` to use another
-valid CQL identifier.
+The catalog index uses 32 hash partitions keyed by `(journal_id, creation_id)`
+to spread catalog writes. Deleting a journal removes its creation-scoped index
+entry without racing concurrent recreations, and catalog listing validates each
+indexed ID against its current header so abandoned index entries are skipped.
+By default, the catalog table name is the journal table name with `_catalog`
+appended; set `CatalogTableName` to use another valid CQL identifier.

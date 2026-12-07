@@ -17,14 +17,17 @@ namespace Tester.Cassandra.Journaling;
 [TestArea("DurableJobs")]
 [TestCategory("BVT")]
 [TestCategory("Cassandra")]
-public sealed class CassandraDurableJobsTests(CassandraDurableJobsTestFixture fixture)
-    : IClassFixture<CassandraDurableJobsTestFixture>
+[Collection("Cassandra journal storage")]
+public sealed class CassandraDurableJobsTests(CassandraJournalContainer container)
+    : JobShardManagerTestsRunner(new CassandraDurableJobsTestFixture(container))
 {
+    private readonly CassandraDurableJobsTestFixture _fixture = new(container);
+
     [Fact]
     public async Task ShardIsDiscoveredAndRecoveredFromCassandraCatalog()
     {
         var cancellationToken = TestContext.Current.CancellationToken;
-        await using var scope = await fixture.CreateScopeAsync(cancellationToken);
+        await using var scope = await _fixture.CreateScopeAsync(cancellationToken);
         var owner = scope.CreateManager(scope.ActiveSilo);
         var now = scope.Now;
         await using var shard = await owner.CreateShardAsync(
@@ -57,13 +60,11 @@ public sealed class CassandraDurableJobsTests(CassandraDurableJobsTestFixture fi
     }
 }
 
-public sealed class CassandraDurableJobsTestFixture : IAsyncLifetime, IJobShardManagerTestFixture
+public sealed class CassandraDurableJobsTestFixture(CassandraJournalContainer container) : IJobShardManagerTestFixture
 {
-    private readonly CassandraJournalContainer _container = new();
-
     public async Task<IJobShardManagerTestScope> CreateScopeAsync(CancellationToken cancellationToken)
     {
-        var session = await _container.GetSessionAsync(cancellationToken);
+        var session = await container.GetSessionAsync(cancellationToken);
         var tableName = $"durablejobs_test_{Guid.NewGuid():N}";
         var catalogTableName = $"{tableName}_catalog";
         var services = new ServiceCollection();
@@ -79,14 +80,14 @@ public sealed class CassandraDurableJobsTestFixture : IAsyncLifetime, IJobShardM
             options.ConfigureClient(_ => Task.FromResult(session));
         });
 
-        var storageRegistration = services.Last(
-            descriptor => !descriptor.IsKeyedService && descriptor.ServiceType == typeof(IJournalStorageProvider));
-        var createStorage = storageRegistration.ImplementationFactory;
-        Assert.NotNull(createStorage);
-
         var serviceProvider = services.BuildServiceProvider();
+        foreach (var validator in serviceProvider.GetServices<IConfigurationValidator>())
+        {
+            validator.ValidateConfiguration();
+        }
+
         var lifecycle = new SiloLifecycleSubject(serviceProvider.GetRequiredService<ILogger<SiloLifecycleSubject>>());
-        var storageProvider = (IJournalStorageProvider)createStorage(serviceProvider);
+        var storageProvider = serviceProvider.GetRequiredService<IJournalStorageProvider>();
         Assert.IsAssignableFrom<ILifecycleParticipant<ISiloLifecycle>>(storageProvider).Participate(lifecycle);
 
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -94,10 +95,6 @@ public sealed class CassandraDurableJobsTestFixture : IAsyncLifetime, IJobShardM
         await lifecycle.OnStart(cts.Token);
         return new CassandraDurableJobsTestScope(serviceProvider, lifecycle, session, tableName, catalogTableName);
     }
-
-    public async ValueTask DisposeAsync() => await _container.DisposeAsync();
-
-    public ValueTask InitializeAsync() => ValueTask.CompletedTask;
 
     private sealed class CassandraDurableJobsTestScope(
         ServiceProvider services,

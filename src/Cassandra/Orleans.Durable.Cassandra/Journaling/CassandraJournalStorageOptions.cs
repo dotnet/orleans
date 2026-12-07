@@ -7,7 +7,6 @@ namespace Orleans.Durable.Journaling;
 /// </summary>
 public sealed class CassandraJournalStorageOptions
 {
-    private static readonly Guid HeaderGeneration = Guid.Empty;
     private Func<IServiceProvider, Task<ISession>>? _createSession;
 
     /// <summary>
@@ -46,9 +45,7 @@ public sealed class CassandraJournalStorageOptions
     /// </summary>
     public int ReadPageSize { get; set; } = 128;
 
-    internal ConsistencyLevel ReadConsistencyLevel { get; set; } = ConsistencyLevel.Quorum;
-    internal ConsistencyLevel WriteConsistencyLevel { get; set; } = ConsistencyLevel.Quorum;
-    internal ConsistencyLevel SerialConsistencyLevel { get; set; } = ConsistencyLevel.Serial;
+    internal bool HasSessionFactory => _createSession is not null;
     internal Func<IServiceProvider, Task<ISession>> CreateSessionAsync
         => _createSession ?? throw new InvalidOperationException("Configure a Cassandra session before starting the silo.");
     internal bool OwnsSession { get; private set; }
@@ -99,7 +96,7 @@ public sealed class CassandraJournalStorageOptions
             throw new ArgumentException("The Cassandra table name must be an unquoted CQL identifier beginning with an ASCII letter.", nameof(TableName));
         }
 
-        ArgumentException.ThrowIfNullOrWhiteSpace(EffectiveCatalogTableName);
+        ArgumentException.ThrowIfNullOrWhiteSpace(EffectiveCatalogTableName, nameof(CatalogTableName));
         if (!IsValidIdentifier(EffectiveCatalogTableName))
         {
             throw new ArgumentException("The Cassandra catalog table name must be an unquoted CQL identifier beginning with an ASCII letter.", nameof(CatalogTableName));
@@ -117,18 +114,16 @@ public sealed class CassandraJournalStorageOptions
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(ReadPageSize);
     }
 
-    internal static Guid HeaderGenerationId => HeaderGeneration;
-
-    private static bool IsValidIdentifier(string value)
+    internal static bool IsValidIdentifier(string value)
     {
-        if (!(value[0] is >= 'a' and <= 'z' or >= 'A' and <= 'Z'))
+        if (string.IsNullOrEmpty(value) || !char.IsAsciiLetter(value[0]))
         {
             return false;
         }
 
         for (var i = 1; i < value.Length; i++)
         {
-            if (!(value[i] is >= 'a' and <= 'z' or >= 'A' and <= 'Z' or >= '0' and <= '9' or '_'))
+            if (!char.IsAsciiLetterOrDigit(value[i]) && value[i] != '_')
             {
                 return false;
             }

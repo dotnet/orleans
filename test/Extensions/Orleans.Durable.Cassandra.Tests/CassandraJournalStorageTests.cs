@@ -170,6 +170,14 @@ public sealed class CassandraJournalStorageTests
         var catalogEntry = Assert.Single(entries);
         Assert.Equal(firstId, catalogEntry.Id);
         Assert.Equal("bob", catalogEntry.Metadata!.Properties["owner"]);
+
+        // Deleted journal's creation-scoped catalog entry is also removed from the catalog table.
+        var deletedBucket = CassandraJournalStorageQueries.GetCatalogBucket(deletedId.Value);
+        var remainingCatalogRows = await harness.Session.ExecuteAsync(new SimpleStatement(
+            $"SELECT journal_id FROM {harness.Options.EffectiveCatalogTableName} WHERE bucket = ? AND journal_id = ?",
+            deletedBucket,
+            deletedId.Value).SetConsistencyLevel(ConsistencyLevel.Quorum));
+        Assert.Empty(remainingCatalogRows);
     }
 
     [Fact]
@@ -181,7 +189,7 @@ public sealed class CassandraJournalStorageTests
         var id = NewJournalId();
         failureInjector.Arm(
             static statement => statement is BoundStatement bound
-                && bound.PreparedStatement.QueryString.Contains("(bucket, journal_id)", StringComparison.Ordinal),
+                && bound.PreparedStatement.QueryString.Contains("(bucket, journal_id, creation_id)", StringComparison.Ordinal),
             FailureInjectionTiming.AfterExecution,
             "Injected lost response after catalog insert.");
 
@@ -268,8 +276,12 @@ public sealed class CassandraJournalStorageTests
                 cancellationToken: TestContext.Current.CancellationToken);
         }
 
-        var queries = new CassandraJournalStorageQueries(harness.Session, harness.Options);
-        await queries.InitializeAsync(TestContext.Current.CancellationToken);
+        var queries = await CassandraJournalStorageQueries.CreateAsync(
+            harness.Session,
+            harness.Options,
+            "json",
+            NullLogger<CassandraJournalStorage>.Instance,
+            cancellationToken: TestContext.Current.CancellationToken);
 
         var prefixQuery = queries.ReadCatalogEntries(bucket, prefix, prefixSuccessor, upperBoundInclusive: false);
         Assert.Contains("journal_id >= ?", prefixQuery.PreparedStatement.QueryString, StringComparison.Ordinal);
@@ -298,9 +310,13 @@ public sealed class CassandraJournalStorageTests
         await using var harness = await CreateHarnessAsync();
         var includedId = new JournalId("tenant/\U0001F600");
         var maximumId = new JournalId("tenant/\uE000");
+        var excludedId = new JournalId("tenant/\uE001");
 
         Assert.True(string.CompareOrdinal(includedId.Value, maximumId.Value) < 0);
+        Assert.True(string.CompareOrdinal(excludedId.Value, maximumId.Value) > 0);
         await harness.Provider.CreateStorage(includedId).CreateIfNotExistsAsync(
+            cancellationToken: TestContext.Current.CancellationToken);
+        await harness.Provider.CreateStorage(excludedId).CreateIfNotExistsAsync(
             cancellationToken: TestContext.Current.CancellationToken);
 
         var entries = new List<JournalCatalogEntry>();
@@ -312,6 +328,7 @@ public sealed class CassandraJournalStorageTests
         }
 
         Assert.Contains(entries, entry => entry.Id == includedId);
+        Assert.DoesNotContain(entries, entry => entry.Id == excludedId);
     }
 
     [Fact]
@@ -701,22 +718,20 @@ public sealed class CassandraJournalStorageTests
         await RecoverAsync(storage);
         await storage.AppendAsync(new ReadOnlySequence<byte>([1]), TestContext.Current.CancellationToken);
 
-        var staleGeneration = CassandraJournalGenerationId.Create(DateTimeOffset.UtcNow.AddDays(-2));
+        var staleGeneration = Guid.CreateVersion7(DateTimeOffset.UtcNow.AddDays(-2));
         Assert.Equal('7', staleGeneration.ToString("N")[12]);
         await harness.Session.ExecuteAsync(new SimpleStatement(
-            $"INSERT INTO {harness.Options.TableName} (journal_id, generation, sequence, operation_id, payload) VALUES (?, ?, ?, ?, ?)",
+            $"INSERT INTO {harness.Options.TableName} (journal_id, generation, sequence, payload) VALUES (?, ?, ?, ?)",
             id.Value,
             staleGeneration,
             0L,
-            Guid.NewGuid(),
             new byte[] { 99 }));
-        var recentGeneration = CassandraJournalGenerationId.Create(DateTimeOffset.UtcNow);
+        var recentGeneration = Guid.CreateVersion7(DateTimeOffset.UtcNow);
         await harness.Session.ExecuteAsync(new SimpleStatement(
-            $"INSERT INTO {harness.Options.TableName} (journal_id, generation, sequence, operation_id, payload) VALUES (?, ?, ?, ?, ?)",
+            $"INSERT INTO {harness.Options.TableName} (journal_id, generation, sequence, payload) VALUES (?, ?, ?, ?)",
             id.Value,
             recentGeneration,
             0L,
-            Guid.NewGuid(),
             new byte[] { 100 }));
 
         await storage.ReplaceAsync(new ReadOnlySequence<byte>([2]), TestContext.Current.CancellationToken);
@@ -1245,6 +1260,7 @@ public sealed class CassandraJournalStorageTests
         await Assert.ThrowsAsync<InconsistentStateException>(
             () => deleter.DeleteAsync(TestContext.Current.CancellationToken).AsTask());
 
+        Assert.Equal(1, raceProxy.RaceTriggeredCount);
         var consumer = new CapturingConsumer();
         await harness.Provider.CreateStorage(id).ReadAsync(consumer, TestContext.Current.CancellationToken);
         Assert.Equal([1, 2], consumer.Bytes.ToArray());
@@ -1265,6 +1281,7 @@ public sealed class CassandraJournalStorageTests
 
         await storage.DeleteAsync(TestContext.Current.CancellationToken);
 
+        Assert.Equal(1, raceProxy.RaceTriggeredCount);
         Assert.Null(await harness.Provider.CreateStorage(id).GetMetadataAsync(TestContext.Current.CancellationToken));
     }
 
@@ -1313,6 +1330,7 @@ public sealed class CassandraJournalStorageTests
     private static bool IsGenerationDelete(IStatement statement)
         => statement is BoundStatement bound
             && bound.PreparedStatement.QueryString.TrimStart().StartsWith("DELETE", StringComparison.OrdinalIgnoreCase)
+            && bound.PreparedStatement.QueryString.Contains("generation = ?", StringComparison.OrdinalIgnoreCase)
             && !bound.PreparedStatement.QueryString.Contains("IF revision", StringComparison.OrdinalIgnoreCase);
 
     private async Task<ProviderHarness> CreateHarnessAsync(
@@ -1335,13 +1353,14 @@ public sealed class CassandraJournalStorageTests
         };
         var decoratedSession = sessionDecorator?.Invoke(session) ?? session;
         options.ConfigureClient(_ => Task.FromResult(decoratedSession));
+        var services = new ServiceCollection().BuildServiceProvider();
         var provider = new CassandraJournalStorageProvider(
             Options.Create(options),
             Options.Create(new JournaledStateManagerOptions { JournalFormatKey = journalFormatKey }),
-            new ServiceCollection().BuildServiceProvider(),
+            services,
             NullLogger<CassandraJournalStorage>.Instance);
         await provider.InitializeAsync(TestContext.Current.CancellationToken);
-        return new ProviderHarness(provider, options, session, decoratedSession);
+        return new ProviderHarness(provider, options, session, decoratedSession, services, dropTables: tableName is null);
     }
 
     private class ReplayPublicationSessionProxy : DispatchProxy
@@ -1394,8 +1413,10 @@ public sealed class CassandraJournalStorageTests
     {
         private ISession? _inner;
         private int _racePending;
+        private int _raceTriggeredCount;
 
         public Func<Task>? BeforeDeleteAsync { get; set; }
+        public int RaceTriggeredCount => Volatile.Read(ref _raceTriggeredCount);
 
         public static ISession Create(ISession inner, out DeleteHeaderRaceSessionProxy proxy)
         {
@@ -1411,9 +1432,11 @@ public sealed class CassandraJournalStorageTests
             if (targetMethod?.Name == nameof(ISession.ExecuteAsync)
                 && args is { Length: > 0 }
                 && args[0] is BoundStatement statement
+                && statement.PreparedStatement.QueryString.TrimStart().StartsWith("DELETE", StringComparison.OrdinalIgnoreCase)
                 && statement.PreparedStatement.QueryString.Contains("IF revision", StringComparison.OrdinalIgnoreCase)
                 && Interlocked.Exchange(ref _racePending, 0) == 1)
             {
+                Interlocked.Increment(ref _raceTriggeredCount);
                 return ExecuteAfterRaceAsync(statement);
             }
 
@@ -1647,14 +1670,25 @@ public sealed class CassandraJournalStorageTests
         CassandraJournalStorageProvider provider,
         CassandraJournalStorageOptions options,
         ISession session,
-        ISession decoratedSession) : IAsyncDisposable
+        ISession decoratedSession,
+        ServiceProvider services,
+        bool dropTables) : IAsyncDisposable
     {
         public CassandraJournalStorageProvider Provider { get; } = provider;
         public CassandraJournalStorageOptions Options { get; } = options;
         public ISession Session { get; } = session;
         public ISession DecoratedSession { get; } = decoratedSession;
 
-        public async ValueTask DisposeAsync() => await Provider.CloseAsync(CancellationToken.None);
+        public async ValueTask DisposeAsync()
+        {
+            await Provider.CloseAsync(CancellationToken.None);
+            await services.DisposeAsync();
+            if (dropTables)
+            {
+                await Session.ExecuteAsync(new SimpleStatement($"DROP TABLE IF EXISTS {Options.TableName}"));
+                await Session.ExecuteAsync(new SimpleStatement($"DROP TABLE IF EXISTS {Options.EffectiveCatalogTableName}"));
+            }
+        }
     }
 
     private sealed class CapturingConsumer : IJournalStorageConsumer

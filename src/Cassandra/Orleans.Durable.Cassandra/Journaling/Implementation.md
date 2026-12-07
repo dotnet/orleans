@@ -28,8 +28,8 @@ clustered by generation and then sequence. The partition contains:
 
 | Row | `generation` | `sequence` | Populated data |
 |---|---|---:|---|
-| Header | `Guid.Empty` | `-1` | Active generation, expected row count and byte length, compaction counters, format, caller metadata, revision tokens, schema version |
-| Entry | UUIDv7 generation | `0..N-1` | Operation ID and payload bytes |
+| Header | `Guid.Empty` | `-1` | Active generation, creation ID, expected row count and byte length, compaction counters, format, caller metadata, revision tokens, schema version |
+| Entry | UUIDv7 generation | `0..N-1` | Payload bytes |
 
 The sentinel key reserves one row for the header without requiring a separate
 table. Keeping the header and entries in one partition is intentional: a
@@ -42,33 +42,34 @@ for ordinary journal operations. Reads and deletes should include the journal
 partition key and, where applicable, a generation and sequence range.
 
 The provider projects only the columns needed for each operation. Header reads
-fetch the manifest and metadata columns. Entry reads fetch `sequence` and
-`payload`; they do not fetch operation IDs or header fields. Cassandra pages
-the selected generation's clustering range in sequence order. Clustering order
-is a logical query order; SSTable compaction and Cassandra's merge process
-determine physical storage layout.
+fetch the manifest and metadata columns (plus `WRITETIME(revision)` to bound
+later generation-delete timestamps). Entry reads fetch `sequence` and
+`payload`; they do not fetch header fields. Cassandra pages the selected
+generation's clustering range in sequence order. Clustering order is a logical
+query order; SSTable compaction and Cassandra's merge process determine
+physical storage layout.
 
 The storage contract permits a row or page boundary to split encoded journal
 data. `ReadAsync` appends each row to one incremental buffer and invokes the
 consumer with `IsCompleted` false; it allows the consumer to leave an incomplete
 trailing record for the next row. After validating the manifest's row and byte
 counts, it invokes the consumer once more with `IsCompleted` true and requires
-all bytes to have been consumed. Keep tests for records which cross row and
-page boundaries, as well as for a truncated final record. Page iteration must
-process only rows already buffered by the Cassandra driver and await
-`FetchMoreResultsAsync` before reading another page. Synchronous `RowSet`
-enumeration can block while fetching a page and cannot observe cancellation
-until the fetch returns. Cancellation stops the caller's wait; the driver does
-not cancel the underlying page request, so its eventual failure must still be
-observed.
+all bytes to have been consumed. Empty journals (`next_sequence == 0`) complete
+directly from the header without issuing an entry query. Page iteration
+prefetches the next page asynchronously while draining rows already buffered by
+the Cassandra driver and awaits `FetchMoreResultsAsync` before reading the next
+page. Synchronous `RowSet` enumeration can block while fetching a page and
+cannot observe cancellation until the fetch returns. Cancellation stops the
+caller's wait; the driver does not cancel the underlying page request, so its
+eventual failure is observed via `.Ignore()`.
 
 ## Consistency and revisions
 
 All conditional mutations use Cassandra lightweight transactions (LWTs), with
-serial consistency configured as `Serial` and regular consistency configured
-as `Quorum` by default. LWTs use Paxos and cost more than ordinary writes; they
-are used here because append, replace, metadata, and delete operations require
-conditional serialization on the header.
+serial consistency set to `Serial` and regular consistency set to `Quorum`.
+LWTs use Paxos and cost more than ordinary writes; they are used here because
+append, replace, metadata, and delete operations require conditional
+serialization on the header.
 
 The header has two random revision tokens:
 
@@ -78,8 +79,8 @@ The header has two random revision tokens:
 Header reads use a `SERIAL` read consistency level to complete any pending Paxos
 round for that journal partition before interpreting the header. This is distinct
 from the serial consistency setting on LWT statements: those use `QUORUM` for
-the regular consistency level and `SERIAL` for the Paxos phase. Entry reads
-remain at the configured regular read consistency level.
+the regular consistency level and `SERIAL` for the Paxos phase. Entry reads and
+catalog header confirmation reads use `QUORUM`.
 
 Append and replacement publication compare the expected header revision,
 active generation, and next sequence. A mismatch means another writer changed
@@ -89,15 +90,18 @@ concurrency failure and is reported as an inconsistent-state error.
 
 Each storage handle establishes its content precondition by successfully reading
 or creating the journal. Metadata operations leave that precondition unchanged.
-Before appending or replacing after observing an absent journal, the handle
-creates a header with an LWT. If another writer created the journal first, the
-operation fails and the handle retains its observed-absence precondition.
+When appending after observing an absent journal, the handle registers a
+creation-scoped catalog entry and atomically inserts both entry sequence zero
+and the journal header (`IF NOT EXISTS`) in one same-partition conditional
+logged batch. If another writer created the journal first, storage and the
+handle's observed-absence precondition remain unchanged.
 
-An append inserts the next entry with `IF NOT EXISTS` and conditionally updates
-the header in one **logged, same-partition conditional batch**. The LWT is on
-the header update; the entry insert and header update commit together. This
-prevents publishing a sequence/count/length that does not match the inserted
-entry and prevents two writers from successfully claiming the same sequence.
+An append to an existing journal inserts the next entry with `IF NOT EXISTS`
+and conditionally updates the header in one **logged, same-partition conditional
+batch**. Both `IF` conditions participate in the same Paxos transaction so the
+entry insert and header update commit together. This prevents publishing a
+sequence/count/length that does not match the inserted entry and prevents two
+writers from successfully claiming the same sequence.
 When appending the first entry to an empty journal, the same LWT updates the
 header's format key to the configured write format. This handles an empty
 journal created under a different format, where recovery has no bytes from
@@ -113,32 +117,41 @@ written inside an LWT or one large Cassandra batch:
 
 1. Generate a fresh UUIDv7 generation ID.
 2. Split the snapshot into rows of at most `RowSizeBytes`, starting at sequence
-   zero. Write staging rows in unlogged batches of at most 32 rows. Staging
-   rows are not visible to recovery because the header still points to the old
-   generation.
-3. Use one header LWT to set the new active generation, sequence count, byte
-   length, format, and fresh revisions. The LWT compares the header state read
-   before staging. This header update is the replacement's commit point.
-4. After publication, attempt an exact delete of the prior active generation.
+   zero. Write staging rows in unlogged batches bounded by at most 32 rows and
+   2 MiB per batch, stamped with the generation's UUIDv7 microsecond timestamp.
+   Staging rows are not visible to recovery because the header does not yet
+   point to the new generation.
+3. Publish atomically with one header LWT:
+   - When the handle observed an absent journal, register a creation-scoped
+     catalog entry and insert the header `IF NOT EXISTS` pointing directly to
+     the staged generation.
+   - When replacing an existing journal, conditionally update the header to set
+     the new active generation, sequence count, byte length, format, and fresh
+     revisions against the header state read before staging.
+4. After publication succeeds for an existing non-empty generation, attempt an
+   exact delete of the prior active generation using a timestamp strictly above
+   both its UUIDv7 timestamp and the last observed header `WRITETIME(revision)`.
 
 An empty replacement publishes a generation with zero entries. Row sequence
 numbers restart at zero because generation identity distinguishes replacement
 contents from prior contents.
 
-If staging fails before publication, the provider attempts to delete the
-staged generation. If that cleanup also fails, both failures are reported.
-Conditional statements declare their non-idempotence so the driver's
-speculative execution honors their one-shot applied result, including when a
-session uses an idempotent default.
+If staging fails before publication after at least one batch was sent, the
+provider attempts to delete the staged generation. If that cleanup also fails
+(for a non-cancellation staging failure), both failures are reported via
+`AggregateException`. Conditional statements declare their non-idempotence so
+the driver's speculative execution honors their one-shot applied result,
+including when a session uses an idempotent default.
 
 If the publication LWT returns a conflict, the provider performs a serial
 header read. A replay can return a conflict after an earlier execution
 published the generation, so a generation still referenced by the header is
 retained and the operation fails for recovery. When the read proves the
 staged generation is inactive, metadata-only changes can be retried, while a
-content change fails the replacement and triggers staged-generation cleanup.
-If cancellation or a read failure prevents that determination, the staged
-generation is retained for recovery.
+content change fails the replacement with `InconsistentStateException` and
+attempts best-effort staged-generation cleanup (logging cleanup failures so
+conflict exceptions are never masked). If cancellation or a read failure
+prevents that determination, the staged generation is retained for recovery.
 
 If the publication request fails without a definitive LWT result, the
 operation's outcome is ambiguous: Cassandra may have committed the header
@@ -159,11 +172,12 @@ after the handle observed absence is reported as a stale-state error.
 Metadata-only changes are allowed because they do not change
 `content_revision`; the delete uses the fresh header revision in its LWT to
 fence changes which race after the read.
-Delete removes the header with an LWT and only then deletes the active
-generation. Removing the header makes the journal absent to new readers. Unlike
-replacement cleanup, a failure to delete the active generation is surfaced by
-`DeleteAsync` after the header has been removed; the surviving rows are
-unreachable. Cassandra removes tombstoned data later during compaction; no
+Delete removes the header with an LWT, attempts best-effort deletion of the
+creation-scoped catalog row, and then deletes the active generation when it
+contains entries. Removing the header makes the journal absent to new readers.
+Unlike replacement cleanup, a failure to delete the active generation is
+surfaced by `DeleteAsync` after the header has been removed; the surviving rows
+are unreachable. Cassandra removes tombstoned data later during compaction; no
 provider background task currently reclaims unreachable rows.
 
 ## UUIDv7 generations and cleanup
@@ -192,32 +206,38 @@ compaction operations govern physical reclamation of deleted rows.
 
 ## Schema and deployment
 
-Provider initialization executes `CREATE TABLE IF NOT EXISTS` and prepares
-statements for the journal table and the catalog table. The journal table keeps
-one partition per journal so header LWTs and entry writes remain atomic. The
-catalog table uses 32 hash partitions, with journal IDs as clustering keys; a
-stable FNV-1a hash places each ID in the same partition on every silo. This
-sharded index avoids `ALLOW FILTERING` and scans of journal payload partitions.
-The catalog identity is inserted before the journal header is created, so a
-failed create can leave an index-only entry but cannot leave a live journal
-undiscoverable.
+Provider initialization checks `system_schema.tables` for each table and
+executes `CREATE TABLE IF NOT EXISTS` only when missing (retrying once with
+jitter on `WriteTimeoutException`), then prepares statements concurrently for
+the journal table and the catalog table. Pre-provisioned tables therefore skip
+DDL at startup and work with DML-only Cassandra permissions. The journal table
+keeps one partition per journal so header LWTs and entry writes remain atomic.
+The catalog table uses 32 hash partitions with `(journal_id, creation_id)` as
+clustering keys; a stable FNV-1a hash places each ID in the same partition on
+every silo. This sharded index avoids `ALLOW FILTERING` and scans of journal
+payload partitions. The catalog row `(bucket, journal_id, creation_id)` is
+inserted (at the UUIDv7 `creation_id` microsecond timestamp) before the journal
+header is created, so a failed create can leave an index-only entry until
+reclaimed or filtered, and a live journal is always discoverable.
 
-The index is append-only. Catalog queries apply available lower and upper ID
-bounds to the clustering key, including an exclusive upper bound for a prefix
-successor. The provider also applies the shared range predicate before reading
-each candidate's current header; this hides IDs left behind by failed creates
-or journal deletion and returns current metadata when requested. Index rows are
-not removed: deleting them safely would race with a concurrent create across
-Cassandra partitions and could hide a live journal. This trades storage
-proportional to the number of distinct journal IDs ever registered for
-crash-safe discovery; there is no automatic index-row reclamation. Bounded
-catalog listings read only matching clustering-key ranges; an unbounded listing
-scans the index, not journal payload partitions. Catalog reads are paged.
+Catalog queries apply ASCII lower and upper ID bounds to the `journal_id`
+clustering key, including an exclusive upper bound for a prefix successor;
+non-ASCII bounds are evaluated client-side because Cassandra compares `text` by
+UTF-8 bytes rather than UTF-16 ordinal order. Adjacent duplicate `journal_id`
+rows (from a transient delete/recreate overlap) are deduplicated per bucket,
+and the provider confirms each candidate against its current header at `QUORUM`
+using a minimal presence projection when metadata is not requested. After a
+journal header is deleted or a creation loses a race and is proven inactive,
+the provider deletes that specific `(bucket, journal_id, creation_id)` row at
+`creation_id_micros + 1`. Because each recreation uses a distinct `creation_id`,
+deleting an old catalog row cannot hide a concurrently recreated journal and is
+immune to inter-silo clock skew. Bounded catalog listings read only matching
+clustering-key ranges; an unbounded listing scans live entries in the index,
+not journal payload partitions. Catalog reads are paged.
 
-The Cassandra identity therefore needs table-creation permission even if an
-operator pre-provisions the tables. Keep schema changes explicit and versioned:
-the journal header includes `schema_version`, and recovery rejects unknown
-versions instead of silently interpreting them.
+Keep schema changes explicit and versioned: the journal header includes
+`schema_version`, and recovery rejects unknown versions instead of silently
+interpreting them.
 
 The table name is validated as a simple CQL identifier because it is embedded
 in prepared CQL text; values such as journal IDs, generations, and payloads are

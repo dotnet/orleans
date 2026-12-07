@@ -10,22 +10,27 @@ internal sealed class CassandraJournalStorageProvider : IJournalStorageProvider,
 {
     internal const int CatalogPartitionCount = 32;
     private const int CatalogHeaderReadConcurrency = 16;
+    private readonly Lock _lifecycleLock = new();
     private readonly CassandraJournalStorageOptions _options;
     private readonly string _journalFormatKey;
     private readonly IServiceProvider _serviceProvider;
     private readonly ILogger<CassandraJournalStorage> _storageLogger;
-    private CassandraJournalStorageQueries? _queries;
+    private readonly JournalStorageTelemetry _telemetry;
+    private volatile CassandraJournalStorageQueries? _queries;
     private ISession? _session;
+    private bool _isClosed;
 
     public CassandraJournalStorageProvider(
         IOptions<CassandraJournalStorageOptions> options,
         IOptions<JournaledStateManagerOptions> managerOptions,
         IServiceProvider serviceProvider,
-        ILogger<CassandraJournalStorage> storageLogger)
+        ILogger<CassandraJournalStorage> storageLogger,
+        OrleansInstruments? instruments = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(managerOptions);
         ArgumentNullException.ThrowIfNull(serviceProvider);
+        ArgumentNullException.ThrowIfNull(storageLogger);
 
         _options = options.Value;
         _options.Validate();
@@ -37,6 +42,9 @@ internal sealed class CassandraJournalStorageProvider : IJournalStorageProvider,
 
         _serviceProvider = serviceProvider;
         _storageLogger = storageLogger;
+        _telemetry = instruments is null
+            ? JournalStorageTelemetry.CreateForDirectConstruction()
+            : new JournalStorageTelemetry(instruments);
     }
 
     public IJournalStorage CreateStorage(JournalId journalId)
@@ -49,7 +57,7 @@ internal sealed class CassandraJournalStorageProvider : IJournalStorageProvider,
         var queries = _queries
             ?? throw new InvalidOperationException(
                 $"{nameof(CassandraJournalStorageProvider)} has not been initialized. Ensure the silo lifecycle has started before using journal storage.");
-        return new CassandraJournalStorage(queries, _options, journalId, _journalFormatKey, _storageLogger);
+        return new CassandraJournalStorage(queries, journalId);
     }
 
     public async IAsyncEnumerable<JournalCatalogEntry> ListAsync(
@@ -57,44 +65,60 @@ internal sealed class CassandraJournalStorageProvider : IJournalStorageProvider,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        var queries = _queries
+            ?? throw new InvalidOperationException(
+                $"{nameof(CassandraJournalStorageProvider)} has not been initialized. Ensure the silo lifecycle has started before listing journals.");
         var range = new JournalCatalogRange(options);
         if (range.IsEmpty)
         {
             yield break;
         }
 
-        var queries = _queries
-            ?? throw new InvalidOperationException(
-                $"{nameof(CassandraJournalStorageProvider)} has not been initialized. Ensure the silo lifecycle has started before listing journals.");
-        var catalogPartitions = await Task.WhenAll(
-            Enumerable.Range(0, CatalogPartitionCount)
-                .Select(bucket => queries.Session.ExecuteAsync(queries.ReadCatalogEntries(bucket, range))))
-            .ConfigureAwait(false);
+        var partitionTasks = new Task<RowSet>[CatalogPartitionCount];
+        for (var bucket = 0; bucket < CatalogPartitionCount; bucket++)
+        {
+            partitionTasks[bucket] = CassandraJournalStorageQueries.ExecuteCancellableReadAsync(
+                queries.Session,
+                queries.ReadCatalogEntries(bucket, range),
+                cancellationToken);
+        }
+
+        var catalogPartitions = await Task.WhenAll(partitionTasks).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
-        using var concurrencyGate = new SemaphoreSlim(CatalogHeaderReadConcurrency);
+
         var candidates = new List<JournalId>(CatalogHeaderReadConcurrency);
         foreach (var rows in catalogPartitions)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            await foreach (var row in CassandraJournalStorage.ReadRowsAsync(rows, cancellationToken).ConfigureAwait(false))
+            string? lastJournalId = null;
+            await foreach (var row in CassandraJournalStorage.ReadRowsAsync(rows, cancellationToken, onPage: pageItems =>
+                queries.Telemetry.OnCatalogPage(CassandraJournalStorageQueries.ProviderTelemetryName, pageItems)).ConfigureAwait(false))
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var journalId = new JournalId(row.GetValue<string>("journal_id"));
-                if (!range.Contains(journalId.Value))
+                var rawId = row.GetValue<string>("journal_id");
+                // Transient delete/recreate overlap can produce adjacent rows with distinct creation_ids.
+                if (string.Equals(rawId, lastJournalId, StringComparison.Ordinal))
                 {
                     continue;
                 }
 
-                candidates.Add(journalId);
+                lastJournalId = rawId;
+                if (!range.Contains(rawId))
+                {
+                    continue;
+                }
+
+                candidates.Add(new JournalId(rawId));
                 if (candidates.Count >= CatalogHeaderReadConcurrency)
                 {
-                    var entries = await ReadCatalogHeadersAsync(candidates, range.IncludeMetadata, concurrencyGate, cancellationToken)
+                    var entries = await ReadCatalogHeadersAsync(queries, candidates, range.IncludeMetadata, cancellationToken)
                         .ConfigureAwait(false);
                     foreach (var entry in entries)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
                         if (entry is { } catalogEntry)
                         {
+                            queries.Telemetry.OnCatalogEntry(CassandraJournalStorageQueries.ProviderTelemetryName);
                             yield return catalogEntry;
                         }
                     }
@@ -102,58 +126,76 @@ internal sealed class CassandraJournalStorageProvider : IJournalStorageProvider,
                     candidates.Clear();
                 }
             }
+        }
 
-            if (candidates.Count > 0)
+        if (candidates.Count > 0)
+        {
+            var entries = await ReadCatalogHeadersAsync(queries, candidates, range.IncludeMetadata, cancellationToken)
+                .ConfigureAwait(false);
+            foreach (var entry in entries)
             {
-                var entries = await ReadCatalogHeadersAsync(candidates, range.IncludeMetadata, concurrencyGate, cancellationToken)
-                    .ConfigureAwait(false);
-                foreach (var entry in entries)
+                cancellationToken.ThrowIfCancellationRequested();
+                if (entry is { } catalogEntry)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    if (entry is { } catalogEntry)
-                    {
-                        yield return catalogEntry;
-                    }
+                    queries.Telemetry.OnCatalogEntry(CassandraJournalStorageQueries.ProviderTelemetryName);
+                    yield return catalogEntry;
                 }
-
-                candidates.Clear();
             }
         }
 
         cancellationToken.ThrowIfCancellationRequested();
     }
 
-    private async Task<JournalCatalogEntry?[]> ReadCatalogHeadersAsync(
+    private static async Task<JournalCatalogEntry?[]> ReadCatalogHeadersAsync(
+        CassandraJournalStorageQueries queries,
         List<JournalId> journalIds,
         bool includeMetadata,
-        SemaphoreSlim concurrencyGate,
         CancellationToken cancellationToken)
     {
         var tasks = new Task<JournalCatalogEntry?>[journalIds.Count];
         for (var index = 0; index < journalIds.Count; index++)
         {
-            tasks[index] = ReadCatalogHeaderAsync(journalIds[index]);
+            tasks[index] = ReadCatalogHeaderAsync(queries, journalIds[index], includeMetadata, cancellationToken);
         }
 
         return await Task.WhenAll(tasks).ConfigureAwait(false);
+    }
 
-        async Task<JournalCatalogEntry?> ReadCatalogHeaderAsync(JournalId journalId)
+    private static async Task<JournalCatalogEntry?> ReadCatalogHeaderAsync(
+        CassandraJournalStorageQueries queries,
+        JournalId journalId,
+        bool includeMetadata,
+        CancellationToken cancellationToken)
+    {
+        // Confirm the header to hide abandoned index entries left by failed creates or interrupted deletes.
+        if (!includeMetadata)
         {
-            await concurrencyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
+            var presenceResult = await CassandraJournalStorageQueries.ExecuteCancellableReadAsync(
+                queries.Session,
+                queries.ReadCatalogPresence(journalId.Value),
+                cancellationToken).ConfigureAwait(false);
+            var presenceRow = presenceResult.FirstOrDefault();
+            if (presenceRow is null)
             {
-                // The index is append-only so a failed create/delete cannot make a live journal undiscoverable.
-                // Confirm the header to hide abandoned index entries and return its current metadata.
-                var metadata = await CreateStorage(journalId).GetMetadataAsync(cancellationToken).ConfigureAwait(false);
-                return metadata is null
-                    ? null
-                    : new JournalCatalogEntry(journalId, includeMetadata ? metadata : null);
+                return null;
             }
-            finally
-            {
-                concurrencyGate.Release();
-            }
+
+            CassandraJournalStorage.ValidateSchemaVersion(journalId, presenceRow.GetValue<int>("schema_version"));
+            return new JournalCatalogEntry(journalId);
         }
+
+        var metadataResult = await CassandraJournalStorageQueries.ExecuteCancellableReadAsync(
+            queries.Session,
+            queries.ReadCatalogMetadata(journalId.Value),
+            cancellationToken).ConfigureAwait(false);
+        var metadataRow = metadataResult.FirstOrDefault();
+        if (metadataRow is null)
+        {
+            return null;
+        }
+
+        var metadata = CassandraJournalStorage.ReadCatalogMetadata(journalId, metadataRow, queries.JournalFormatKey);
+        return new JournalCatalogEntry(journalId, metadata);
     }
 
     public void Participate(ISiloLifecycle observer)
@@ -168,79 +210,190 @@ internal sealed class CassandraJournalStorageProvider : IJournalStorageProvider,
     internal async Task InitializeAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        lock (_lifecycleLock)
+        {
+            if (_isClosed)
+            {
+                throw new InvalidOperationException($"{nameof(CassandraJournalStorageProvider)} has already been closed.");
+            }
+        }
+
         var session = await _options.CreateSessionAsync(_serviceProvider).ConfigureAwait(false)
             ?? throw new InvalidOperationException("The configured Cassandra session factory returned null.");
         try
         {
-            var queries = new CassandraJournalStorageQueries(session, _options);
-            await queries.InitializeAsync(cancellationToken).ConfigureAwait(false);
-            _session = session;
-            _queries = queries;
+            var queries = await CassandraJournalStorageQueries.CreateAsync(
+                session,
+                _options,
+                _journalFormatKey,
+                _storageLogger,
+                _telemetry,
+                cancellationToken).ConfigureAwait(false);
+
+            bool closedDuringInit;
+            lock (_lifecycleLock)
+            {
+                closedDuringInit = _isClosed;
+                if (!closedDuringInit)
+                {
+                    _session = session;
+                    _queries = queries;
+                }
+            }
+
+            if (closedDuringInit)
+            {
+                throw new InvalidOperationException($"{nameof(CassandraJournalStorageProvider)} was closed during initialization.");
+            }
         }
         catch
         {
-            if (_options.OwnsSession)
-            {
-                session.Cluster.Dispose();
-            }
-
+            await ShutdownOwnedSessionAsync(session).ConfigureAwait(false);
             throw;
         }
     }
 
-    internal Task CloseAsync(CancellationToken cancellationToken)
+    internal async Task CloseAsync(CancellationToken cancellationToken)
     {
-        var session = _session;
-        _session = null;
-        _queries = null;
-        if (session is not null && _options.OwnsSession)
+        ISession? session;
+        lock (_lifecycleLock)
         {
-            session.Cluster.Dispose();
+            _isClosed = true;
+            session = _session;
+            _session = null;
+            _queries = null;
         }
 
-        return Task.CompletedTask;
+        if (session is not null)
+        {
+            await ShutdownOwnedSessionAsync(session).ConfigureAwait(false);
+        }
+    }
+
+    private async Task ShutdownOwnedSessionAsync(ISession session)
+    {
+        if (!_options.OwnsSession)
+        {
+            return;
+        }
+
+        if (session.Cluster is { } cluster)
+        {
+            await cluster.ShutdownAsync().ConfigureAwait(false);
+        }
+        else
+        {
+            await session.ShutdownAsync().ConfigureAwait(false);
+        }
     }
 }
 
 internal sealed class CassandraJournalStorageQueries
 {
-    private readonly string _tableName;
-    private readonly string _catalogTableName;
-    private readonly CassandraJournalStorageOptions _options;
+    internal const ConsistencyLevel ReadConsistencyLevel = ConsistencyLevel.Quorum;
+    internal const ConsistencyLevel WriteConsistencyLevel = ConsistencyLevel.Quorum;
+    internal const ConsistencyLevel SerialConsistencyLevel = ConsistencyLevel.Serial;
+    internal const long HeaderSequence = -1L;
+    internal const int CurrentSchemaVersion = 1;
+    internal const string ProviderTelemetryName = "cassandra";
+    internal static readonly Guid HeaderGenerationId = Guid.Empty;
+    private static readonly Dictionary<string, string> EmptyMetadata = new(StringComparer.Ordinal);
+    private static readonly TimeSpan MaxTableCreationRetryDelay = TimeSpan.FromSeconds(5);
+
     private readonly ISession _session;
+    private readonly CassandraJournalStorageOptions _options;
+    private readonly string _journalFormatKey;
+    private readonly ILogger<CassandraJournalStorage> _storageLogger;
+    private readonly JournalStorageTelemetry _telemetry;
 
-    private PreparedStatement? _createHeader;
-    private PreparedStatement? _readHeader;
-    private PreparedStatement? _readEntries;
-    private PreparedStatement? _appendEntry;
-    private PreparedStatement? _appendHeader;
-    private PreparedStatement? _replaceEntry;
-    private PreparedStatement? _publishReplacement;
-    private PreparedStatement? _updateMetadata;
-    private PreparedStatement? _deleteHeader;
-    private PreparedStatement? _deleteGeneration;
-    private PreparedStatement? _registerCatalogEntry;
-    private PreparedStatement[]? _readCatalogEntries;
+    private readonly PreparedStatement _createHeader;
+    private readonly PreparedStatement _readHeader;
+    private readonly PreparedStatement _readCatalogPresence;
+    private readonly PreparedStatement _readCatalogMetadata;
+    private readonly PreparedStatement _readEntries;
+    private readonly PreparedStatement _appendEntry;
+    private readonly PreparedStatement _appendHeader;
+    private readonly PreparedStatement _replaceEntry;
+    private readonly PreparedStatement _publishReplacement;
+    private readonly PreparedStatement _updateMetadata;
+    private readonly PreparedStatement _deleteHeader;
+    private readonly PreparedStatement _deleteGeneration;
+    private readonly PreparedStatement _registerCatalogEntry;
+    private readonly PreparedStatement _deleteCatalogEntry;
+    private readonly PreparedStatement[] _readCatalogEntries;
 
-    public CassandraJournalStorageQueries(ISession session, CassandraJournalStorageOptions options)
+    private CassandraJournalStorageQueries(
+        ISession session,
+        CassandraJournalStorageOptions options,
+        string journalFormatKey,
+        ILogger<CassandraJournalStorage> storageLogger,
+        JournalStorageTelemetry telemetry,
+        PreparedStatement createHeader,
+        PreparedStatement readHeader,
+        PreparedStatement readCatalogPresence,
+        PreparedStatement readCatalogMetadata,
+        PreparedStatement readEntries,
+        PreparedStatement appendEntry,
+        PreparedStatement appendHeader,
+        PreparedStatement replaceEntry,
+        PreparedStatement publishReplacement,
+        PreparedStatement updateMetadata,
+        PreparedStatement deleteHeader,
+        PreparedStatement deleteGeneration,
+        PreparedStatement registerCatalogEntry,
+        PreparedStatement deleteCatalogEntry,
+        PreparedStatement[] readCatalogEntries)
     {
         _session = session;
         _options = options;
-        _tableName = options.TableName;
-        _catalogTableName = options.EffectiveCatalogTableName;
+        _journalFormatKey = journalFormatKey;
+        _storageLogger = storageLogger;
+        _telemetry = telemetry;
+        _createHeader = createHeader;
+        _readHeader = readHeader;
+        _readCatalogPresence = readCatalogPresence;
+        _readCatalogMetadata = readCatalogMetadata;
+        _readEntries = readEntries;
+        _appendEntry = appendEntry;
+        _appendHeader = appendHeader;
+        _replaceEntry = replaceEntry;
+        _publishReplacement = publishReplacement;
+        _updateMetadata = updateMetadata;
+        _deleteHeader = deleteHeader;
+        _deleteGeneration = deleteGeneration;
+        _registerCatalogEntry = registerCatalogEntry;
+        _deleteCatalogEntry = deleteCatalogEntry;
+        _readCatalogEntries = readCatalogEntries;
     }
 
     public ISession Session => _session;
     public CassandraJournalStorageOptions Options => _options;
+    public string JournalFormatKey => _journalFormatKey;
+    public ILogger<CassandraJournalStorage> StorageLogger => _storageLogger;
+    public JournalStorageTelemetry Telemetry => _telemetry;
 
-    public async Task InitializeAsync(CancellationToken cancellationToken)
+    public static async Task<CassandraJournalStorageQueries> CreateAsync(
+        ISession session,
+        CassandraJournalStorageOptions options,
+        string journalFormatKey,
+        ILogger<CassandraJournalStorage> storageLogger,
+        JournalStorageTelemetry? telemetry = null,
+        CancellationToken cancellationToken = default)
     {
-        var createTable = new SimpleStatement($"""
-            CREATE TABLE IF NOT EXISTS {_tableName} (
+        telemetry ??= JournalStorageTelemetry.CreateForDirectConstruction();
+        var tableName = options.TableName;
+        var catalogTableName = options.EffectiveCatalogTableName;
+
+        await EnsureTableExistsAsync(
+            session,
+            tableName,
+            $"""
+            CREATE TABLE IF NOT EXISTS {tableName} (
                 journal_id text,
                 generation uuid,
                 sequence bigint,
                 active_generation uuid,
+                creation_id uuid,
                 next_sequence bigint,
                 total_length bigint,
                 append_count bigint,
@@ -250,111 +403,226 @@ internal sealed class CassandraJournalStorageQueries
                 revision uuid,
                 content_revision uuid,
                 schema_version int,
-                operation_id uuid,
                 payload blob,
                 PRIMARY KEY ((journal_id), generation, sequence)
             ) WITH CLUSTERING ORDER BY (generation ASC, sequence ASC)
-            """).SetConsistencyLevel(_options.WriteConsistencyLevel);
-        await _session.ExecuteAsync(createTable).ConfigureAwait(false);
-        cancellationToken.ThrowIfCancellationRequested();
+            """,
+            cancellationToken).ConfigureAwait(false);
 
-        var createCatalogTable = new SimpleStatement($"""
-            CREATE TABLE IF NOT EXISTS {_catalogTableName} (
+        await EnsureTableExistsAsync(
+            session,
+            catalogTableName,
+            $"""
+            CREATE TABLE IF NOT EXISTS {catalogTableName} (
                 bucket int,
                 journal_id text,
-                PRIMARY KEY ((bucket), journal_id)
-            ) WITH CLUSTERING ORDER BY (journal_id ASC)
-            """).SetConsistencyLevel(_options.WriteConsistencyLevel);
-        await _session.ExecuteAsync(createCatalogTable).ConfigureAwait(false);
-        cancellationToken.ThrowIfCancellationRequested();
-
-        _registerCatalogEntry = await PrepareAsync(
-            $"INSERT INTO {_catalogTableName} (bucket, journal_id) VALUES (?, ?)",
+                creation_id uuid,
+                PRIMARY KEY ((bucket), journal_id, creation_id)
+            ) WITH CLUSTERING ORDER BY (journal_id ASC, creation_id ASC)
+            """,
             cancellationToken).ConfigureAwait(false);
-        var catalogReadQueries = new PreparedStatement[Enum.GetValues<CatalogRangeQueryKind>().Length];
-        foreach (var queryKind in Enum.GetValues<CatalogRangeQueryKind>())
+
+        var registerCatalogTask = PrepareAsync(
+            session,
+            $"INSERT INTO {catalogTableName} (bucket, journal_id, creation_id) VALUES (?, ?, ?) USING TIMESTAMP ?",
+            cancellationToken);
+        var deleteCatalogTask = PrepareAsync(
+            session,
+            $"DELETE FROM {catalogTableName} USING TIMESTAMP ? WHERE bucket = ? AND journal_id = ? AND creation_id = ?",
+            cancellationToken);
+
+        var catalogQueryKinds = Enum.GetValues<CatalogRangeQueryKind>();
+        var catalogReadTasks = new Task<PreparedStatement>[catalogQueryKinds.Length];
+        foreach (var queryKind in catalogQueryKinds)
         {
-            catalogReadQueries[(int)queryKind] = await PrepareAsync(
-                GetCatalogReadQuery(queryKind),
-                cancellationToken).ConfigureAwait(false);
+            catalogReadTasks[(int)queryKind] = PrepareAsync(
+                session,
+                GetCatalogReadQuery(catalogTableName, queryKind),
+                cancellationToken);
         }
 
-        _readCatalogEntries = catalogReadQueries;
-
-        _createHeader = await PrepareAsync($"""
-            INSERT INTO {_tableName} (
-                journal_id, generation, sequence, active_generation, next_sequence, total_length,
+        var createHeaderTask = PrepareAsync(
+            session,
+            $"""
+            INSERT INTO {tableName} (
+                journal_id, generation, sequence, active_generation, creation_id, next_sequence, total_length,
                 append_count, append_length, journal_format, caller_metadata, revision, content_revision,
                 schema_version)
-            VALUES (?, ?, ?, ?, 0, 0, 0, 0, ?, ?, ?, ?, 1)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, {CurrentSchemaVersion})
             IF NOT EXISTS
-            """, cancellationToken).ConfigureAwait(false);
-        _readHeader = await PrepareAsync($"""
-            SELECT active_generation, next_sequence, total_length, append_count, append_length,
-                journal_format, caller_metadata, revision, content_revision, schema_version
-            FROM {_tableName} WHERE journal_id = ? AND generation = ? AND sequence = ?
-            """, cancellationToken).ConfigureAwait(false);
-        _readEntries = await PrepareAsync($"""
-            SELECT sequence, payload FROM {_tableName}
+            """,
+            cancellationToken);
+        var readHeaderTask = PrepareAsync(
+            session,
+            $"""
+            SELECT active_generation, creation_id, next_sequence, total_length, append_count, append_length,
+                journal_format, caller_metadata, revision, content_revision, schema_version,
+                WRITETIME(revision) AS revision_writetime
+            FROM {tableName} WHERE journal_id = ? AND generation = ? AND sequence = ?
+            """,
+            cancellationToken);
+        var readCatalogPresenceTask = PrepareAsync(
+            session,
+            $"""
+            SELECT schema_version
+            FROM {tableName} WHERE journal_id = ? AND generation = ? AND sequence = ?
+            """,
+            cancellationToken);
+        var readCatalogMetadataTask = PrepareAsync(
+            session,
+            $"""
+            SELECT journal_format, caller_metadata, revision, schema_version
+            FROM {tableName} WHERE journal_id = ? AND generation = ? AND sequence = ?
+            """,
+            cancellationToken);
+        var readEntriesTask = PrepareAsync(
+            session,
+            $"""
+            SELECT sequence, payload FROM {tableName}
             WHERE journal_id = ? AND generation = ? AND sequence >= 0 AND sequence < ?
-            """, cancellationToken).ConfigureAwait(false);
-        _appendEntry = await PrepareAsync($"""
-            INSERT INTO {_tableName} (journal_id, generation, sequence, operation_id, payload)
-            VALUES (?, ?, ?, ?, ?) IF NOT EXISTS
-            """, cancellationToken).ConfigureAwait(false);
-        _appendHeader = await PrepareAsync($"""
-            UPDATE {_tableName}
+            """,
+            cancellationToken);
+        var appendEntryTask = PrepareAsync(
+            session,
+            $"""
+            INSERT INTO {tableName} (journal_id, generation, sequence, payload)
+            VALUES (?, ?, ?, ?) IF NOT EXISTS
+            """,
+            cancellationToken);
+        var appendHeaderTask = PrepareAsync(
+            session,
+            $"""
+            UPDATE {tableName}
             SET journal_format = ?, next_sequence = ?, total_length = ?, append_count = ?, append_length = ?,
                 revision = ?, content_revision = ?
             WHERE journal_id = ? AND generation = ? AND sequence = ?
             IF revision = ? AND active_generation = ? AND next_sequence = ?
-            """, cancellationToken).ConfigureAwait(false);
-        _replaceEntry = await PrepareAsync($"""
-            INSERT INTO {_tableName} (journal_id, generation, sequence, operation_id, payload)
-            VALUES (?, ?, ?, ?, ?)
-            """, cancellationToken).ConfigureAwait(false);
-        _publishReplacement = await PrepareAsync($"""
-            UPDATE {_tableName}
+            """,
+            cancellationToken);
+        var replaceEntryTask = PrepareAsync(
+            session,
+            $"""
+            INSERT INTO {tableName} (journal_id, generation, sequence, payload)
+            VALUES (?, ?, ?, ?) USING TIMESTAMP ?
+            """,
+            cancellationToken);
+        var publishReplacementTask = PrepareAsync(
+            session,
+            $"""
+            UPDATE {tableName}
             SET active_generation = ?, next_sequence = ?, total_length = ?, append_count = 0,
                 append_length = 0, journal_format = ?, revision = ?, content_revision = ?
             WHERE journal_id = ? AND generation = ? AND sequence = ?
             IF revision = ? AND active_generation = ? AND next_sequence = ?
-            """, cancellationToken).ConfigureAwait(false);
-        _updateMetadata = await PrepareAsync($"""
-            UPDATE {_tableName}
+            """,
+            cancellationToken);
+        var updateMetadataTask = PrepareAsync(
+            session,
+            $"""
+            UPDATE {tableName}
             SET caller_metadata = ?, revision = ?
             WHERE journal_id = ? AND generation = ? AND sequence = ?
             IF revision = ?
-            """, cancellationToken).ConfigureAwait(false);
-        _deleteHeader = await PrepareAsync($"""
-            DELETE FROM {_tableName}
+            """,
+            cancellationToken);
+        var deleteHeaderTask = PrepareAsync(
+            session,
+            $"""
+            DELETE FROM {tableName}
             WHERE journal_id = ? AND generation = ? AND sequence = ?
             IF revision = ?
-            """, cancellationToken).ConfigureAwait(false);
-        _deleteGeneration = await PrepareAsync($"""
-            DELETE FROM {_tableName}
+            """,
+            cancellationToken);
+        var deleteGenerationTask = PrepareAsync(
+            session,
+            $"""
+            DELETE FROM {tableName}
+            USING TIMESTAMP ?
             WHERE journal_id = ? AND generation = ?
-            """, cancellationToken).ConfigureAwait(false);
+            """,
+            cancellationToken);
+
+        await Task.WhenAll(
+            registerCatalogTask,
+            deleteCatalogTask,
+            createHeaderTask,
+            readHeaderTask,
+            readCatalogPresenceTask,
+            readCatalogMetadataTask,
+            readEntriesTask,
+            appendEntryTask,
+            appendHeaderTask,
+            replaceEntryTask,
+            publishReplacementTask,
+            updateMetadataTask,
+            deleteHeaderTask,
+            deleteGenerationTask,
+            Task.WhenAll(catalogReadTasks)).ConfigureAwait(false);
+
+        var readCatalogEntries = new PreparedStatement[catalogReadTasks.Length];
+        for (var i = 0; i < catalogReadTasks.Length; i++)
+        {
+            readCatalogEntries[i] = await catalogReadTasks[i].ConfigureAwait(false);
+        }
+
+        return new CassandraJournalStorageQueries(
+            session,
+            options,
+            journalFormatKey,
+            storageLogger,
+            telemetry,
+            await createHeaderTask.ConfigureAwait(false),
+            await readHeaderTask.ConfigureAwait(false),
+            await readCatalogPresenceTask.ConfigureAwait(false),
+            await readCatalogMetadataTask.ConfigureAwait(false),
+            await readEntriesTask.ConfigureAwait(false),
+            await appendEntryTask.ConfigureAwait(false),
+            await appendHeaderTask.ConfigureAwait(false),
+            await replaceEntryTask.ConfigureAwait(false),
+            await publishReplacementTask.ConfigureAwait(false),
+            await updateMetadataTask.ConfigureAwait(false),
+            await deleteHeaderTask.ConfigureAwait(false),
+            await deleteGenerationTask.ConfigureAwait(false),
+            await registerCatalogTask.ConfigureAwait(false),
+            await deleteCatalogTask.ConfigureAwait(false),
+            readCatalogEntries);
     }
 
-    public BoundStatement CreateHeader(string journalId, Guid generation, string format, Dictionary<string, string> metadata, Guid revision, Guid contentRevision)
+    public BoundStatement CreateHeader(string journalId, HeaderState next, Dictionary<string, string>? metadata = null)
     {
-        var statement = Get(_createHeader).Bind(journalId, CassandraJournalStorageOptions.HeaderGenerationId, -1L, generation, format, metadata, revision, contentRevision);
-        // A replay can return a failed condition after the first execution succeeded.
-        statement.SetIdempotence(false);
-        statement.SetConsistencyLevel(_options.WriteConsistencyLevel);
-        statement.SetSerialConsistencyLevel(_options.SerialConsistencyLevel);
+        var statement = _createHeader.Bind(
+            journalId,
+            HeaderGenerationId,
+            HeaderSequence,
+            next.Generation,
+            next.CreationId,
+            next.NextSequence,
+            next.TotalLength,
+            next.AppendCount,
+            next.AppendLength,
+            next.Format,
+            metadata ?? EmptyMetadata,
+            next.Revision,
+            next.ContentRevision);
+        ConfigureLwt(statement);
         return statement;
     }
 
-    public async Task RegisterCatalogEntryAsync(string journalId, CancellationToken cancellationToken)
+    public async Task RegisterCatalogEntryAsync(string journalId, Guid creationId, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var bucket = GetCatalogBucket(journalId);
-        var statement = Get(_registerCatalogEntry).Bind(bucket, journalId);
-        statement.SetConsistencyLevel(_options.WriteConsistencyLevel);
+        var statement = _registerCatalogEntry.Bind(bucket, journalId, creationId, GetUuidV7TimestampMicros(creationId));
+        statement.SetConsistencyLevel(WriteConsistencyLevel);
         await _session.ExecuteAsync(statement).ConfigureAwait(false);
-        cancellationToken.ThrowIfCancellationRequested();
+    }
+
+    public BoundStatement DeleteCatalogEntry(string journalId, Guid creationId)
+    {
+        var bucket = GetCatalogBucket(journalId);
+        var statement = _deleteCatalogEntry.Bind(GetUuidV7TimestampMicros(creationId) + 1, bucket, journalId, creationId);
+        statement.SetConsistencyLevel(WriteConsistencyLevel);
+        return statement;
     }
 
     public BoundStatement ReadCatalogEntries(int bucket, JournalCatalogRange range)
@@ -408,8 +676,8 @@ internal sealed class CassandraJournalStorageQueries
             values[valueIndex] = upperBound;
         }
 
-        var statement = Get(_readCatalogEntries?[(int)queryKind]).Bind(values);
-        statement.SetConsistencyLevel(_options.ReadConsistencyLevel);
+        var statement = _readCatalogEntries[(int)queryKind].Bind(values);
+        statement.SetConsistencyLevel(ReadConsistencyLevel);
         statement.SetPageSize(_options.ReadPageSize);
         return statement;
     }
@@ -427,9 +695,22 @@ internal sealed class CassandraJournalStorageQueries
         return (int)(hash % CassandraJournalStorageProvider.CatalogPartitionCount);
     }
 
-    private string GetCatalogReadQuery(CatalogRangeQueryKind queryKind)
+    internal static long GetUuidV7TimestampMicros(Guid id)
     {
-        var query = $"SELECT journal_id FROM {_catalogTableName} WHERE bucket = ?";
+        Span<byte> bytes = stackalloc byte[16];
+        id.TryWriteBytes(bytes, bigEndian: true, out _);
+        long milliseconds = ((long)bytes[0] << 40)
+            | ((long)bytes[1] << 32)
+            | ((long)bytes[2] << 24)
+            | ((long)bytes[3] << 16)
+            | ((long)bytes[4] << 8)
+            | bytes[5];
+        return checked(milliseconds * 1000L);
+    }
+
+    private static string GetCatalogReadQuery(string catalogTableName, CatalogRangeQueryKind queryKind)
+    {
+        var query = $"SELECT journal_id FROM {catalogTableName} WHERE bucket = ?";
         if (queryKind is CatalogRangeQueryKind.LowerBound or CatalogRangeQueryKind.BoundedInclusive or CatalogRangeQueryKind.BoundedExclusive)
         {
             query += " AND journal_id >= ?";
@@ -459,85 +740,122 @@ internal sealed class CassandraJournalStorageQueries
 
     public BoundStatement ReadHeader(string journalId)
     {
-        var statement = Get(_readHeader).Bind(journalId, CassandraJournalStorageOptions.HeaderGenerationId, -1L);
+        var statement = _readHeader.Bind(journalId, HeaderGenerationId, HeaderSequence);
         // SERIAL here requests a serial read, which completes any pending Paxos round for this partition.
-        statement.SetConsistencyLevel(_options.SerialConsistencyLevel);
+        statement.SetConsistencyLevel(SerialConsistencyLevel);
+        return statement;
+    }
+
+    public BoundStatement ReadCatalogPresence(string journalId)
+    {
+        var statement = _readCatalogPresence.Bind(journalId, HeaderGenerationId, HeaderSequence);
+        statement.SetConsistencyLevel(ReadConsistencyLevel);
+        return statement;
+    }
+
+    public BoundStatement ReadCatalogMetadata(string journalId)
+    {
+        var statement = _readCatalogMetadata.Bind(journalId, HeaderGenerationId, HeaderSequence);
+        statement.SetConsistencyLevel(ReadConsistencyLevel);
         return statement;
     }
 
     public BoundStatement ReadEntries(string journalId, Guid generation, long nextSequence)
     {
-        var statement = Get(_readEntries).Bind(journalId, generation, nextSequence);
-        statement.SetConsistencyLevel(_options.ReadConsistencyLevel);
+        var statement = _readEntries.Bind(journalId, generation, nextSequence);
+        statement.SetConsistencyLevel(ReadConsistencyLevel);
         statement.SetPageSize(_options.ReadPageSize);
         return statement;
     }
 
-    public BatchStatement Append(string journalId, Guid generation, long sequence, Guid operationId, byte[] payload,
-        long newNextSequence, long totalLength, long appendCount, long appendLength, string format, Guid revision, Guid contentRevision,
-        Guid expectedRevision, long expectedNextSequence)
+    public BatchStatement CreateAndAppend(string journalId, HeaderState next, byte[] payload)
     {
         var batch = new BatchStatement();
         batch.SetBatchType(BatchType.Logged);
-        var entry = Get(_appendEntry).Bind(journalId, generation, sequence, operationId, payload);
-        entry.SetConsistencyLevel(_options.WriteConsistencyLevel);
-        entry.SetSerialConsistencyLevel(_options.SerialConsistencyLevel);
+        var entry = _appendEntry.Bind(journalId, next.Generation, 0L, payload);
+        ConfigureLwt(entry);
         batch.Add(entry);
-        var header = Get(_appendHeader).Bind(
-            format, newNextSequence, totalLength, appendCount, appendLength, revision, contentRevision,
-            journalId, CassandraJournalStorageOptions.HeaderGenerationId, -1L,
-            expectedRevision, generation, expectedNextSequence);
-        header.SetConsistencyLevel(_options.WriteConsistencyLevel);
-        header.SetSerialConsistencyLevel(_options.SerialConsistencyLevel);
+        var header = CreateHeader(journalId, next);
         batch.Add(header);
-        batch.SetIdempotence(false);
-        batch.SetConsistencyLevel(_options.WriteConsistencyLevel);
-        batch.SetSerialConsistencyLevel(_options.SerialConsistencyLevel);
+        ConfigureLwt(batch);
         return batch;
     }
 
-    public BoundStatement ReplaceEntry(string journalId, Guid generation, long sequence, Guid operationId, byte[] payload)
+    public BatchStatement Append(string journalId, HeaderState current, HeaderState next, byte[] payload)
     {
-        var statement = Get(_replaceEntry).Bind(journalId, generation, sequence, operationId, payload);
-        statement.SetConsistencyLevel(_options.WriteConsistencyLevel);
+        var batch = new BatchStatement();
+        batch.SetBatchType(BatchType.Logged);
+        var entry = _appendEntry.Bind(journalId, current.Generation, current.NextSequence, payload);
+        ConfigureLwt(entry);
+        batch.Add(entry);
+        var header = _appendHeader.Bind(
+            next.Format,
+            next.NextSequence,
+            next.TotalLength,
+            next.AppendCount,
+            next.AppendLength,
+            next.Revision,
+            next.ContentRevision,
+            journalId,
+            HeaderGenerationId,
+            HeaderSequence,
+            current.Revision,
+            current.Generation,
+            current.NextSequence);
+        ConfigureLwt(header);
+        batch.Add(header);
+        ConfigureLwt(batch);
+        return batch;
+    }
+
+    public BoundStatement ReplaceEntry(string journalId, Guid generation, long sequence, byte[] payload)
+    {
+        var statement = _replaceEntry.Bind(journalId, generation, sequence, payload, GetUuidV7TimestampMicros(generation));
+        statement.SetConsistencyLevel(WriteConsistencyLevel);
         return statement;
     }
 
-    public BoundStatement PublishReplacement(string journalId, Guid generation, long nextSequence, long totalLength,
-        string format, Guid revision, Guid contentRevision, Guid expectedRevision, Guid expectedGeneration, long expectedNextSequence)
+    public BoundStatement PublishReplacement(string journalId, HeaderState current, HeaderState next)
     {
-        var statement = Get(_publishReplacement).Bind(
-            generation, nextSequence, totalLength, format, revision, contentRevision,
-            journalId, CassandraJournalStorageOptions.HeaderGenerationId, -1L,
-            expectedRevision, expectedGeneration, expectedNextSequence);
-        statement.SetIdempotence(false);
-        statement.SetConsistencyLevel(_options.WriteConsistencyLevel);
-        statement.SetSerialConsistencyLevel(_options.SerialConsistencyLevel);
+        var statement = _publishReplacement.Bind(
+            next.Generation,
+            next.NextSequence,
+            next.TotalLength,
+            next.Format,
+            next.Revision,
+            next.ContentRevision,
+            journalId,
+            HeaderGenerationId,
+            HeaderSequence,
+            current.Revision,
+            current.Generation,
+            current.NextSequence);
+        ConfigureLwt(statement);
         return statement;
     }
 
     public BoundStatement UpdateMetadata(string journalId, Dictionary<string, string> metadata, Guid revision, Guid expectedRevision)
     {
-        var statement = Get(_updateMetadata).Bind(metadata, revision, journalId, CassandraJournalStorageOptions.HeaderGenerationId, -1L, expectedRevision);
-        statement.SetIdempotence(false);
-        statement.SetConsistencyLevel(_options.WriteConsistencyLevel);
-        statement.SetSerialConsistencyLevel(_options.SerialConsistencyLevel);
+        var statement = _updateMetadata.Bind(metadata, revision, journalId, HeaderGenerationId, HeaderSequence, expectedRevision);
+        ConfigureLwt(statement);
         return statement;
     }
 
     public BoundStatement DeleteHeader(string journalId, Guid expectedRevision)
     {
-        var statement = Get(_deleteHeader).Bind(journalId, CassandraJournalStorageOptions.HeaderGenerationId, -1L, expectedRevision);
-        statement.SetIdempotence(false);
-        statement.SetConsistencyLevel(_options.WriteConsistencyLevel);
-        statement.SetSerialConsistencyLevel(_options.SerialConsistencyLevel);
+        var statement = _deleteHeader.Bind(journalId, HeaderGenerationId, HeaderSequence, expectedRevision);
+        ConfigureLwt(statement);
         return statement;
     }
 
-    public BoundStatement DeleteGeneration(string journalId, Guid generation)
+    public BoundStatement DeleteGeneration(string journalId, Guid generation, long knownMaxWriteTimeMicros)
     {
-        var statement = Get(_deleteGeneration).Bind(journalId, generation);
-        statement.SetConsistencyLevel(_options.WriteConsistencyLevel);
+        var nowMicros = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1000L;
+        var generationDeleteMicros = GetUuidV7TimestampMicros(generation) + 1;
+        var writeTimeDeleteMicros = knownMaxWriteTimeMicros > 0 ? checked(knownMaxWriteTimeMicros + 1) : 0L;
+        var deleteTimestamp = Math.Max(nowMicros, Math.Max(generationDeleteMicros, writeTimeDeleteMicros));
+        var statement = _deleteGeneration.Bind(deleteTimestamp, journalId, generation);
+        statement.SetConsistencyLevel(WriteConsistencyLevel);
         return statement;
     }
 
@@ -547,12 +865,94 @@ internal sealed class CassandraJournalStorageQueries
         return row is not null && row.GetValue<bool>("[applied]");
     }
 
-    private async Task<PreparedStatement> PrepareAsync(string query, CancellationToken cancellationToken)
+    public static Task<RowSet> ExecuteCancellableReadAsync(ISession session, IStatement statement, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return await _session.PrepareAsync(query).ConfigureAwait(false);
+        var task = session.ExecuteAsync(statement);
+        if (!cancellationToken.CanBeCanceled)
+        {
+            return task;
+        }
+
+        task.Ignore();
+        return task.WaitAsync(cancellationToken);
     }
 
-    private static PreparedStatement Get(PreparedStatement? statement)
-        => statement ?? throw new InvalidOperationException("Cassandra journal queries have not been initialized.");
+    private static void ConfigureLwt(Statement statement)
+    {
+        // A replay can return a failed condition after the first execution succeeded.
+        statement.SetIdempotence(false);
+        statement.SetConsistencyLevel(WriteConsistencyLevel);
+        statement.SetSerialConsistencyLevel(SerialConsistencyLevel);
+    }
+
+    private static async Task EnsureTableExistsAsync(
+        ISession session,
+        string tableName,
+        string createTableCql,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (await DoesTableExistAsync(session, tableName, cancellationToken).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        var statement = new SimpleStatement(createTableCql).SetConsistencyLevel(WriteConsistencyLevel);
+        try
+        {
+            await session.ExecuteAsync(statement).ConfigureAwait(false);
+        }
+        catch (WriteTimeoutException)
+        {
+            // Back off with jitter on concurrent DDL contention across silos and re-check before retrying once.
+            var delay = MaxTableCreationRetryDelay * Math.Sqrt(Random.Shared.NextSingle());
+            await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+            if (!await DoesTableExistAsync(session, tableName, cancellationToken).ConfigureAwait(false))
+            {
+                await session.ExecuteAsync(statement).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static async Task<bool> DoesTableExistAsync(ISession session, string tableName, CancellationToken cancellationToken)
+    {
+        var keyspace = session.Keyspace;
+        if (string.IsNullOrEmpty(keyspace))
+        {
+            return false;
+        }
+
+        var statement = new SimpleStatement(
+            "SELECT table_name FROM system_schema.tables WHERE keyspace_name = ? AND table_name = ?",
+            keyspace,
+            tableName.ToLowerInvariant()).SetConsistencyLevel(ConsistencyLevel.LocalOne);
+        var rows = await ExecuteCancellableReadAsync(session, statement, cancellationToken).ConfigureAwait(false);
+        return rows.FirstOrDefault() is not null;
+    }
+
+    private static Task<PreparedStatement> PrepareAsync(ISession session, string query, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var task = session.PrepareAsync(query);
+        if (!cancellationToken.CanBeCanceled)
+        {
+            return task;
+        }
+
+        task.Ignore();
+        return task.WaitAsync(cancellationToken);
+    }
 }
+
+internal readonly record struct HeaderState(
+    Guid Generation,
+    Guid CreationId,
+    long NextSequence,
+    long TotalLength,
+    long AppendCount,
+    long AppendLength,
+    string Format,
+    Guid Revision,
+    Guid ContentRevision,
+    long RevisionWriteTimeMicros);
