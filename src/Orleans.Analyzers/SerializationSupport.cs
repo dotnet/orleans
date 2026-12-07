@@ -226,8 +226,7 @@ internal sealed class SerializationSupport
             {
                 for (var baseType = named.BaseType; baseType is not null; baseType = baseType.BaseType)
                 {
-                    // A generated serializer on an intermediate base registers a non-derived field codec that stops fallback.
-                    if (AddMatches(baseType, true) || HasAttribute(baseType, _generateSerializer))
+                    if (AddMatches(baseType, true))
                     {
                         break;
                     }
@@ -279,18 +278,31 @@ internal sealed class SerializationSupport
 
         bool AddMatches(INamedTypeSymbol candidateType, bool derivedType)
         {
-            if (!_registrations.TryGetValue(candidateType.OriginalDefinition, out var registrations)) return false;
-
             var matches = new List<SupportCandidate>();
-            foreach (var registration in registrations)
+            if (_registrations.TryGetValue(candidateType.OriginalDefinition, out var registrations))
             {
-                if (TryCreateCandidate(registration, candidateType, false, out var candidate))
+                foreach (var registration in registrations)
                 {
-                    matches.Add(candidate);
+                    if (TryCreateCandidate(registration, candidateType, false, out var candidate))
+                    {
+                        matches.Add(candidate);
+                    }
                 }
             }
 
-            if (matches.Count == 0) return false;
+            if (derivedType)
+            {
+                foreach (var registration in _parameterRegistrations)
+                {
+                    if (TryCreateCandidate(registration, candidateType, false, out var candidate))
+                    {
+                        matches.Add(candidate);
+                    }
+                }
+            }
+
+            var hasGenerated = derivedType && HasAttribute(candidateType, _generateSerializer);
+            if (matches.Count == 0) return hasGenerated;
             if (!derivedType)
             {
                 candidates.AddRange(matches);
@@ -298,10 +310,15 @@ internal sealed class SerializationSupport
             }
 
             // The runtime selects a codec for the nearest constructed base before checking whether it supports derived values.
-            // An exact registration without IDerivedTypeCodec therefore blocks a less-specific open registration.
+            // A non-derived named, generated, or parameter-target registration on a base therefore blocks farther fallback.
             var bestPriority = matches.Min(static candidate => candidate.Priority);
             var bestSpecificity = matches.Where(candidate => candidate.Priority == bestPriority)
                 .Min(static candidate => candidate.TargetSpecificity);
+            if (hasGenerated && (bestPriority > 0 || bestSpecificity > 0))
+            {
+                return true;
+            }
+
             var selected = matches.First(candidate => candidate.Priority == bestPriority
                 && candidate.TargetSpecificity == bestSpecificity);
             if (selected.Registration.SupportsDerivedTypes)

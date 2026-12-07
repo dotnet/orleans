@@ -775,6 +775,44 @@ public class GrainContractSerializationAnalyzerTests : DiagnosticAnalyzerTestBas
     }
 
     [Fact]
+    public async Task ConstrainedParameterTargetCodecOnBase_BlocksFartherDerivedTypeCodec()
+    {
+        var (diagnostics, _) = await GetDiagnosticsAsync(CodecSource + """
+            public class Base { }
+            public class Middle : Base { public Middle() { } }
+            public class Derived : Middle { public Derived(int value) { } }
+            [RegisterSerializer] public class BaseCodec : Codec<Base>, Orleans.Serialization.Codecs.IDerivedTypeCodec { }
+            [RegisterSerializer] public class AnyCodec<T> : Codec<T> where T : class, new() { }
+            public interface IContract : IGrain { Task Send(Derived request); }
+            """);
+        Assert.Contains("'Derived'", Assert.Single(diagnostics).GetMessage());
+    }
+
+    [Fact]
+    public Task ConstrainedParameterTargetDerivedCodecOnBase_SupportsDerivedType() => AssertNoDiagnostics(CodecSource + """
+        public class Base { }
+        public class Middle : Base { public Middle() { } }
+        public class Derived : Middle { public Derived(int value) { } }
+        [RegisterSerializer] public class AnyDerivedCodec<T> : Codec<T>, Orleans.Serialization.Codecs.IDerivedTypeCodec
+            where T : class, new() { }
+        public interface IContract : IGrain { Task Send(Derived request); }
+        """);
+
+    [Fact]
+    public async Task GeneratedSerializerIntermediateBase_OutranksParameterTargetDerivedCodec()
+    {
+        var (diagnostics, _) = await GetDiagnosticsAsync(CodecSource + """
+            public class Base { }
+            [GenerateSerializer] public class Middle : Base { public Middle() { } [Id(0)] public int Value; }
+            public class Derived : Middle { public Derived(int value) { } }
+            [RegisterSerializer] public class AnyDerivedCodec<T> : Codec<T>, Orleans.Serialization.Codecs.IDerivedTypeCodec
+                where T : class, new() { }
+            public interface IContract : IGrain { Task Send(Derived request); }
+            """);
+        Assert.Contains("'Derived'", Assert.Single(diagnostics).GetMessage());
+    }
+
+    [Fact]
     public async Task AnnotatedEnumSurrogate_RequiresExplicitValueSerializer()
     {
         var (diagnostics, _) = await GetDiagnosticsAsync("""
