@@ -3449,7 +3449,7 @@ internal sealed partial class ActivationData :
                 effectiveToken = linkedCts.Token;
             }
 
-            await _shared.InternalRuntime.GrainLocator.Unregister(Address, UnregistrationCause.Force, effectiveToken);
+            await _shared.InternalRuntime.GrainLocator.Unregister(Address, UnregistrationCause.Force, effectiveToken).WaitAsync(effectiveToken);
         }
         catch (Exception exception)
         {
