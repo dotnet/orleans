@@ -604,8 +604,10 @@ internal sealed partial class ActivationData :
     /// <summary>
     /// Commits a completed <see cref="ActivationState.Activating"/> phase.
     /// </summary>
-    private ActivationCompletionOutcome TryCompleteActivation()
+    /// <param name="postCommitException">An exception thrown by a working-set observer after the activation entered <see cref="ActivationState.Active"/>, if any.</param>
+    private ActivationCompletionOutcome TryCompleteActivation(out Exception? postCommitException)
     {
+        postCommitException = null;
         lock (_lock)
         {
             Debug.Assert(State is ActivationState.Activating || State.IsDisposingOrDestroyed());
@@ -625,7 +627,16 @@ internal sealed partial class ActivationData :
             SetFlag(CompletedActivationFlag, true);
             SetState(ActivationState.Active);
             _idleDuration = CoarseStopwatch.StartNew();
-            _shared.InternalRuntime.ActivationWorkingSet.OnActivated(this);
+            try
+            {
+                _shared.InternalRuntime.ActivationWorkingSet.OnActivated(this);
+            }
+            catch (Exception exception)
+            {
+                // State is already Active; report the failure so ActivateAsync handles it with ordinary Deactivate rather than FailSetup.
+                postCommitException = exception;
+            }
+
             return ActivationCompletionOutcome.Active;
         }
     }
@@ -2719,6 +2730,7 @@ internal sealed partial class ActivationData :
 
         _activationActivity?.AddEvent(new ActivityEvent("activation-start"));
         RegistrationOutcome? failedRegistration = null;
+        Exception? postCommitException = null;
         try
         {
             if (IsUsingGrainDirectory)
@@ -2768,7 +2780,7 @@ internal sealed partial class ActivationData :
                 return;
             }
 
-            switch (TryCompleteActivation())
+            switch (TryCompleteActivation(out postCommitException))
             {
                 case ActivationCompletionOutcome.Active:
                     _activationActivity?.AddEvent(new ActivityEvent("state-active"));
@@ -2815,6 +2827,13 @@ internal sealed partial class ActivationData :
         try
         {
             GrainLifecycleEvents.EmitActivated(this);
+            if (postCommitException is not null)
+            {
+                LogErrorActivatingGrain(_shared.Logger, postCommitException, this);
+                Deactivate(new(DeactivationReasonCode.ApplicationError, postCommitException, "Failed to activate grain."), CancellationToken.None);
+                return;
+            }
+
             LogFinishedActivatingGrain(_shared.Logger, this);
         }
         catch (Exception exception)

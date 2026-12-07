@@ -627,6 +627,33 @@ public class ActivationStateMachineTests(ActivationStateMachineTests.Fixture fix
         Assert.Equal(ActivationState.Destroyed, workerActivation.State);
     }
 
+    /// <summary>
+    /// If an <see cref="IActivationWorkingSetObserver.OnAdded"/> callback throws after the activation enters <see cref="ActivationState.Active"/>,
+    /// activation handles the post-commit failure with ordinary deactivation (running <c>OnDeactivateAsync</c> without hitting <c>FailSetup</c> assertions).
+    /// </summary>
+    [Fact]
+    public async Task WorkingSetOnAddedThrowing_DeactivatesCommittedActivationWithoutAssertionFailure()
+    {
+        await using var executor = new ActivationLifecycleExecutor(fixture);
+        using var armed = fixture.WorkingSetObserver.ThrowOnAddedFor(executor.GrainId);
+
+        Assert.Equal(new ActivationLifecycleObservation(ActivationState.Registering, ActivationState.Registering, false), await executor.Execute(ActivationLifecycleOperation.Activate));
+        Assert.Equal(new ActivationLifecycleObservation(ActivationState.Starting, ActivationState.Starting, false), await executor.Execute(ActivationLifecycleOperation.Release));
+        Assert.Equal(new ActivationLifecycleObservation(ActivationState.Activating, ActivationState.Activating, false), await executor.Execute(ActivationLifecycleOperation.Release));
+
+        // Completing Activating commits Active, hits the throwing OnAdded observer, emits Activated, and enters Deactivating cleanly.
+        executor.Gate.Release();
+        Assert.Equal(ActivationState.Active, await executor.Gate.ReadObservation());
+        Assert.Equal(ActivationState.Deactivating, await executor.Gate.ReadObservation());
+        Assert.Equal(ActivationState.Deactivating, executor.Activation!.State);
+        Assert.True(executor.Activation.IsDeactivationRequested);
+
+        Assert.Equal(new ActivationLifecycleObservation(ActivationState.Stopping, ActivationState.Stopping, true), await executor.Execute(ActivationLifecycleOperation.Release));
+        Assert.Equal(new ActivationLifecycleObservation(ActivationState.Unregistering, ActivationState.Unregistering, true), await executor.Execute(ActivationLifecycleOperation.Release));
+        Assert.Equal(new ActivationLifecycleObservation(ActivationState.Destroyed, ActivationState.Destroyed, true), await executor.Execute(ActivationLifecycleOperation.Release));
+        executor.AssertQuiescent();
+    }
+
     private sealed class BlockingDeactivatingObserver(
         ActivationData target,
         TaskCompletionSource entered,
@@ -734,6 +761,7 @@ public class ActivationStateMachineTests(ActivationStateMachineTests.Fixture fix
     {
         public PhaseGateRegistry Gates => HostedCluster.Silos[0].ServiceProvider.GetRequiredService<PhaseGateRegistry>();
         internal Catalog Catalog => HostedCluster.Silos[0].ServiceProvider.GetRequiredService<Catalog>();
+        internal TargetedThrowingWorkingSetObserver WorkingSetObserver => HostedCluster.Silos[0].ServiceProvider.GetRequiredService<TargetedThrowingWorkingSetObserver>();
 
         protected override void ConfigureTestCluster(InProcessTestClusterBuilder builder)
         {
@@ -746,6 +774,8 @@ public class ActivationStateMachineTests(ActivationStateMachineTests.Fixture fix
                 silo.Services.AddSingleton<PhaseGateRegistry>();
                 silo.Services.AddSingleton<PhaseGateDirectory>();
                 silo.Services.AddSingleton<IGrainDirectoryResolver, PhaseGateDirectoryResolver>();
+                silo.Services.AddSingleton<TargetedThrowingWorkingSetObserver>();
+                silo.Services.AddSingleton<IActivationWorkingSetObserver>(sp => sp.GetRequiredService<TargetedThrowingWorkingSetObserver>());
             });
         }
 
@@ -754,6 +784,30 @@ public class ActivationStateMachineTests(ActivationStateMachineTests.Fixture fix
             Gates.ReleaseAll();
             await base.DisposeAsync();
             ActivationAssertionRecorder.AssertNone();
+        }
+    }
+
+    internal sealed class TargetedThrowingWorkingSetObserver : IActivationWorkingSetObserver
+    {
+        private readonly ConcurrentDictionary<GrainId, byte> _throwTargets = new();
+
+        public IDisposable ThrowOnAddedFor(GrainId grainId)
+        {
+            _throwTargets.TryAdd(grainId, 0);
+            return new Scope(_throwTargets, grainId);
+        }
+
+        public void OnAdded(IActivationWorkingSetMember member)
+        {
+            if (member is ActivationData activation && _throwTargets.ContainsKey(activation.GrainId))
+            {
+                throw new InvalidOperationException("Injected OnAdded observer failure.");
+            }
+        }
+
+        private sealed class Scope(ConcurrentDictionary<GrainId, byte> targets, GrainId grainId) : IDisposable
+        {
+            public void Dispose() => targets.TryRemove(grainId, out _);
         }
     }
 
