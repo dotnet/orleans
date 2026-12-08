@@ -874,7 +874,9 @@ public class SiloStartFailureTests
     public async Task StopDuringStart_WithAThrowingCancellationCallback_StillStopsTheStartedStages()
     {
         var cancellationToken = TestContext.Current.CancellationToken;
-        var participant = new StartParticipant(blockUntilCancelled: true, throwOnStartCancellation: true);
+        var cleanupBarrier = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var participant = new StartParticipant(
+            blockUntilCancelled: true, throwOnStartCancellation: true, startCleanup: cleanupBarrier.Task);
         using var portAllocator = new TestClusterPortAllocator();
         var (siloPort, gatewayPort) = portAllocator.AllocateConsecutivePortPairs(1);
         using var host = BuildHost(participant, siloPort, gatewayPort);
@@ -882,10 +884,24 @@ public class SiloStartFailureTests
         var membership = host.Services.GetRequiredService<IMembershipManager>();
 
         var start = host.StartAsync(cancellationToken);
-        await participant.Blocked.WaitAsync(TestTimeout, cancellationToken);
+        Task stop;
+        try
+        {
+            await participant.Blocked.WaitAsync(TestTimeout, cancellationToken);
+            stop = silo.StopAsync(cancellationToken);
+            await participant.StartCancelled.WaitAsync(TestTimeout, cancellationToken);
+            // Keep the throwing registration alive while Cancel traverses its callbacks.
+            // Without this barrier, the canceled delay can unwind and dispose it first.
+            Assert.False(stop.IsCompleted);
+            Assert.False(silo.SiloTerminated.IsCompleted);
+        }
+        finally
+        {
+            cleanupBarrier.TrySetResult();
+        }
 
         // The callback's exception reaches the caller which cancelled the start, but only after the silo has stopped.
-        var exception = await Assert.ThrowsAsync<AggregateException>(() => silo.StopAsync(cancellationToken)).WaitAsync(TestTimeout, cancellationToken);
+        var exception = await Assert.ThrowsAsync<AggregateException>(() => stop).WaitAsync(TestTimeout, cancellationToken);
         Assert.Contains(participant.CancellationCallbackFailure, exception.Flatten().InnerExceptions);
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => start).WaitAsync(TestTimeout, cancellationToken);
