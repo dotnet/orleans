@@ -189,9 +189,12 @@ internal class InvokableGenerator(ProxyGenerationContext generationContext)
         {
             var methodTypeArguments = GetTypesArray(method, method.MethodTypeParameters.Select(p => p.Parameter));
             var parameterTypes = GetTypesArray(method, method.Method.Parameters.Select(p => p.Type));
-            return $"private static readonly {LibraryTypes.EmissionTypes.MethodInfo} {description.FieldName} = "
-                + $"OrleansGeneratedCodeHelper.GetMethodInfoOrDefault(typeof({CodeText.Type(method.Method.ContainingType.ToTypeSyntax(method.TypeParameterSubstitutions))}), "
-                + $"{CodeText.QuotedText(method.Method.Name)}, {methodTypeArguments}, {parameterTypes});";
+            var containingType = CodeText.Type(method.Method.ContainingType.ToTypeSyntax(method.TypeParameterSubstitutions));
+            var methodName = CodeText.QuotedText(method.Method.Name);
+            var methodLookup = method.AllTypeParameters.Count == 0
+                ? $"typeof({containingType}).GetMethod({methodName}, 0, global::System.Reflection.BindingFlags.Public | global::System.Reflection.BindingFlags.NonPublic | global::System.Reflection.BindingFlags.Instance, null, {(method.Method.Parameters.Length == 0 ? "global::System.Type.EmptyTypes" : parameterTypes)}, null)"
+                : $"OrleansGeneratedCodeHelper.GetMethodInfoOrDefault(typeof({containingType}), {methodName}, {methodTypeArguments}, {parameterTypes})";
+            return $"private static readonly {LibraryTypes.EmissionTypes.MethodInfo} {description.FieldName} = {methodLookup};";
         }
 
         var declaration = $"{CodeText.Type(description.FieldType.ToTypeSyntax(method.TypeParameterSubstitutions))} {description.FieldName};";

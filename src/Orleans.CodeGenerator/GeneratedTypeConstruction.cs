@@ -46,6 +46,12 @@ internal sealed class GeneratedTypeConstruction
     public List<ConstructorParameter> Parameters { get; } = [];
     public bool HasBaseContract { get; }
 
+    public IEnumerable<TypeSyntax> RequiredServices => _fields
+        .Where(static description => description.IsInjected
+            || description is CodecFieldDescription or BaseCodecFieldDescription
+                or CopierGenerator.CopierFieldDescription or CopierGenerator.BaseCopierFieldDescription)
+        .Select(static description => description.FieldType);
+
     public IEnumerable<IArrayTypeSymbol> CanonicalArrays
     {
         get

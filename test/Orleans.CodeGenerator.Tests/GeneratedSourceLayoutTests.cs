@@ -117,6 +117,7 @@ public sealed class GeneratedSourceLayoutTests
             public interface ILayoutObserver : IGrainObserver { void Notify(string message); }
 
             [GeneratedContextType<ContextRoot>, GeneratedContextType<int?[]>]
+            [GeneratedContextType<ContextChild>, GeneratedContextType<List<int>>]
             public sealed partial class LayoutContext : Orleans.Serialization.GeneratedContext { }
         }
         """;

@@ -35,7 +35,11 @@ public sealed class ExternalSerializerContextMetadataTests
     {
         var producer = await CreateProducer(ProducerSource);
         var reference = image == "source" ? producer.ToMetadataReference() : Emit(producer, image == "ref");
-        var consumer = await CreateConsumer("Producer.Payload<byte>", reference);
+        var consumer = await CreateConsumer("Producer.Payload<byte>", reference, """
+            [Orleans.GeneratedContextType<System.Collections.Generic.List<byte>>]
+            [Orleans.GeneratedContextType<byte[][]>]
+            public partial class DemoContext { }
+            """);
         consumer = consumer.WithOptions(consumer.Options.WithMetadataImportOptions(import));
         var (output, result) = Generate(consumer);
         if (image == "ref")
@@ -187,6 +191,9 @@ public sealed class ExternalSerializerContextMetadataTests
     {
         var producer = await CreateProducer(ProducerSource);
         var consumer = await CreateConsumer("Producer.Payload<byte>", Emit(producer, false), """
+            [Orleans.GeneratedContextType<System.Collections.Generic.List<byte>>]
+            [Orleans.GeneratedContextType<byte[][]>]
+            public partial class DemoContext { }
             public static class RuntimeProof
             {
                 public static (int, int, bool, bool) Run()
