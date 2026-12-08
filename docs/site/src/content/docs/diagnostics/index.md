@@ -119,6 +119,30 @@ Analyzer help links use `https://aka.ms/orleans/diagnostics` with the diagnostic
 
 [Invalid Orleans identity](orleans0028.md) — Error. An alias, grain type, or grain interface type violates the identity syntax.
 
+## ORLEANS0031
+
+[Serializable type schema not recorded](orleans0031.md) — Warning. OrleansContracts.txt lacks the current serialization schema of a `[GenerateSerializer]` type.
+
+## ORLEANS0032
+
+[Serialized base type changed](orleans0032.md) — Warning. A serializable type's serialized base type differs from the recorded base type.
+
+## ORLEANS0033
+
+[Primary-constructor serialization layout changed](orleans0033.md) — Warning. A serializable type gains or loses its primary-constructor section.
+
+## ORLEANS0034
+
+[Serialized field type changed incompatibly](orleans0034.md) — Warning. A field ID now holds a type outside the recorded type's numeric family.
+
+## ORLEANS0035
+
+[Serialized field ID changed](orleans0035.md) — Warning. A serialized member moved to another field ID or section.
+
+## ORLEANS0036
+
+[Removed serializable type is not retired](orleans0036.md) — Warning. The manifest records an active serializable type which source no longer defines.
+
 ## ORLEANS0200
 
 [Access grain state in recorded effects or after the last durable operation](orleans0200.md) — Warning. Durable task code reads or changes grain state where a replay runs it again.

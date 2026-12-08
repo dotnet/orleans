@@ -13,6 +13,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Remove="VersionedModels\**\*.cs" />
     <PackageReference Include="CsCheck" />
     <PackageReference Include="xunit.v3.extensibility.core" />
     <PackageReference Include="Newtonsoft.Json" />
@@ -38,6 +39,8 @@
     <ProjectReference Include="$(SourceRoot)src\Orleans.Serialization.MessagePack\Orleans.Serialization.MessagePack.csproj" />
     <ProjectReference Include="$(SourceRoot)src\Serializers\Orleans.Serialization.Protobuf\Orleans.Serialization.Protobuf.csproj" />
     <ProjectReference Include="..\Misc\TestSerializerExternalModels\TestSerializerExternalModels.csproj" />
+    <ProjectReference Include="VersionedModels\ClassVersionModels\ClassVersionModels.csproj" />
+    <ProjectReference Include="VersionedModels\StructVersionModels\StructVersionModels.csproj" />
   </ItemGroup>
 
   <ItemGroup>

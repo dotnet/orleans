@@ -19,6 +19,10 @@ namespace Orleans.Analyzers
 
         public const string SerializableAttributeFullyQualifiedName = "System.SerializableAttribute";
         public const string NonSerializedAttributeFullyQualifiedName = "System.NonSerializedAttribute";
+        public const string SerializerTransparentAttributeFullyQualifiedName = "Orleans.SerializerTransparentAttribute";
+        public const string OrleansConstructorAttributeFullyQualifiedName = "Orleans.OrleansConstructorAttribute";
+        public const string ActivatorUtilitiesConstructorAttributeFullyQualifiedName = "Microsoft.Extensions.DependencyInjection.ActivatorUtilitiesConstructorAttribute";
+        public const string GenerateFieldIdsBuildProperty = "build_property.orleans_generatefieldids";
 
         public const string AliasAttributeSourceName = "global::Orleans.AliasAttribute";
         public const string IdAttributeSourceName = "global::Orleans.IdAttribute";

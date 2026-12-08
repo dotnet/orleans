@@ -637,5 +637,113 @@ namespace Orleans.Analyzers {
                 return ResourceManager.GetString("GrainClassDuplicateDeclarationDescription", resourceCulture);
             }
         }
+
+        internal static string SerializableTypeNotRecordedTitle {
+            get {
+                return ResourceManager.GetString("SerializableTypeNotRecordedTitle", resourceCulture);
+            }
+        }
+
+        internal static string SerializableTypeNotRecordedMessageFormat {
+            get {
+                return ResourceManager.GetString("SerializableTypeNotRecordedMessageFormat", resourceCulture);
+            }
+        }
+
+        internal static string SerializableTypeNotRecordedDescription {
+            get {
+                return ResourceManager.GetString("SerializableTypeNotRecordedDescription", resourceCulture);
+            }
+        }
+
+        internal static string SerializableBaseTypeChangedTitle {
+            get {
+                return ResourceManager.GetString("SerializableBaseTypeChangedTitle", resourceCulture);
+            }
+        }
+
+        internal static string SerializableBaseTypeChangedMessageFormat {
+            get {
+                return ResourceManager.GetString("SerializableBaseTypeChangedMessageFormat", resourceCulture);
+            }
+        }
+
+        internal static string SerializableBaseTypeChangedDescription {
+            get {
+                return ResourceManager.GetString("SerializableBaseTypeChangedDescription", resourceCulture);
+            }
+        }
+
+        internal static string SerializableLayoutChangedTitle {
+            get {
+                return ResourceManager.GetString("SerializableLayoutChangedTitle", resourceCulture);
+            }
+        }
+
+        internal static string SerializableLayoutChangedMessageFormat {
+            get {
+                return ResourceManager.GetString("SerializableLayoutChangedMessageFormat", resourceCulture);
+            }
+        }
+
+        internal static string SerializableLayoutChangedDescription {
+            get {
+                return ResourceManager.GetString("SerializableLayoutChangedDescription", resourceCulture);
+            }
+        }
+
+        internal static string SerializableFieldTypeChangedTitle {
+            get {
+                return ResourceManager.GetString("SerializableFieldTypeChangedTitle", resourceCulture);
+            }
+        }
+
+        internal static string SerializableFieldTypeChangedMessageFormat {
+            get {
+                return ResourceManager.GetString("SerializableFieldTypeChangedMessageFormat", resourceCulture);
+            }
+        }
+
+        internal static string SerializableFieldTypeChangedDescription {
+            get {
+                return ResourceManager.GetString("SerializableFieldTypeChangedDescription", resourceCulture);
+            }
+        }
+
+        internal static string SerializableFieldIdChangedTitle {
+            get {
+                return ResourceManager.GetString("SerializableFieldIdChangedTitle", resourceCulture);
+            }
+        }
+
+        internal static string SerializableFieldIdChangedMessageFormat {
+            get {
+                return ResourceManager.GetString("SerializableFieldIdChangedMessageFormat", resourceCulture);
+            }
+        }
+
+        internal static string SerializableFieldIdChangedDescription {
+            get {
+                return ResourceManager.GetString("SerializableFieldIdChangedDescription", resourceCulture);
+            }
+        }
+
+        internal static string SerializableTypeRemovedNotRetiredTitle {
+            get {
+                return ResourceManager.GetString("SerializableTypeRemovedNotRetiredTitle", resourceCulture);
+            }
+        }
+
+        internal static string SerializableTypeRemovedNotRetiredMessageFormat {
+            get {
+                return ResourceManager.GetString("SerializableTypeRemovedNotRetiredMessageFormat", resourceCulture);
+            }
+        }
+
+        internal static string SerializableTypeRemovedNotRetiredDescription {
+            get {
+                return ResourceManager.GetString("SerializableTypeRemovedNotRetiredDescription", resourceCulture);
+            }
+        }
     }
 }
