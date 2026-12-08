@@ -40,6 +40,7 @@ internal sealed partial class AzureTableJournalStorage : IJournalStorage
     // replacement snapshot does not immediately request another compaction.
     internal const string AppendRowCountPropertyName = "AppendRowCount";
     internal const string AppendLengthPropertyName = "AppendLength";
+    internal const string AppendCountPropertyName = "AppendCount";
 
     // The header row stores caller-owned metadata as a JSON object in this property so caller keys
     // can never collide with provider-owned header properties.
@@ -75,6 +76,19 @@ internal sealed partial class AzureTableJournalStorage : IJournalStorage
     public bool IsCompactionRequested
         => _headerProviderState.AppendRowCount >= _shared.Options.CompactionRowCountThreshold
             || _headerProviderState.AppendLength >= _shared.Options.CompactionSizeThreshold;
+
+    public JournalStorageStatistics GetStatistics()
+    {
+        if (!HeaderExists)
+        {
+            return default;
+        }
+
+        return new(
+            _headerProviderState.AppendCount
+                ?? throw new InvalidOperationException("Azure Table journal append-batch statistics are unavailable. Write a snapshot before enabling shared compaction thresholds."),
+            _headerProviderState.AppendLength);
+    }
 
     internal AzureTableJournalStorage(
         AzureTableJournalStorageShared shared,
@@ -261,6 +275,7 @@ internal sealed partial class AzureTableJournalStorage : IJournalStorage
                     Length = checked(expectedProviderState.Length + value.Length),
                     AppendRowCount = checked(expectedProviderState.AppendRowCount + entities.Count),
                     AppendLength = checked(expectedProviderState.AppendLength + value.Length),
+                    AppendCount = checked(expectedProviderState.AppendCount + 1),
                 };
 
                 // Guard the whole batch with the last observed header ETag so appends fail if the
@@ -534,7 +549,8 @@ internal sealed partial class AzureTableJournalStorage : IJournalStorage
                                 rowCount,
                                 value.Length,
                                 AppendRowCount: 0,
-                                AppendLength: 0));
+                                AppendLength: 0,
+                                AppendCount: 0));
                         break;
                     }
                     catch (RequestFailedException exception) when (IsHeaderMutationConflict(exception))
@@ -641,6 +657,7 @@ internal sealed partial class AzureTableJournalStorage : IJournalStorage
             [LengthPropertyName] = 0L,
             [AppendRowCountPropertyName] = 0L,
             [AppendLengthPropertyName] = 0L,
+            [AppendCountPropertyName] = 0L,
             [MetadataPropertyName] = SerializeCallerMetadata(callerMetadata),
         };
 
@@ -653,7 +670,8 @@ internal sealed partial class AzureTableJournalStorage : IJournalStorage
                 RowCount: 0,
                 Length: 0,
                 AppendRowCount: 0,
-                AppendLength: 0));
+                AppendLength: 0,
+                AppendCount: 0));
     }
 
     private async ValueTask<HeaderState?> TryLoadHeaderStateAsync(CancellationToken cancellationToken)
@@ -950,6 +968,7 @@ internal sealed partial class AzureTableJournalStorage : IJournalStorage
             [LengthPropertyName] = providerState.Length,
             [AppendRowCountPropertyName] = providerState.AppendRowCount,
             [AppendLengthPropertyName] = providerState.AppendLength,
+            [AppendCountPropertyName] = providerState.AppendCount,
         };
 
     private TableEntity CreateHeaderFlipPatch(string generation, long rowCount, long length)
@@ -962,6 +981,7 @@ internal sealed partial class AzureTableJournalStorage : IJournalStorage
             [LengthPropertyName] = length,
             [AppendRowCountPropertyName] = 0L,
             [AppendLengthPropertyName] = 0L,
+            [AppendCountPropertyName] = 0L,
         };
 
     private void SetHeader(ETag eTag, HeaderProviderState providerState)
@@ -1028,7 +1048,8 @@ internal sealed partial class AzureTableJournalStorage : IJournalStorage
         // Conservatively treat the current generation as uncompacted until the next replacement resets them.
         var appendRowCount = entity.GetInt64(AppendRowCountPropertyName) ?? rowCount.Value;
         var appendLength = entity.GetInt64(AppendLengthPropertyName) ?? length.Value;
-        if (appendRowCount < 0 || appendLength < 0)
+        var appendCount = entity.GetInt64(AppendCountPropertyName);
+        if (appendRowCount < 0 || appendLength < 0 || appendCount < 0)
         {
             throw new InvalidOperationException("Azure Table journal header count or length properties are invalid.");
         }
@@ -1041,7 +1062,8 @@ internal sealed partial class AzureTableJournalStorage : IJournalStorage
                 rowCount.Value,
                 length.Value,
                 appendRowCount,
-                appendLength),
+                appendLength,
+                appendCount),
             DeserializeCallerMetadata(entity.GetString(MetadataPropertyName)));
     }
 
@@ -1254,7 +1276,8 @@ internal sealed partial class AzureTableJournalStorage : IJournalStorage
         long RowCount,
         long Length,
         long AppendRowCount,
-        long AppendLength);
+        long AppendLength,
+        long? AppendCount);
 
     private readonly record struct HeaderState(
         ETag ETag,

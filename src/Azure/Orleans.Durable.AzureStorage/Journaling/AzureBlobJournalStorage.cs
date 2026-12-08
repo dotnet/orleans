@@ -41,6 +41,16 @@ internal sealed partial class AzureBlobJournalStorage : IJournalStorage
 
     public bool IsCompactionRequested => _walProviderState.CommittedBlockCount > _shared.Options.CompactionBlockCountThreshold;
 
+    public JournalStorageStatistics GetStatistics()
+    {
+        if (_walProviderState.CheckpointOffset > 0)
+        {
+            throw new InvalidOperationException("Azure Blob journal append-batch statistics are unavailable for a retained checkpoint prefix. Write a snapshot before enabling shared compaction thresholds.");
+        }
+
+        return new(_walProviderState.CommittedBlockCount, _walProviderState.ContentLength);
+    }
+
     internal AzureBlobJournalStorage(
         AzureBlobJournalStorageShared shared,
         JournalId journalId)

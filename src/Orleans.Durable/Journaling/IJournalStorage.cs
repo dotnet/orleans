@@ -168,6 +168,22 @@ public interface IJournalStorage
     /// Gets a value indicating whether compaction has been requested.
     /// </summary>
     bool IsCompactionRequested { get; }
+
+    /// <summary>
+    /// Gets this provider's current view of the retained append history.
+    /// </summary>
+    /// <remarks>
+    /// Successful appends advance the counters. Replacement and deletion reset them, and a successful read
+    /// restores them from storage. Metadata operations preserve them. Callers read or create the journal first.
+    /// Statistics are compaction hints; storage write preconditions independently fence concurrent changes.
+    /// Providers implement this method to support the shared compaction thresholds in <see cref="JournaledStateManagerOptions"/>.
+    /// Journals without append-batch statistics require a replacement snapshot before these thresholds are enabled.
+    /// </remarks>
+    /// <returns>The retained append-batch count and encoded append bytes.</returns>
+    /// <exception cref="NotSupportedException">The provider does not implement statistics.</exception>
+    /// <exception cref="InvalidOperationException">The journal requires a replacement snapshot to establish statistics.</exception>
+    JournalStorageStatistics GetStatistics()
+        => throw new NotSupportedException($"{nameof(IJournalStorage)} implementation does not support journal storage statistics.");
 }
 
 /// <summary>

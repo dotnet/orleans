@@ -230,6 +230,15 @@ public sealed class VolatileJournalStorage : IJournalStorage
 
     internal IReadOnlyList<byte[]> Segments => _store.Segments;
 
+    /// <inheritdoc/>
+    public JournalStorageStatistics GetStatistics()
+    {
+        lock (_store.SyncRoot)
+        {
+            return new(_store.AppendCount, _store.AppendedBytes);
+        }
+    }
+
     internal string? StoredJournalFormatKey
     {
         get

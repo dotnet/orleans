@@ -19,6 +19,14 @@ public sealed class AzureTableJournalStorageTests
     private static readonly JournalId TestJournalId = JournalId.FromGrainId(GrainId.Create("test-grain", "0"));
     private static readonly string TestPartitionKey = AzureTableJournalStorageOptions.GetDefaultPartitionKey(TestJournalId);
 
+    [Fact]
+    public Task Statistics_TrackSuccessfulBatchesAcrossRecoveryAndReset()
+    {
+        var store = new FakeTableStore();
+        return JournalStorageContractTests.StatisticsTrackSuccessfulBatchesAcrossRecoveryAndReset(
+            () => CreateStorage(store));
+    }
+
     [Theory]
     [InlineData("append")]
     [InlineData("replace")]
@@ -134,6 +142,7 @@ public sealed class AzureTableJournalStorageTests
         // One byte beyond a full row forces a second data row within the same transaction.
         var payload = CreatePayload(15 * 64 * 1024 + 1);
         await storage.AppendAsync(new ReadOnlySequence<byte>(payload), CancellationToken.None);
+        Assert.Equal(new JournalStorageStatistics(1, payload.Length), storage.GetStatistics());
 
         var transaction = Assert.Single(store.TransactionCalls);
         Assert.Equal(3, transaction.Count);
@@ -147,9 +156,11 @@ public sealed class AzureTableJournalStorageTests
         Assert.Single(tailChunk);
 
         var consumer = new CapturingJournalStorageConsumer();
-        await CreateStorage(store).ReadAsync(consumer, CancellationToken.None);
+        var recovered = CreateStorage(store);
+        await recovered.ReadAsync(consumer, CancellationToken.None);
 
         Assert.Equal(payload, consumer.Bytes.ToArray());
+        Assert.Equal(new JournalStorageStatistics(1, payload.Length), recovered.GetStatistics());
     }
 
     [Fact]

@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics.Metrics;
 using System.Runtime.ExceptionServices;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Diagnostics.Metrics.Testing;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Time.Testing;
@@ -28,6 +29,176 @@ namespace Orleans.Durable.Journaling.Tests;
 [TestCategory("BVT")]
 public partial class StateManagerTests : JournalingTestBase
 {
+    [Theory]
+    [InlineData(0L)]
+    [InlineData(long.MaxValue)]
+    public async Task StateManager_SharedCountPolicy_CompactsNextWriteAndResets(long byteThreshold)
+    {
+        ManagerOptions.CompactionAppendCountThreshold = 2;
+        ManagerOptions.CompactionSizeThreshold = byteThreshold;
+        using var metrics = new ServiceCollection().AddMetrics().BuildServiceProvider();
+        var meterFactory = metrics.GetRequiredService<IMeterFactory>();
+        var instruments = new JournalingInstruments(new OrleansInstruments(meterFactory));
+        using var compactions = new MetricCollector<long>(meterFactory, "Microsoft.Orleans", "orleans-journaling-compaction-triggers");
+        var storage = new VolatileJournalStorage(null, new()
+        {
+            MaxAppendsBeforeSnapshot = int.MaxValue,
+            MaxBytesBeforeSnapshot = long.MaxValue
+        });
+        var sut = CreateTestSystem(storage: storage, instruments: instruments);
+        var dictionary = new DurableDictionary<string, int>("dict", sut.Manager, CreateDictionaryCodec<string, int>());
+        await sut.Lifecycle.OnStart(TestContext.Current.CancellationToken);
+
+        // Several logical entries in one flush must count as one successful append batch.
+        dictionary.Add("a", 1);
+        dictionary.Add("b", 2);
+        dictionary.Add("c", 3);
+        await sut.Manager.WriteStateAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(1, storage.GetStatistics().AppendCount);
+        dictionary["a"] = 4;
+        await sut.Manager.WriteStateAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(2, storage.GetStatistics().AppendCount);
+        Assert.Equal(2, storage.Segments.Count);
+        Assert.False(storage.IsCompactionRequested);
+        Assert.Empty(compactions.GetMeasurementSnapshot());
+
+        dictionary["b"] = 5;
+        await sut.Manager.WriteStateAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(new JournalStorageStatistics(0, 0), storage.GetStatistics());
+        Assert.Single(storage.Segments);
+        var measurement = Assert.Single(compactions.GetMeasurementSnapshot());
+        Assert.Equal(1, measurement.Value);
+        Assert.Equal("policy_requested", measurement.Tags["reason"]);
+
+        dictionary["c"] = 6;
+        await sut.Manager.WriteStateAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(1, storage.GetStatistics().AppendCount);
+        Assert.Equal(2, storage.Segments.Count);
+        var recovered = CreateTestSystem(storage: storage);
+        var recoveredDictionary = new DurableDictionary<string, int>("dict", recovered.Manager, CreateDictionaryCodec<string, int>());
+        await recovered.Lifecycle.OnStart(TestContext.Current.CancellationToken);
+        Assert.Equal(4, recoveredDictionary["a"]);
+        Assert.Equal(5, recoveredDictionary["b"]);
+        Assert.Equal(6, recoveredDictionary["c"]);
+
+        await recovered.Manager.DeleteStateAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(new JournalStorageStatistics(0, 0), storage.GetStatistics());
+        recoveredDictionary.Add("new", 7);
+        await recovered.Manager.WriteStateAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(1, storage.GetStatistics().AppendCount);
+        Assert.Single(storage.Segments);
+    }
+
+    [Theory]
+    [InlineData(-1, 0L)]
+    [InlineData(0, 0L)]
+    [InlineData(1, 0L)]
+    [InlineData(0, long.MaxValue)]
+    public async Task StateManager_SharedBytePolicy_UsesRecoveredEncodedBytesAtBoundary(int thresholdDelta, long countThreshold)
+    {
+        var provider = new VolatileJournalStorageProvider(
+            Options.Create(ManagerOptions),
+            Options.Create(new VolatileJournalStorageOptions
+            {
+                MaxAppendsBeforeSnapshot = int.MaxValue,
+                MaxBytesBeforeSnapshot = long.MaxValue
+            }), null);
+        var journalId = new JournalId("shared-byte-policy");
+        var storage = provider.CreateStorage(journalId);
+        var initial = CreateTestSystem(storage: storage);
+        var value = new DurableValue<int>("value", initial.Manager, CreateValueCodec<int>());
+        await initial.Lifecycle.OnStart(TestContext.Current.CancellationToken);
+        value.Value = 42;
+        await initial.Manager.WriteStateAsync(TestContext.Current.CancellationToken);
+        var encodedBytes = storage.GetStatistics().AppendedBytes;
+        Assert.True(encodedBytes > 1);
+        ManagerOptions.CompactionSizeThreshold = encodedBytes + thresholdDelta;
+        ManagerOptions.CompactionAppendCountThreshold = countThreshold;
+
+        var freshStorage = provider.CreateStorage(journalId);
+        var recovered = CreateTestSystem(storage: freshStorage);
+        var recoveredValue = new DurableValue<int>("value", recovered.Manager, CreateValueCodec<int>());
+        await recovered.Lifecycle.OnStart(TestContext.Current.CancellationToken);
+        Assert.Equal(42, recoveredValue.Value);
+        Assert.Equal(new JournalStorageStatistics(1, encodedBytes), freshStorage.GetStatistics());
+        Assert.False(freshStorage.IsCompactionRequested);
+        recoveredValue.Value = 43;
+        await recovered.Manager.WriteStateAsync(TestContext.Current.CancellationToken);
+
+        if (thresholdDelta <= 0)
+        {
+            Assert.Equal(new JournalStorageStatistics(0, 0), freshStorage.GetStatistics());
+        }
+        else
+        {
+            Assert.Equal(2, freshStorage.GetStatistics().AppendCount);
+            Assert.True(freshStorage.GetStatistics().AppendedBytes > encodedBytes);
+        }
+
+        var verification = CreateTestSystem(storage: provider.CreateStorage(journalId));
+        var verifiedValue = new DurableValue<int>("value", verification.Manager, CreateValueCodec<int>());
+        await verification.Lifecycle.OnStart(TestContext.Current.CancellationToken);
+        Assert.Equal(43, verifiedValue.Value);
+    }
+
+    [Fact]
+    public async Task StateManager_DisabledSharedPolicy_DoesNotRequireCustomProviderStatistics()
+    {
+        IJournalStorage storage = new CapturingStorage();
+        Assert.Throws<NotSupportedException>(() => storage.GetStatistics());
+        var sut = CreateTestSystem(storage: storage);
+        var value = new DurableValue<int>("value", sut.Manager, CreateValueCodec<int>());
+        await sut.Lifecycle.OnStart(TestContext.Current.CancellationToken);
+        value.Value = 17;
+        await sut.Manager.WriteStateAsync(TestContext.Current.CancellationToken);
+        var capturing = Assert.IsType<CapturingStorage>(storage);
+        Assert.Single(capturing.Appends);
+        Assert.Empty(capturing.Replaces);
+
+        capturing.IsCompactionRequested = true;
+        value.Value = 18;
+        await sut.Manager.WriteStateAsync(TestContext.Current.CancellationToken);
+        Assert.Single(capturing.Replaces);
+        var recovered = CreateTestSystem(storage: storage);
+        var recoveredValue = new DurableValue<int>("value", recovered.Manager, CreateValueCodec<int>());
+        await recovered.Lifecycle.OnStart(TestContext.Current.CancellationToken);
+        Assert.Equal(18, recoveredValue.Value);
+    }
+
+    [Fact]
+    public async Task StateManager_ProviderRequest_CompactsBelowSharedThresholds()
+    {
+        ManagerOptions.CompactionAppendCountThreshold = long.MaxValue;
+        ManagerOptions.CompactionSizeThreshold = long.MaxValue;
+        var storage = new VolatileJournalStorage(null, new() { MaxAppendsBeforeSnapshot = 1 });
+        var sut = CreateTestSystem(storage: storage);
+        var value = new DurableValue<int>("value", sut.Manager, CreateValueCodec<int>());
+        await sut.Lifecycle.OnStart(TestContext.Current.CancellationToken);
+        value.Value = 1;
+        await sut.Manager.WriteStateAsync(TestContext.Current.CancellationToken);
+        Assert.True(storage.IsCompactionRequested);
+        Assert.Equal(1, storage.GetStatistics().AppendCount);
+        value.Value = 2;
+        await sut.Manager.WriteStateAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(new JournalStorageStatistics(0, 0), storage.GetStatistics());
+        Assert.Single(storage.Segments);
+        var recovered = CreateTestSystem(storage: storage);
+        var recoveredValue = new DurableValue<int>("value", recovered.Manager, CreateValueCodec<int>());
+        await recovered.Lifecycle.OnStart(TestContext.Current.CancellationToken);
+        Assert.Equal(2, recoveredValue.Value);
+    }
+
+    [Theory]
+    [InlineData(-1L, 0L, nameof(JournaledStateManagerOptions.CompactionAppendCountThreshold))]
+    [InlineData(0L, -1L, nameof(JournaledStateManagerOptions.CompactionSizeThreshold))]
+    public void StateManager_NegativeSharedThresholds_AreRejected(long count, long bytes, string optionName)
+    {
+        ManagerOptions.CompactionAppendCountThreshold = count;
+        ManagerOptions.CompactionSizeThreshold = bytes;
+        var exception = Assert.Throws<ArgumentOutOfRangeException>(() => CreateTestSystem());
+        Assert.Contains(optionName, exception.Message, StringComparison.Ordinal);
+    }
+
     /// <summary>
     /// Tests the registration and basic operation of multiple states.
     /// Verifies that different types of durable collections can be registered
@@ -347,6 +518,63 @@ public partial class StateManagerTests : JournalingTestBase
         instruments.OnStorageOperation(operation, TimeSpan.Zero, bytes: 1, succeeded: false);
 
         Assert.DoesNotContain(observedBytes, measurement => measurement.Operation == operation);
+    }
+
+    [Fact]
+    public async Task StateManager_SharedPolicy_QueriesStorageOnlyAfterPreviousAppendCommits()
+    {
+        ManagerOptions.CompactionAppendCountThreshold = 1;
+        using var metrics = new ServiceCollection().AddMetrics().BuildServiceProvider();
+        var meterFactory = metrics.GetRequiredService<IMeterFactory>();
+        var instruments = new JournalingInstruments(new OrleansInstruments(meterFactory));
+        using var requests = new MetricCollector<long>(meterFactory, "Microsoft.Orleans", "orleans-journaling-state-write-requests");
+        var inner = new VolatileJournalStorage(ManagerOptions.JournalFormatKey, new()
+        {
+            MaxAppendsBeforeSnapshot = int.MaxValue,
+            MaxBytesBeforeSnapshot = long.MaxValue
+        });
+        var gate = new BlockingAppendStorage();
+        var storage = new AppendOperationCheckingStorage(inner, gate);
+        var sut = CreateTestSystem(storage: storage, instruments: instruments);
+        var value = new DurableValue<int>("value", sut.Manager, CreateValueCodec<int>());
+        await sut.Lifecycle.OnStart(TestContext.Current.CancellationToken);
+        value.Value = 1;
+        var firstWrite = sut.Manager.WriteStateAsync(TestContext.Current.CancellationToken).AsTask();
+        await gate.FirstAppendStarted.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+
+        Task secondWrite;
+        try
+        {
+            value.Value = 2;
+            secondWrite = sut.Manager.WriteStateAsync(TestContext.Current.CancellationToken).AsTask();
+            Assert.False(secondWrite.IsCompleted);
+            Assert.Empty(inner.Segments);
+        }
+        finally
+        {
+            gate.AllowFirstAppend.TrySetResult();
+        }
+
+        await Task.WhenAll(firstWrite, secondWrite).WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+
+        // The second write sees the first append's committed count1, not its earlier count0.
+        Assert.Single(gate.Appends);
+        Assert.Single(inner.Segments);
+        Assert.Equal(new JournalStorageStatistics(0, 0), storage.GetStatistics());
+        var measurements = requests.GetMeasurementSnapshot();
+        Assert.Equal(2, measurements.Count);
+        Assert.All(measurements, measurement =>
+        {
+            Assert.Equal(1, measurement.Value);
+            Assert.Equal("ok", measurement.Tags["status"]);
+        });
+        Assert.Contains(measurements, measurement => Equals(measurement.Tags["operation"], "append"));
+        Assert.Contains(measurements, measurement => Equals(measurement.Tags["operation"], "snapshot"));
+
+        var recovered = CreateTestSystem(storage: inner);
+        var recoveredValue = new DurableValue<int>("value", recovered.Manager, CreateValueCodec<int>());
+        await recovered.Lifecycle.OnStart(TestContext.Current.CancellationToken);
+        Assert.Equal(2, recoveredValue.Value);
     }
 
     [Fact]
@@ -2041,6 +2269,56 @@ public partial class StateManagerTests : JournalingTestBase
         }
 
         return null;
+    }
+
+    private sealed class AppendOperationCheckingStorage(IJournalStorage inner, BlockingAppendStorage gate) : IJournalStorage
+    {
+        private int _appendInProgress;
+
+        public JournalStorageStatistics GetStatistics()
+        {
+            ThrowIfAppendInProgress();
+            return inner.GetStatistics();
+        }
+
+        public bool IsCompactionRequested
+        {
+            get
+            {
+                ThrowIfAppendInProgress();
+                return inner.IsCompactionRequested;
+            }
+        }
+
+        public ValueTask ReadAsync(IJournalStorageConsumer consumer, CancellationToken cancellationToken)
+            => inner.ReadAsync(consumer, cancellationToken);
+
+        public ValueTask ReplaceAsync(ReadOnlySequence<byte> value, CancellationToken cancellationToken)
+            => inner.ReplaceAsync(value, cancellationToken);
+
+        public async ValueTask AppendAsync(ReadOnlySequence<byte> value, CancellationToken cancellationToken)
+        {
+            Volatile.Write(ref _appendInProgress, 1);
+            try
+            {
+                await gate.AppendAsync(value, cancellationToken);
+                await inner.AppendAsync(value, cancellationToken);
+            }
+            finally
+            {
+                Volatile.Write(ref _appendInProgress, 0);
+            }
+        }
+
+        public ValueTask DeleteAsync(CancellationToken cancellationToken) => inner.DeleteAsync(cancellationToken);
+
+        private void ThrowIfAppendInProgress()
+        {
+            if (Volatile.Read(ref _appendInProgress) != 0)
+            {
+                throw new InvalidOperationException("Storage policy queried before the pending append completed.");
+            }
+        }
     }
 
     private sealed class BlockingAppendStorage : IJournalStorage

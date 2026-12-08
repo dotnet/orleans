@@ -18,6 +18,15 @@ namespace Orleans.Durable.Journaling.Tests;
 [TestCategory("BVT")]
 public sealed class AzureBlobJournalStorageTests
 {
+    [Fact]
+    public Task Statistics_TrackSuccessfulBatchesAcrossRecoveryAndReset()
+    {
+        var store = new FakeAppendBlobStore();
+        var checkpoints = new FakeBlockBlobStore();
+        return JournalStorageContractTests.StatisticsTrackSuccessfulBatchesAcrossRecoveryAndReset(
+            () => CreateStorage(store, checkpoints));
+    }
+
     private static readonly JournalId TestJournalId = JournalId.FromGrainId(GrainId.Create("test-grain", "0"));
 
     [Theory]
@@ -479,6 +488,8 @@ public sealed class AzureBlobJournalStorageTests
 
         Assert.Equal("json-lines", consumer.JournalFormatKey);
         Assert.Equal([1, 2, 3, 4], consumer.Bytes.ToArray());
+        var exception = Assert.Throws<InvalidOperationException>(() => storage.GetStatistics());
+        Assert.Contains("snapshot", exception.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(["blob/wal"], appendBlobs.DownloadCalls.Select(static call => call.Name));
         Assert.Single(checkpoints.DownloadCalls);
         Assert.Equal(default(ETag), checkpoints.DownloadCalls.Single().IfMatch);
@@ -815,7 +826,9 @@ public sealed class AzureBlobJournalStorageTests
 
         await Assert.ThrowsAsync<RequestFailedException>(
             () => storage.AppendAsync(new ReadOnlySequence<byte>([2]), CancellationToken.None).AsTask());
+        Assert.Equal(new JournalStorageStatistics(1, 1), storage.GetStatistics());
         await storage.AppendAsync(new ReadOnlySequence<byte>([3]), CancellationToken.None);
+        Assert.Equal(new JournalStorageStatistics(2, 2), storage.GetStatistics());
 
         Assert.Equal(new ETag("\"append-1\""), appendBlobs.AppendCalls[1].IfMatch);
         Assert.Equal(new ETag("\"append-1\""), appendBlobs.AppendCalls[2].IfMatch);

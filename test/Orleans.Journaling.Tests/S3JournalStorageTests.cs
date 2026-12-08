@@ -48,6 +48,24 @@ public sealed class S3JournalStorageTests : IAsyncLifetime
     [TestCategory("BVT")]
     public sealed class S3JournalStorageProviderTests
     {
+        [Theory]
+        [InlineData(0, 5, nameof(S3JournalStorageOptions.CompactionPartCountThreshold))]
+        [InlineData(-1, 5, nameof(S3JournalStorageOptions.CompactionPartCountThreshold))]
+        [InlineData(3, 0, nameof(S3JournalStorageOptions.CompactionRequiredPartCountThreshold))]
+        [InlineData(3, 2, nameof(S3JournalStorageOptions.CompactionRequiredPartCountThreshold))]
+        [InlineData(3, 3, nameof(S3JournalStorageOptions.CompactionRequiredPartCountThreshold))]
+        [InlineData(3, 10_001, nameof(S3JournalStorageOptions.CompactionRequiredPartCountThreshold))]
+        public void Constructor_InvalidCompactionPartThresholds_Throw(int requested, int required, string optionName)
+        {
+            var options = CreateOptions();
+            options.CompactionPartCountThreshold = requested;
+            options.CompactionRequiredPartCountThreshold = required;
+
+            var exception = Assert.Throws<ArgumentOutOfRangeException>(() => CreateProvider(options));
+
+            Assert.Contains(optionName, exception.Message, StringComparison.Ordinal);
+        }
+
         [Fact]
         public async Task CloseAsync_DisposesProviderOwnedClient()
         {
@@ -723,6 +741,113 @@ public sealed class S3JournalStorageTests : IAsyncLifetime
     public sealed class S3JournalStorageRequestTests
     {
         [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public Task Statistics_TrackSuccessfulBatchesAcrossRecoveryAndReset(bool expressAppend)
+        {
+            var client = CreateInMemoryClient();
+            return JournalStorageContractTests.StatisticsTrackSuccessfulBatchesAcrossRecoveryAndReset(
+                () => CreateStorage(client, new() { BucketName = BucketName, UseS3ExpressAppend = expressAppend }));
+        }
+
+        [Theory]
+        [InlineData("append")]
+        [InlineData("replace")]
+        [InlineData("delete")]
+        public Task Statistics_MetadataAndRejectedWritesPreserveSuccessfulCounters(string operation)
+        {
+            var client = CreateInMemoryClient();
+            return JournalStorageContractTests.MetadataPreservesStalePrecondition(
+                () => CreateStorage(client, new() { BucketName = BucketName, UseS3ExpressAppend = false }), operation);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task Statistics_RetainedWalPrefixAndCheckpointBytesAreExcluded(bool expressAppend)
+        {
+            var token = TestContext.Current.CancellationToken;
+            var client = CreateInMemoryClient();
+            var options = new S3JournalStorageOptions { BucketName = BucketName, UseS3ExpressAppend = expressAppend };
+            const string checkpointName = "checkpoints/retained";
+            using var checkpoint = new MemoryStream(new byte[1024], writable: false);
+            await client.PutObjectAsync(new PutObjectRequest
+            {
+                BucketName = BucketName, Key = checkpointName, InputStream = checkpoint
+            }, token);
+            using var retainedWal = new MemoryStream([9, 8, 3, 4], writable: false);
+            var request = new PutObjectRequest
+            {
+                BucketName = BucketName,
+                Key = S3JournalStorageOptions.GetWalObjectKeyForJournal(new("journals/test"), "journals/test"),
+                InputStream = retainedWal
+            };
+            request.Metadata.Add(S3JournalStorage.CheckpointMetadataKey, checkpointName);
+            request.Metadata.Add(S3JournalStorage.CheckpointOffsetMetadataKey, "2");
+            // The retained prefix predates this snapshot; the tail represents one append batch.
+            request.Metadata.Add(S3JournalStorage.AppendCountMetadataKey, "1");
+            await client.PutObjectAsync(request, token);
+            var storage = await CreateStorage(client, options).ReadForWriteAsync();
+            Assert.Equal(new JournalStorageStatistics(1, 2), storage.GetStatistics());
+
+            await storage.AppendAsync(new ReadOnlySequence<byte>([5, 6, 7]), token);
+            Assert.Equal(new JournalStorageStatistics(2, 5), storage.GetStatistics());
+            var recovered = CreateStorage(client, options);
+            var consumer = new CapturingJournalStorageConsumer();
+            await recovered.ReadAsync(consumer, token);
+            Assert.Equal(new JournalStorageStatistics(2, 5), recovered.GetStatistics());
+            Assert.Equal([.. new byte[1024], 3, 4, 5, 6, 7], consumer.Bytes.ToArray());
+            await recovered.ReplaceAsync(new ReadOnlySequence<byte>([10, 11]), token);
+            Assert.Equal(new JournalStorageStatistics(0, 0), recovered.GetStatistics());
+            await recovered.AppendAsync(new ReadOnlySequence<byte>([12]), token);
+            Assert.Equal(new JournalStorageStatistics(1, 1), (await CreateStorage(client, options).ReadForWriteAsync()).GetStatistics());
+        }
+
+        [Theory]
+        [InlineData(1, 2, 1)]
+        [InlineData(2, 4, 1)]
+        [InlineData(2, 4, 2)]
+        [InlineData(2, 4, 3)]
+        [InlineData(2, 4, 4)]
+        [InlineData(2, 4, 5)]
+        [InlineData(9_999, 10_000, 10_000)]
+        public async Task Compaction_ConfiguredPartThresholds_RequestAboveAndRejectAtRequired(int requested, int required, int parts)
+        {
+            var client = Substitute.For<IAmazonS3>();
+            client.GetObjectMetadataAsync(Arg.Any<GetObjectMetadataRequest>(), Arg.Any<CancellationToken>())
+                .Returns(_ => Task.FromResult(new GetObjectMetadataResponse { ETag = "etag", ContentLength = 1, PartsCount = parts }));
+            client.GetObjectAsync(Arg.Any<GetObjectRequest>(), Arg.Any<CancellationToken>())
+                .Returns(_ => Task.FromResult(new GetObjectResponse
+                {
+                    ETag = "etag",
+                    ContentLength = 1,
+                    ResponseStream = new MemoryStream([1], writable: false)
+                }));
+            client.PutObjectAsync(Arg.Any<PutObjectRequest>(), Arg.Any<CancellationToken>())
+                .Returns(_ => Task.FromResult(new PutObjectResponse { ETag = "appended" }));
+            var storage = CreateStorage(client, new()
+            {
+                BucketName = BucketName,
+                CompactionPartCountThreshold = requested,
+                CompactionRequiredPartCountThreshold = required
+            });
+            await storage.ReadForWriteAsync();
+            Assert.Equal(parts > requested, storage.IsCompactionRequested);
+            while (parts < required)
+            {
+                await storage.AppendAsync(new ReadOnlySequence<byte>([2]), TestContext.Current.CancellationToken);
+                parts++;
+                Assert.Equal(parts > requested, storage.IsCompactionRequested);
+            }
+
+            client.ClearReceivedCalls();
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => storage.AppendAsync(new ReadOnlySequence<byte>([3]), TestContext.Current.CancellationToken).AsTask());
+            Assert.Contains("compacted", exception.Message, StringComparison.Ordinal);
+            await client.DidNotReceive().PutObjectAsync(Arg.Any<PutObjectRequest>(), Arg.Any<CancellationToken>());
+        }
+
+        [Theory]
         [InlineData(false, false)]
         [InlineData(false, true)]
         [InlineData(true, false)]
@@ -1012,6 +1137,8 @@ public sealed class S3JournalStorageTests : IAsyncLifetime
             Assert.NotNull(partRequest);
             Assert.Equal(1, partRequest.PartNumber);
             Assert.Equal("etag-1", partRequest.EtagToMatch);
+            var exception = Assert.Throws<InvalidOperationException>(() => storage.GetStatistics());
+            Assert.Contains("snapshot", exception.Message, StringComparison.OrdinalIgnoreCase);
         }
 
         [Fact]
@@ -1927,6 +2054,110 @@ public sealed class S3JournalStorageTests : IAsyncLifetime
                 Assert.Null(deleteRequest.IfMatchSize);
                 Assert.Null(deleteRequest.IfMatchLastModifiedTime);
             }
+        }
+
+        // Model S3's physical part behavior: a rewrite collapses parts, an Express append retains
+        // object metadata and adds one part. Recovery must not mistake either for logical batches.
+        private static IAmazonS3 CreateInMemoryClient()
+        {
+            var objects = new Dictionary<string, (byte[] Bytes, Dictionary<string, string> Metadata, string ETag, int Parts)>();
+            var version = 0;
+            var client = Substitute.For<IAmazonS3>();
+            client.PutObjectAsync(Arg.Any<PutObjectRequest>(), Arg.Any<CancellationToken>())
+                .Returns(async call =>
+                {
+                    var request = call.Arg<PutObjectRequest>();
+                    var exists = objects.TryGetValue(request.Key, out var previous);
+                    if (request.IfNoneMatch == "*" && exists
+                        || request.IfMatch is { } expected && (!exists || expected != previous.ETag))
+                    {
+                        throw CreateS3Exception(HttpStatusCode.PreconditionFailed);
+                    }
+
+                    using var payload = new MemoryStream();
+                    await request.InputStream.CopyToAsync(payload, call.Arg<CancellationToken>());
+                    var bytes = payload.ToArray();
+                    var append = request.WriteOffsetBytes is > 0;
+                    if (append)
+                    {
+                        Assert.True(exists);
+                        Assert.Equal(previous.Bytes.Length, request.WriteOffsetBytes);
+                        bytes = [.. previous.Bytes, .. bytes];
+                    }
+
+                    var metadata = append
+                        ? previous.Metadata
+                        : request.Metadata.Keys.ToDictionary(key => key, key => request.Metadata[key]);
+                    var eTag = $"etag-{++version}";
+                    objects[request.Key] = (bytes, metadata, eTag, append ? previous.Parts + 1 : 1);
+                    return new PutObjectResponse { ETag = eTag };
+                });
+            client.GetObjectMetadataAsync(Arg.Any<GetObjectMetadataRequest>(), Arg.Any<CancellationToken>())
+                .Returns(call =>
+                {
+                    var request = call.Arg<GetObjectMetadataRequest>();
+                    if (!objects.TryGetValue(request.Key, out var stored))
+                    {
+                        throw CreateS3Exception(HttpStatusCode.NotFound);
+                    }
+
+                    if (request.EtagToMatch is { } expected && expected != stored.ETag)
+                    {
+                        throw CreateS3Exception(HttpStatusCode.PreconditionFailed);
+                    }
+
+                    var response = new GetObjectMetadataResponse
+                    {
+                        ETag = stored.ETag, ContentLength = stored.Bytes.Length, PartsCount = stored.Parts,
+                        LastModified = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc)
+                    };
+                    foreach (var (key, value) in stored.Metadata)
+                    {
+                        response.Metadata.Add(key, value);
+                    }
+
+                    return Task.FromResult(response);
+                });
+            client.GetObjectAsync(Arg.Any<GetObjectRequest>(), Arg.Any<CancellationToken>())
+                .Returns(call =>
+                {
+                    var request = call.Arg<GetObjectRequest>();
+                    if (!objects.TryGetValue(request.Key, out var stored))
+                    {
+                        throw CreateS3Exception(HttpStatusCode.NotFound);
+                    }
+
+                    if (request.EtagToMatch is { } expected && expected != stored.ETag)
+                    {
+                        throw CreateS3Exception(HttpStatusCode.PreconditionFailed);
+                    }
+
+                    var response = new GetObjectResponse
+                    {
+                        ETag = stored.ETag, ContentLength = stored.Bytes.Length, PartsCount = stored.Parts,
+                        ResponseStream = new MemoryStream(stored.Bytes, writable: false)
+                    };
+                    foreach (var (key, value) in stored.Metadata)
+                    {
+                        response.Metadata.Add(key, value);
+                    }
+
+                    return Task.FromResult(response);
+                });
+            client.DeleteObjectAsync(Arg.Any<DeleteObjectRequest>(), Arg.Any<CancellationToken>())
+                .Returns(call =>
+                {
+                    var request = call.Arg<DeleteObjectRequest>();
+                    if (request.IfMatch is { } expected
+                        && (!objects.TryGetValue(request.Key, out var stored) || expected != stored.ETag))
+                    {
+                        throw CreateS3Exception(HttpStatusCode.PreconditionFailed);
+                    }
+
+                    objects.Remove(request.Key);
+                    return Task.FromResult(new DeleteObjectResponse());
+                });
+            return client;
         }
 
         private static S3JournalStorage CreateStorage(IAmazonS3 client, S3JournalStorageOptions options)
