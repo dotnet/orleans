@@ -39,7 +39,7 @@ namespace Orleans.Streaming.EventHubs
         public string Partition { get; set; } = null!;
     }
 
-    internal partial class EventHubAdapterReceiver : IQueueAdapterReceiver, IQueueCache
+    internal partial class EventHubAdapterReceiver : IQueueAdapterReceiver, IQueueCache, IQueueCacheRegistrationPinning
     {
         public const int MaxMessagesPerRead = 1000;
         private static readonly TimeSpan ReceiveTimeout = TimeSpan.FromSeconds(5);
@@ -281,6 +281,26 @@ namespace Orleans.Streaming.EventHubs
                 QueueCacheCursorResultKind.NotSupported => QueueCacheCursorResult<IQueueCacheCursor>.NotSupported,
                 _ => throw new InvalidOperationException("The cursor result is not initialized."),
             };
+
+        bool IQueueCacheRegistrationPinning.SupportsRegistrationPinning
+            => this.SupportsRegistrationPinning;
+
+        internal bool SupportsRegistrationPinning
+            => this.cache is IQueueCacheRegistrationPinning { SupportsRegistrationPinning: true };
+
+        QueueCacheCursorResult<IDisposable> IQueueCacheRegistrationPinning.TryAcquireRegistrationPin(
+            StreamId streamId,
+            StreamSequenceToken token)
+            => this.TryAcquireRegistrationPin(streamId, token);
+
+        internal QueueCacheCursorResult<IDisposable> TryAcquireRegistrationPin(
+            StreamId streamId,
+            StreamSequenceToken token)
+        {
+            return this.cache is IQueueCacheRegistrationPinning { SupportsRegistrationPinning: true } pinningCache
+                ? pinningCache.TryAcquireRegistrationPin(streamId, token)
+                : QueueCacheCursorResult<IDisposable>.NotSupported;
+        }
 
         public bool IsUnderPressure()
         {

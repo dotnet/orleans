@@ -36,6 +36,7 @@ namespace Orleans.Streams
         private readonly IStreamFailureHandler streamFailureHandler;
         private readonly StreamInstruments? _streamInstruments;
         private readonly TimeProvider _timeProvider;
+        private readonly IInternalGrainFactory? _grainFactory;
         internal readonly QueueId QueueId;
 
         private int numMessages;
@@ -78,7 +79,8 @@ namespace Orleans.Streams
             IBackoffProvider queueReaderBackoffProvider,
             TimeProvider timeProvider,
             SystemTargetShared shared,
-            StreamInstruments? streamInstruments = null)
+            StreamInstruments? streamInstruments = null,
+            IInternalGrainFactory? grainFactory = null)
             : base(id, shared)
         {
             if (strProviderName == null) throw new ArgumentNullException(nameof(strProviderName), "PersistentStreamPullingAgent: strProviderName should not be null");
@@ -97,6 +99,7 @@ namespace Orleans.Streams
             this.queueReaderBackoffProvider = queueReaderBackoffProvider;
             _streamInstruments = streamInstruments;
             _timeProvider = timeProvider ?? TimeProvider.System;
+            _grainFactory = grainFactory;
             numMessages = 0;
 
             logger = shared.LoggerFactory.CreateLogger($"{this.GetType().Namespace}.{streamProviderName}");
@@ -358,37 +361,55 @@ namespace Orleans.Streams
 
             if (!streamDataCollection.TryGetConsumer(subscriptionId, out var data))
             {
-                var consumerReference = this.RuntimeClient.InternalGrainFactory
+                var consumerReference = (_grainFactory ?? this.RuntimeClient.InternalGrainFactory)
                     .GetGrain(streamConsumer)
                     .AsReference<IStreamConsumerExtension>();
                 data = streamDataCollection.AddConsumer(subscriptionId, streamId, consumerReference, filterData, _timeProvider.GetUtcNow().UtcDateTime);
                 StreamingEvents.EmitSubscriptionAdded(streamProviderName, streamId.StreamId, subscriptionId.Guid, streamConsumer, Silo);
             }
 
+            if (cacheToken is not null
+                && !data.IsRegistered
+                && (data.PendingStartToken is null || cacheToken.Older(data.PendingStartToken)))
+            {
+                data.PendingStartToken = cacheToken;
+            }
+
             data.PendingHandshakes++;
             var handshakeRequestId = ++data.HandshakeRequestId;
             data.HasUnresolvedHandshake = true;
-            var handshakeSucceeded = false;
-            try
+            var handshakeTask = RunHandshakeAsync();
+            if (!handshakeTask.IsCompleted)
             {
-                handshakeSucceeded = await DoHandshakeWithConsumer(data, cacheToken, handshakeRequestId);
-                if (handshakeSucceeded && handshakeRequestId == data.HandshakeRequestId)
-                {
-                    data.LastProcessedToken = GetInitialDeliveryProgress(data.LastToken, data.LastProcessedToken);
-                    data.PendingStartToken = null;
-                    data.IsRegistered = true;
-                    StreamingEvents.EmitSubscriptionAttached(streamProviderName, streamId.StreamId, subscriptionId.Guid, streamConsumer, Silo);
-                    if (data.State == StreamConsumerDataState.Inactive)
-                        RunConsumerCursor(data).Ignore(); // Start delivering events if not actively doing so
-                }
+                data.LatestHandshakeTask = handshakeTask;
             }
-            finally
+            await handshakeTask;
+
+            async Task RunHandshakeAsync()
             {
-                if (handshakeRequestId == data.HandshakeRequestId)
+                var handshakeSucceeded = false;
+                try
                 {
-                    data.HasUnresolvedHandshake = !handshakeSucceeded;
+                    handshakeSucceeded = await DoHandshakeWithConsumer(data, cacheToken, handshakeRequestId);
+                    if (handshakeSucceeded && handshakeRequestId == data.HandshakeRequestId)
+                    {
+                        data.LastProcessedToken = GetInitialDeliveryProgress(data.LastToken, data.LastProcessedToken);
+                        data.PendingStartToken = null;
+                        data.IsRegistered = true;
+                        StreamingEvents.EmitSubscriptionAttached(streamProviderName, streamId.StreamId, subscriptionId.Guid, streamConsumer, Silo);
+                        if (data.State == StreamConsumerDataState.Inactive)
+                            RunConsumerCursor(data).Ignore(); // Start delivering events if not actively doing so
+                    }
                 }
-                data.PendingHandshakes--;
+                finally
+                {
+                    if (handshakeRequestId == data.HandshakeRequestId)
+                    {
+                        data.HasUnresolvedHandshake = !handshakeSucceeded;
+                        data.LatestHandshakeTask = null;
+                    }
+                    data.PendingHandshakes--;
+                }
             }
         }
 
@@ -675,6 +696,22 @@ namespace Orleans.Streams
             return GetCacheCursorOrThrow(consumerData.StreamId, null);
         }
 
+        private IDisposable AcquireRegistrationPinOrThrow(StreamId streamId, StreamSequenceToken token)
+        {
+            if (queueCache is IQueueCacheRegistrationPinning { SupportsRegistrationPinning: true } pinningCache)
+            {
+                var result = pinningCache.TryAcquireRegistrationPin(streamId, token);
+                return result.Kind switch
+                {
+                    QueueCacheCursorResultKind.Success => result.Cursor!,
+                    QueueCacheCursorResultKind.CacheMiss => throw result.CacheMiss!.Value.ToException(),
+                    _ => throw new InvalidOperationException($"Unexpected cursor result: {result.Kind}."),
+                };
+            }
+
+            return GetCacheCursorOrThrow(streamId, token);
+        }
+
         private IQueueCacheCursor GetCacheCursorOrThrow(StreamId streamId, StreamSequenceToken? token)
         {
             var result = queueCache!.TryGetCacheCursor(streamId, token);
@@ -802,7 +839,7 @@ namespace Orleans.Streams
                 LogDebugRemovedConsumer(subscriptionId, streamId);
             }
 
-            if (streamData.Count == 0)
+            if (streamData.Count == 0 && streamData.RegistrationTask is not { IsCompleted: false })
                 pubSubCache.Remove(streamId);
         }
 
@@ -890,8 +927,12 @@ namespace Orleans.Streams
                 return false;
             }
 
-            // Pause all queue reads so a cold stream's first batch stays pinned until registration completes.
-            if (pubSubCache.Values.Any(static stream => stream.RegistrationTask is { IsCompleted: false }))
+            // Pause queue reads during pending registrations when the cache does not provide
+            // eviction-protecting registration pins. Caches that support registration pinning
+            // keep the cold stream's first batch pinned and engage backpressure before eviction.
+            if (queueCache is not null
+                && queueCache is not IQueueCacheRegistrationPinning { SupportsRegistrationPinning: true }
+                && pubSubCache.Values.Any(static stream => stream.RegistrationTask is { IsCompleted: false }))
             {
                 return false;
             }
@@ -1094,14 +1135,12 @@ namespace Orleans.Streams
 
             var streamData = new StreamConsumerCollection(now);
 
-            // Create a fake cursor to point into a cache.
-            // That way we will not purge the event from the cache, until we talk to pub sub.
-            // This will help ensure the "casual consistency" between pre-existing subscripton (of a potentially new already subscribed consumer)
-            // and later production.
-            IQueueCacheCursor? pinCursor;
+            // Pin the cold stream's first cached batch until pubsub registration and initial
+            // subscriber handshakes complete, preventing cache eviction before subscriber cursors attach.
+            IDisposable? registrationPin;
             try
             {
-                pinCursor = queueCache is null ? null : GetCacheCursorOrThrow(streamId, firstToken);
+                registrationPin = queueCache is null ? null : AcquireRegistrationPinOrThrow(streamId, firstToken);
             }
             catch
             {
@@ -1137,7 +1176,7 @@ namespace Orleans.Streams
 
                     LogDebugGotBackSubscribers(subscribers.Count, streamId);
 
-                    // Await all initial subscriber handshakes before releasing the pin cursor so
+                    // Await all initial subscriber handshakes before releasing the registration pin so
                     // that the first batch cannot be purged from the cache before each subscriber
                     // has established its own cursor.
                     if (subscribers.Count > 0)
@@ -1164,7 +1203,7 @@ namespace Orleans.Streams
                     try
                     {
                         streamData.RegistrationTask = null;
-                        pinCursor?.Dispose();
+                        registrationPin?.Dispose();
                     }
                     finally
                     {
@@ -1209,6 +1248,17 @@ namespace Orleans.Streams
                 try
                 {
                     await AddSubscriber_Impl(item.SubscriptionId, item.Stream, item.Consumer, item.FilterData, firstToken);
+
+                    // If a concurrent AddSubscriber notification superseded the initial handshake,
+                    // keep the registration pin alive until the superseding handshake completes
+                    // and establishes the subscriber's cache cursor.
+                    while (!IsShutdown
+                        && streamData.TryGetConsumer(item.SubscriptionId, out var consumer)
+                        && !consumer.IsRegistered
+                        && consumer.LatestHandshakeTask is { IsCompleted: false } latestHandshake)
+                    {
+                        await latestHandshake;
+                    }
                 }
                 catch (Exception exception)
                 {
