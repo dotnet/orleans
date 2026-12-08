@@ -69,14 +69,14 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
         }
         else if (type.TypeKind == TypeKind.Class && !type.IsStatic && symbols.IsGrainImplementation(type))
         {
-            // Source interfaces own their diagnostics. A grain class also checks contracts supplied by another assembly.
+            // Source interfaces in this assembly own their diagnostics. A grain class also checks contracts from other assemblies.
             List<INamedTypeSymbol>? externalOrConstructedContracts = null;
             var interfaces = type.AllInterfaces;
             for (var i = 0; i < interfaces.Length; i++)
             {
                 var contract = interfaces[i];
                 if (symbols.IsGrainContract(contract)
-                    && (!IsInSource(contract) || !SymbolEqualityComparer.Default.Equals(contract, contract.OriginalDefinition)))
+                    && (!symbols.IsInCurrentAssembly(contract) || !SymbolEqualityComparer.Default.Equals(contract, contract.OriginalDefinition)))
                 {
                     (externalOrConstructedContracts ??= []).Add(contract);
                 }
@@ -89,20 +89,6 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
 
             AnalyzeState(context, type, symbols, serializers);
         }
-    }
-
-    private static bool IsInSource(ISymbol symbol)
-    {
-        var locations = symbol.Locations;
-        for (var i = 0; i < locations.Length; i++)
-        {
-            if (locations[i].IsInSource)
-            {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     private static void AnalyzeContracts(SymbolAnalysisContext context, IReadOnlyList<INamedTypeSymbol> contracts, INamedTypeSymbol owner,
@@ -138,7 +124,7 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
             }
 
             if (owner.TypeKind == TypeKind.Interface && !isRootContract
-                && symbols.IsGrainContract(declaringType) && IsInSource(declaringType)
+                && symbols.IsGrainContract(declaringType) && symbols.IsInCurrentAssembly(declaringType)
                 && SymbolEqualityComparer.Default.Equals(declaringType, declaringType.OriginalDefinition))
             {
                 return;
@@ -460,7 +446,7 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
         void Report(ITypeSymbol type, string reason)
         {
             reported = true;
-            resolvedLocation ??= locationSource.GetLocation(context.CancellationToken);
+            resolvedLocation ??= locationSource.GetLocation(context.Compilation, context.CancellationToken);
             context.ReportDiagnostic(Diagnostic.Create(rule, resolvedLocation,
                 type.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat),
                 owner.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat), reason));
@@ -479,34 +465,65 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
 
     private readonly struct LocationSource(INamedTypeSymbol owner, IMethodSymbol? method, ISymbol? member)
     {
-        public Location GetLocation(CancellationToken cancellationToken)
+        public Location GetLocation(Compilation compilation, CancellationToken cancellationToken)
         {
             if (method is not null)
             {
                 if (member is IParameterSymbol parameter)
                 {
-                    var parameterSyntax = parameter.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax(cancellationToken) as ParameterSyntax;
-                    if (parameterSyntax?.Type is { } parameterTypeSyntax)
+                    if (GetLocalSyntaxReference(parameter, compilation)?.GetSyntax(cancellationToken) is ParameterSyntax { Type: { } parameterTypeSyntax })
                     {
                         return parameterTypeSyntax.GetLocation();
                     }
                 }
-                else
+                else if (GetLocalSyntaxReference(method, compilation)?.GetSyntax(cancellationToken) is MethodDeclarationSyntax declaration)
                 {
-                    var declaration = method.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax(cancellationToken) as MethodDeclarationSyntax;
-                    if (declaration is not null)
-                    {
-                        return declaration.ReturnType.GetLocation();
-                    }
+                    return declaration.ReturnType.GetLocation();
                 }
 
                 var implementation = owner.TypeKind == TypeKind.Class ? owner.FindImplementationForInterfaceMember(method) : null;
-                return implementation?.Locations.FirstOrDefault(static location => location.IsInSource)
-                    ?? owner.Locations.First(static location => location.IsInSource);
+                return GetLocalLocation(implementation, compilation)
+                    ?? GetLocalLocation(owner, compilation)
+                    ?? Location.None;
             }
 
-            return member?.Locations.FirstOrDefault(static location => location.IsInSource)
-                ?? owner.Locations.First(static location => location.IsInSource);
+            return GetLocalLocation(member, compilation)
+                ?? GetLocalLocation(owner, compilation)
+                ?? Location.None;
+        }
+
+        private static SyntaxReference? GetLocalSyntaxReference(ISymbol symbol, Compilation compilation)
+        {
+            var references = symbol.DeclaringSyntaxReferences;
+            for (var i = 0; i < references.Length; i++)
+            {
+                if (compilation.ContainsSyntaxTree(references[i].SyntaxTree))
+                {
+                    return references[i];
+                }
+            }
+
+            return null;
+        }
+
+        private static Location? GetLocalLocation(ISymbol? symbol, Compilation compilation)
+        {
+            if (symbol is null)
+            {
+                return null;
+            }
+
+            var locations = symbol.Locations;
+            for (var i = 0; i < locations.Length; i++)
+            {
+                var location = locations[i];
+                if (location.IsInSource && location.SourceTree is { } tree && compilation.ContainsSyntaxTree(tree))
+                {
+                    return location;
+                }
+            }
+
+            return null;
         }
     }
 
@@ -594,6 +611,7 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
         public INamedTypeSymbol? StatefulGrain { get; }
         public INamedTypeSymbol? PersistentState { get; }
         public bool IsWellKnownEmptyGrainInterface(INamedTypeSymbol type) => _wellKnownEmptyGrainInterfaces.Contains(type);
+        public bool IsInCurrentAssembly(ISymbol symbol) => SymbolEqualityComparer.Default.Equals(symbol.ContainingAssembly, _assembly);
         public bool IsBaseGrainClass(INamedTypeSymbol type) => _grainClass is not null
             && SymbolEqualityComparer.Default.Equals(type, _grainClass);
         public bool IsVerifiedCleanRoot(ITypeSymbol root, ITypeSymbol? declaredType) => _verifiedCleanRoots.ContainsKey((root, declaredType));

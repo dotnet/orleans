@@ -1360,6 +1360,67 @@ public class GrainContractSerializationAnalyzerTests : DiagnosticAnalyzerTestBas
     }
 
     [Fact]
+    public async Task CompilationReference_NonGenericAndGenericContracts_ReportOnConsumerCompilation()
+    {
+        var referencedCompilation = (await CreateAnalyzerTestProject("""
+            using Orleans;
+            using System.Threading.Tasks;
+            public class ExternalMissing { }
+            public interface IExternal : IGrain { Task<ExternalMissing> Read(ExternalMissing request); }
+            public interface IExternalGeneric<T> : IGrain { Task<T> Echo(T request); }
+            public abstract class ExternalStatefulBase : Grain
+            {
+                protected Orleans.Runtime.IPersistentState<ExternalMissing> _state;
+            }
+            """).GetCompilationAsync(TestContext.Current.CancellationToken))!.WithAssemblyName("ExternalContracts");
+        Assert.Empty(referencedCompilation.GetDiagnostics(TestContext.Current.CancellationToken)
+            .Where(diagnostic => diagnostic.Severity == DiagnosticSeverity.Error));
+
+        var consumerCompilation = (await CreateAnalyzerTestProject("""
+            using Orleans;
+            using System.Threading.Tasks;
+            public class ConsumerMissing { }
+            public interface ILocalDerived : IExternal { }
+            public class NonGenericImplementation : Grain, IExternal
+            {
+                public Task<ExternalMissing> Read(ExternalMissing request) => null;
+            }
+            public class GenericImplementation : Grain, IExternalGeneric<ConsumerMissing>
+            {
+                public Task<ConsumerMissing> Echo(ConsumerMissing request) => null;
+            }
+            public class DerivedStatefulImplementation : ExternalStatefulBase { }
+            """).AddMetadataReference(referencedCompilation.ToMetadataReference()).GetCompilationAsync(TestContext.Current.CancellationToken))!;
+        Assert.Empty(consumerCompilation.GetDiagnostics(TestContext.Current.CancellationToken)
+            .Where(diagnostic => diagnostic.Severity == DiagnosticSeverity.Error));
+
+        var options = consumerCompilation.Options.WithSpecificDiagnosticOptions(new Dictionary<string, ReportDiagnostic>
+        {
+            [GrainContractSerializationAnalyzer.ContractRuleId] = ReportDiagnostic.Warn,
+            [GrainContractSerializationAnalyzer.StateRuleId] = ReportDiagnostic.Warn,
+        });
+        var diagnostics = await RunAnalyzerAsync(consumerCompilation.WithOptions(options),
+            new GrainContractSerializationAnalyzer(), TestContext.Current.CancellationToken);
+
+        Assert.All(diagnostics, diagnostic =>
+        {
+            Assert.True(diagnostic.Location.IsInSource);
+            Assert.True(consumerCompilation.ContainsSyntaxTree(diagnostic.Location.SourceTree));
+        });
+        Assert.Contains(diagnostics, diagnostic =>
+            diagnostic.Id == GrainContractSerializationAnalyzer.ContractRuleId
+            && diagnostic.GetMessage().Contains("'ExternalMissing'", StringComparison.Ordinal));
+        Assert.Contains(diagnostics, diagnostic =>
+            diagnostic.Id == GrainContractSerializationAnalyzer.ContractRuleId
+            && diagnostic.GetMessage().Contains("'ConsumerMissing'", StringComparison.Ordinal));
+        Assert.Contains(diagnostics, diagnostic =>
+            diagnostic.Id == GrainContractSerializationAnalyzer.StateRuleId
+            && diagnostic.GetMessage().Contains("'ExternalMissing'", StringComparison.Ordinal));
+        // 2 on ILocalDerived + 2 on NonGenericImplementation + 2 on GenericImplementation + 1 state on DerivedStatefulImplementation
+        Assert.Equal(7, diagnostics.Length);
+    }
+
+    [Fact]
     public async Task ReferencedModelsAndCodecs_AreRecognized()
     {
         var reference = await CompileReference("""
