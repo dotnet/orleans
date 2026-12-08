@@ -555,9 +555,17 @@ internal sealed partial class ActivationRepartitioner : SystemTarget, IActivatio
                 {
                     if (localActivation is ActivationData activation)
                     {
-                        if (activation.TryStartMigration(migrationRequestContext))
+                        var migrationTask = activation.TryMigrateAsync(migrationRequestContext);
+                        if (migrationTask.IsCompletedSuccessfully)
                         {
-                            deactivationTasks.Add(activation.Deactivated);
+                            if (migrationTask.Result)
+                            {
+                                deactivationTasks.Add(activation.Deactivated);
+                            }
+                        }
+                        else
+                        {
+                            deactivationTasks.Add(WaitForMigrationAsync(activation, migrationTask));
                         }
                     }
                     else
@@ -568,6 +576,14 @@ internal sealed partial class ActivationRepartitioner : SystemTarget, IActivatio
             }
 
             await Task.WhenAll(deactivationTasks);
+
+            static async Task WaitForMigrationAsync(ActivationData activation, ValueTask<bool> migrationTask)
+            {
+                if (await migrationTask)
+                {
+                    await activation.Deactivated;
+                }
+            }
         }
         catch (Exception exception)
         {
