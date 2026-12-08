@@ -471,23 +471,24 @@ internal static class SymbolExtensions
     public static string GetNamespaceAndNesting(this ISymbol symbol)
     {
         var result = new StringBuilder();
-        Visit(symbol, result);
+        AppendNamespaceAndNesting(symbol, result, escapeIdentifiers: false);
         return result.ToString();
+    }
 
-        static void Visit(ISymbol symbol, StringBuilder res)
+    internal static void AppendNamespaceAndNesting(this ISymbol symbol, StringBuilder result, bool escapeIdentifiers = false)
+    {
+        if (symbol.ContainingSymbol is INamespaceOrTypeSymbol parent)
         {
-            switch (symbol.ContainingSymbol)
+            AppendNamespaceAndNesting(parent, result, escapeIdentifiers);
+
+            if (parent is not INamespaceSymbol { IsGlobalNamespace: true } && parent.Name.Length > 0)
             {
-                case INamespaceOrTypeSymbol parent:
-                    Visit(parent, res);
+                if (result.Length > 0)
+                {
+                    result.Append('.');
+                }
 
-                    if (res is { Length: > 0 })
-                    {
-                        res.Append('.');
-                    }
-
-                    res.Append(parent.Name);
-                    break;
+                result.Append(escapeIdentifiers ? parent.Name.EscapeIdentifier() : parent.Name);
             }
         }
     }

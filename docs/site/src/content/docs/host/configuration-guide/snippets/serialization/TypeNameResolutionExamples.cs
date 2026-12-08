@@ -7,6 +7,16 @@ namespace Orleans.Docs.Snippets.Serialization;
 
 public static class SerializationConfigurationExamples
 {
+    public static void ConfigureProtobuf(ISiloBuilder siloBuilder)
+    {
+        // <configure_protobuf>
+        siloBuilder.Services.AddSerializer(serializerBuilder =>
+        {
+            serializerBuilder.AddProtobufSerializer();
+        });
+        // </configure_protobuf>
+    }
+
     public static void ConfigureNewtonsoftJson(ISiloBuilder siloBuilder)
     {
         // <configure_newtonsoft_json>

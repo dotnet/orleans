@@ -22,7 +22,7 @@ namespace OrleansCodeGen.TestProject
         public override int GetArgumentCount() => 1;
         public override string GetMethodName() => "LongRunningMethod";
         public override string GetInterfaceName() => "TestProject.IResponseTimeoutGrain";
-        public override string GetActivityName() => "IResponseTimeoutGrain/LongRunningMethod";
+        public override string GetActivityName() => "TestProject.IResponseTimeoutGrain/LongRunningMethod";
         public override global::System.Type GetInterfaceType() => typeof(global::TestProject.IResponseTimeoutGrain);
         public override global::System.Reflection.MethodInfo GetMethod() => MethodBackingField;
         public override void SetTarget(global::Orleans.Serialization.Invocation.ITargetHolder holder) => _target = (global::TestProject.IResponseTimeoutGrain)holder.GetTarget();

@@ -8,28 +8,21 @@ uid: orleans-serialization-configuration
 
 # Serialization configuration in Orleans
 
-Serialization configuration in Orleans is a crucial part of the overall system design. While Orleans provides reasonable defaults, you can configure serialization to suit your app's needs. For sending data between hosts, <xref:Orleans.Serialization?displayProperty=fullName> supports delegating to other serializers, such as [Newtonsoft.Json](https://www.nuget.org/packages/Newtonsoft.Json) and [System.Text.Json](https://www.nuget.org/packages/System.Text.Json). You can add support for other serializers by following the pattern set by those implementations. For grain storage, it's best to use <xref:Orleans.Storage.IGrainStorageSerializer> to configure a custom serializer.
+Orleans provides serialization defaults and configuration APIs for selecting external serializers and authorizing type-name resolution. For grain storage, use <xref:Orleans.Storage.IGrainStorageSerializer> to configure a custom serializer.
 
-## Configure Orleans to use `Newtonsoft.Json`
+## Configure external serializers
 
-To configure Orleans to serialize certain types using `Newtonsoft.Json`, first reference the [Microsoft.Orleans.Serialization.NewtonsoftJson](https://nuget.org/packages/Microsoft.Orleans.Serialization.NewtonsoftJson) NuGet package. Then, configure the serializer, specifying which types it will be responsible for. In the following example, we specify that the `Newtonsoft.Json` serializer is responsible for all types in the `Example.Namespace` namespace.
+Configure each integration using its dedicated guide:
 
-:::code language="csharp" source="snippets/serialization/TypeNameResolutionExamples.cs" id="configure_newtonsoft_json":::
+<a id="configure-orleans-to-use-newtonsoftjson"></a>
+<a id="configure-orleans-to-use-systemtextjson"></a>
 
-In the preceding example, the call to <xref:Orleans.Serialization.SerializationHostingExtensions.AddNewtonsoftJsonSerializer*> adds support for serializing and deserializing values using `Newtonsoft.Json.JsonSerializer`. You must perform similar configuration on all clients that need to handle those types.
+- [MessagePack serialization](serialization-messagepack.md)
+- [Protocol Buffers serialization](serialization-protobuf.md)
+- [System.Text.Json serialization](serialization-system-text-json.md)
+- [Newtonsoft.Json serialization](serialization-newtonsoft-json.md)
 
-For types marked with <xref:Orleans.GenerateSerializerAttribute>, Orleans prefers the generated serializer over the `Newtonsoft.Json` serializer.
-
-## Configure Orleans to use `System.Text.Json`
-
-Alternatively, to configure Orleans to use `System.Text.Json` to serialize your types, reference the [Microsoft.Orleans.Serialization.SystemTextJson](https://nuget.org/packages/Microsoft.Orleans.Serialization.SystemTextJson) NuGet package. Then, configure the serializer, specifying which types it will be responsible for. In the following example, we specify that the `System.Text.Json` serializer is responsible for all types in the `Example.Namespace` namespace.
-
-- Install the [Microsoft.Orleans.Serialization.SystemTextJson](https://nuget.org/packages/Microsoft.Orleans.Serialization.SystemTextJson) NuGet package.
-- Configure the serializer using the <xref:Orleans.Serialization.SerializationHostingExtensions.AddJsonSerializer*> method.
-
-Consider the following example when interacting with the <xref:Orleans.Hosting.ISiloBuilder>:
-
-:::code language="csharp" source="snippets/serialization/TypeNameResolutionExamples.cs" id="configure_system_text_json":::
+Apply matching serializer registrations and options on every silo and client that exchanges those types. For a custom integration, see [Customize serialization](serialization-customization.md).
 
 ## Authorize type-name resolution
 

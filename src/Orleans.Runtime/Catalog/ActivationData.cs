@@ -18,6 +18,7 @@ using Orleans.Runtime.Scheduler;
 using Orleans.Serialization.Invocation;
 using Orleans.Serialization.Session;
 using Orleans.Serialization.TypeSystem;
+using Orleans.Versions.Compatibility;
 
 namespace Orleans.Runtime;
 
@@ -409,6 +410,13 @@ internal sealed partial class ActivationData :
         return result;
     }
 
+    // GrainCanInterleave is an internal runtime component attached only via activation extras ([MayInterleave])
+    // or GrainTypeSharedContext ([Reentrant]), so checking those directly avoids DI lookups on every miss.
+    private GrainCanInterleave? GetGrainCanInterleave() =>
+        _extras is { } extras && extras.TryGetValue(typeof(GrainCanInterleave), out var component)
+            ? (GrainCanInterleave)component
+            : _shared.GetComponent<GrainCanInterleave>();
+
     public void SetComponent<TComponent>(TComponent? instance) where TComponent : class => SetComponent(typeof(TComponent), instance);
 
     public void SetComponent(Type componentType, object? instance)
@@ -538,6 +546,7 @@ internal sealed partial class ActivationData :
     public void DelayDeactivation(TimeSpan timespan)
     {
         var rescheduleCollection = false;
+        DateTime? shortenedKeepAliveUntil = null;
         lock (_lock)
         {
             if (timespan == TimeSpan.MaxValue || timespan == Timeout.InfiniteTimeSpan)
@@ -555,13 +564,24 @@ internal sealed partial class ActivationData :
             }
             else
             {
-                KeepAliveUntil = GrainRuntime.TimeProvider.GetUtcNow().UtcDateTime + timespan;
+                var keepAliveUntil = GrainRuntime.TimeProvider.GetUtcNow().UtcDateTime + timespan;
+                if (keepAliveUntil < KeepAliveUntil)
+                {
+                    shortenedKeepAliveUntil = keepAliveUntil;
+                }
+
+                KeepAliveUntil = keepAliveUntil;
             }
         }
 
         if (rescheduleCollection)
         {
             _shared.InternalRuntime.ActivationCollector.TryRescheduleCollection(this);
+        }
+        else if (shortenedKeepAliveUntil is { } deadline)
+        {
+            // A collection pass may already have scheduled this activation at the previous deadline.
+            _shared.InternalRuntime.ActivationCollector.AdvanceCollection(this, deadline);
         }
     }
 
@@ -1160,6 +1180,9 @@ internal sealed partial class ActivationData :
             // queue further requests on this activation.
             List<Message>? unprocessableRequests = null;
             var i = 0;
+            GrainInterfaceType cachedInterfaceType = default;
+            ICompatibilityDirector? cachedCompatibilityDirector = null;
+            ushort cachedLocalVersion = 0;
 
             do
             {
@@ -1184,52 +1207,55 @@ internal sealed partial class ActivationData :
 
                     try
                     {
-                        if (!MayInvokeRequest(message))
+                        var canInterleave = GetGrainCanInterleave();
+
+                        // If this grain has an interleaving predicate ([Reentrant] or [MayInterleave]),
+                        // MayInvokeRequest may read message.BodyObject, which lazily decodes the request body.
+                        // Check compatibility from headers first so a request for a newer interface version is
+                        // not decoded on this silo.
+                        if (canInterleave is not null && !IsCompatibleInterfaceVersion(message, out var currentVersion))
+                        {
+                            if (i > 0 || _runningRequests.Count > 0 || _exclusiveSectionOpen)
+                            {
+                                // Requests queued ahead of this one have not started yet. Deactivating now would forward
+                                // them to a new activation, so wait until they start to preserve their order.
+                                // Running requests and open exclusive sections must also finish first: a deactivating
+                                // activation stops dispatching interleaved requests, including cancellation of this one.
+                                // An incompatible body cannot be inspected by the interleaving predicate, so do not infer
+                                // that this request is blocked by a stuck running request.
+                                ++i;
+                                continue;
+                            }
+
+                            DeactivateForIncompatibleRequest(message, currentVersion);
+                            return;
+                        }
+
+                        if (!MayInvokeRequest(message, canInterleave))
                         {
                             // The activation is not able to process this message right now, so try the next message.
                             ++i;
-
-                            if (_blockingRequest != null)
-                            {
-                                var currentRequestActiveTime = _busyDuration.Elapsed;
-                                if (currentRequestActiveTime > _shared.MaxRequestProcessingTime && !IsStuckProcessingMessage)
-                                {
-                                    DeactivateStuckActivation();
-                                }
-                                else if (currentRequestActiveTime > _shared.MaxWarningRequestProcessingTime)
-                                {
-                                    // Consider: Handle long request detection for reentrant activations -- this logic only works for non-reentrant activations
-                                    LogWarningDispatcher_ExtendedMessageProcessing(
-                                        _shared.Logger,
-                                        currentRequestActiveTime,
-                                        new(this),
-                                        _blockingRequest,
-                                        message);
-                                }
-                            }
-
+                            CheckForStuckBlockingRequest(message);
                             continue;
                         }
 
-                        // If the current message is incompatible, deactivate this activation and eventually forward the message to a new incarnation.
-                        if (message.InterfaceVersion > 0)
+                        // Without an interleaving predicate, MayInvokeRequest reads headers only and populates
+                        // _blockingRequest when blocked. Now that this request is otherwise eligible to run, check
+                        // compatibility from headers before dequeueing and decoding its body.
+                        if (canInterleave is null && !IsCompatibleInterfaceVersion(message, out currentVersion))
                         {
-                            var compatibilityDirector = _shared.InternalRuntime.CompatibilityDirectorManager.GetDirector(message.InterfaceType);
-                            var currentVersion = _shared.InternalRuntime.GrainVersionManifest.GetLocalVersion(message.InterfaceType);
-                            if (!compatibilityDirector.IsCompatible(message.InterfaceVersion, currentVersion))
+                            if (i > 0 || _runningRequests.Count > 0 || _exclusiveSectionOpen)
                             {
-                                // Add this activation to cache invalidation headers.
-                                message.AddToCacheInvalidationHeader(Address, validAddress: null);
-
-                                var reason = new DeactivationReason(
-                                    DeactivationReasonCode.IncompatibleRequest,
-                                    $"Received incompatible request for interface {message.InterfaceType} version {message.InterfaceVersion}. This activation supports interface version {currentVersion}.");
-
-                                var activityContext = message.RequestContextData.TryGetActivityContext();
-
-                                Deactivate(reason, activityContext, cancellationToken: default);
-                                return;
+                                // Requests queued ahead of this one have not started yet, or running work / an exclusive
+                                // section must finish first so interleaved requests (including cancellation) can still be
+                                // dispatched. Because MayInvokeRequest returned true, this incompatible request is not
+                                // blocked by a running request, so do not trigger stuck-activation detection.
+                                ++i;
+                                continue;
                             }
+
+                            DeactivateForIncompatibleRequest(message, currentVersion);
+                            return;
                         }
                     }
                     catch (Exception exception)
@@ -1253,6 +1279,7 @@ internal sealed partial class ActivationData :
                 }
 
                 // Start invoking the message outside of the lock
+                cachedCompatibilityDirector = null;
                 InvokeIncomingRequest(message);
             }
             while (true);
@@ -1260,6 +1287,63 @@ internal sealed partial class ActivationData :
             if (unprocessableRequests is not null)
             {
                 RejectOrForwardRequests(unprocessableRequests);
+            }
+
+            bool IsCompatibleInterfaceVersion(Message msg, out ushort currentVersion)
+            {
+                if (msg.InterfaceVersion == 0)
+                {
+                    currentVersion = 0;
+                    return true;
+                }
+
+                if (cachedCompatibilityDirector is null || cachedInterfaceType != msg.InterfaceType)
+                {
+                    cachedInterfaceType = msg.InterfaceType;
+                    cachedCompatibilityDirector = _shared.InternalRuntime.CompatibilityDirectorManager.GetDirector(msg.InterfaceType);
+                    cachedLocalVersion = _shared.InternalRuntime.GrainVersionManifest.GetLocalVersion(msg.InterfaceType);
+                }
+
+                currentVersion = cachedLocalVersion;
+                return cachedCompatibilityDirector.IsCompatible(msg.InterfaceVersion, currentVersion);
+            }
+
+            void DeactivateForIncompatibleRequest(Message incompatibleMessage, ushort currentVersion)
+            {
+                // Add this activation to cache invalidation headers.
+                incompatibleMessage.AddToCacheInvalidationHeader(Address, validAddress: null);
+
+                var reason = new DeactivationReason(
+                    DeactivationReasonCode.IncompatibleRequest,
+                    $"Received incompatible request for interface {incompatibleMessage.InterfaceType} version {incompatibleMessage.InterfaceVersion}. This activation supports interface version {currentVersion}.");
+
+                var activityContext = incompatibleMessage.RequestContextData.TryGetActivityContext();
+
+                Deactivate(reason, activityContext, cancellationToken: default);
+            }
+
+            void CheckForStuckBlockingRequest(Message waitingMessage)
+            {
+                if (_blockingRequest is null)
+                {
+                    return;
+                }
+
+                var currentRequestActiveTime = _busyDuration.Elapsed;
+                if (currentRequestActiveTime > _shared.MaxRequestProcessingTime && !IsStuckProcessingMessage)
+                {
+                    DeactivateStuckActivation();
+                }
+                else if (currentRequestActiveTime > _shared.MaxWarningRequestProcessingTime)
+                {
+                    // Consider: Handle long request detection for reentrant activations -- this logic only works for non-reentrant activations
+                    LogWarningDispatcher_ExtendedMessageProcessing(
+                        _shared.Logger,
+                        currentRequestActiveTime,
+                        new(this),
+                        _blockingRequest,
+                        waitingMessage);
+                }
             }
         }
 
@@ -1335,7 +1419,7 @@ internal sealed partial class ActivationData :
             GetDeactivationCompletionSource().TrySetResult(true);
         }
 
-        bool MayInvokeRequest(Message incoming)
+        bool MayInvokeRequest(Message incoming, GrainCanInterleave? canInterleave)
         {
             if (_exclusiveSectionOpen)
             {
@@ -1350,7 +1434,7 @@ internal sealed partial class ActivationData :
                 return reentrancyId != Guid.Empty && reentrancyId == _extras?.ExclusiveSectionReentrancyId;
             }
 
-            if (!IsCurrentlyExecuting)
+            if (_runningRequests.Count == 0)
             {
                 return true;
             }
@@ -1374,7 +1458,6 @@ internal sealed partial class ActivationData :
                 return true;
             }
 
-            var canInterleave = GetComponent<GrainCanInterleave>();
             bool? incomingMayInterleave = null;
             foreach (var runningRequest in _runningRequests)
             {
@@ -2026,7 +2109,7 @@ internal sealed partial class ActivationData :
         var metrics = CatalogInstruments.ActivationMetricTracker.Start(_shared.CatalogInstruments, IsUsingGrainDirectory, _shared.GrainTypeMetricName);
         var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         cts.CancelAfter(_shared.InternalRuntime.CollectionOptions.Value.ActivationTimeout);
-
+        ActivationTimeoutEvents.EmitScheduled(this, cancellationToken, cts, _shared.Logger);
         ScheduleOperation(new Command.Activate(requestContext, cts, metrics));
     }
 
@@ -2717,53 +2800,66 @@ internal sealed partial class ActivationData :
 
         bool TryCancelRequest()
         {
-            Message? message = null;
-            var wasWaiting = false;
+            Message? runningMessage = null;
+            Message? waitingMessage = null;
             lock (_lock)
             {
                 // Check the running requests.
                 foreach (var candidate in _runningRequests.Keys)
                 {
-                    if (candidate.Id == messageId && candidate.SendingGrain == senderGrainId)
+                    if (candidate.Direction == Message.Directions.Request
+                        && candidate.Id == messageId
+                        && candidate.SendingGrain == senderGrainId)
                     {
-                        message = candidate;
+                        runningMessage = candidate;
                         break;
                     }
                 }
 
-                if (message is null)
+                if (runningMessage is null)
                 {
                     // Check the waiting requests.
                     for (var i = 0; i < _waitingRequests.Count; i++)
                     {
                         var candidate = _waitingRequests[i].Message;
-                        if (candidate.Id == messageId && candidate.SendingGrain == senderGrainId)
+                        if (candidate.Direction == Message.Directions.Request
+                            && candidate.Id == messageId
+                            && candidate.SendingGrain == senderGrainId)
                         {
-                            message = candidate;
+                            waitingMessage = candidate;
                             _waitingRequests.RemoveAt(i);
-                            wasWaiting = true;
                             break;
                         }
                     }
                 }
             }
 
-            var didCancel = false;
-            if (message is not null && message.BodyObject is IInvokable request)
+            if (waitingMessage is not null)
             {
-                if (wasWaiting)
+                // A waiting request has not been invoked, so it is cancelled from its headers alone. Reading its body
+                // here would decode it, which fails for a request this silo cannot decode.
+                Debug.Assert(!waitingMessage.IsLocalOnly);
+                try
                 {
-                    // If the request was waiting, then we necessarily did manage to cancel it, so send the response now.
-                    _shared.InternalRuntime.RuntimeClient.SendResponse(message, Response.FromException(new OperationCanceledException()));
-                    didCancel = true;
+                    _shared.InternalRuntime.RuntimeClient.SendResponse(waitingMessage, Response.FromException(new OperationCanceledException()));
                 }
-                else
+                finally
                 {
-                    didCancel = TryCancelInvokable(request) || !request.IsCancellable;
+                    waitingMessage.Dispose();
+                    // Re-scan waiting requests in case removal shifted an entry during a synchronous re-entrant scan.
+                    _workSignal.Signal();
                 }
+
+                return true;
             }
 
-            return didCancel;
+            if (runningMessage?.BodyObject is IInvokable request)
+            {
+                // A running request was decoded before invocation.
+                return TryCancelInvokable(request) || !request.IsCancellable;
+            }
+
+            return false;
         }
 
         bool TryCancelInvokable(IInvokable request)

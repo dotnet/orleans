@@ -13,11 +13,17 @@ internal static class GeneratedFieldNames
     public static string Accessor(string prefix, IMemberDescription member)
         => member.IsPrimaryConstructorParameter ? $"{prefix}_{member.FieldId}_ctor" : $"{prefix}_{member.FieldId}";
 
-    public static string[] ForTypes(string prefix, IReadOnlyList<IMemberDescription> members)
+    public static string[] ForTypes(string prefix, IReadOnlyList<IMemberDescription> members, bool hotReloadSafe)
     {
         var result = new string[members.Count];
         for (var i = 0; i < members.Count; i++)
         {
+            if (!hotReloadSafe)
+            {
+                result[i] = $"{prefix}{i}";
+                continue;
+            }
+
             var member = members[i];
             var key = TryGetTypeKey(member.Type) ?? "Type";
             var identity = $"{member.TypeName.Length}:{member.TypeName}{member.AssemblyName.Length}:{member.AssemblyName}";

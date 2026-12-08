@@ -145,6 +145,9 @@ internal class InvokableGenerator(ProxyGenerationContext generationContext)
             .OrderBy(static p => p.ParameterOrdinal)
             .Select(static p => p.FieldName));
 
+        var methodName = methodSymbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+        var interfaceName = methodSymbol.ContainingType.ToDisplayName(substitutions, includeGlobalSpecifier: false);
+
         return new InvokableEmissionPlan(
             generatedClassName,
             isPublic,
@@ -156,9 +159,11 @@ internal class InvokableGenerator(ProxyGenerationContext generationContext)
             method.ResponseTimeoutTicks is { } ticks ? CodeText.Literal(ticks) : null,
             LibraryTypes.EmissionTypes.TimeSpan,
             methodSymbol.Parameters.Length,
-            CodeText.StringLiteral(methodSymbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)),
-            CodeText.StringLiteral(methodSymbol.ContainingType.ToDisplayName(substitutions, includeGlobalSpecifier: false)),
-            CodeText.StringLiteral(GetActivityName(method)),
+            CodeText.StringLiteral(methodName),
+            CodeText.StringLiteral(interfaceName),
+            // Both the OpenTelemetry RPC span name and rpc.method: the fully-qualified "{interface}/{method}".
+            // See: https://opentelemetry.io/docs/specs/semconv/rpc/rpc-spans/
+            CodeText.StringLiteral($"{interfaceName}/{methodName}"),
             LibraryTypes.EmissionTypes.SystemType,
             containingType,
             LibraryTypes.EmissionTypes.MethodInfo,
@@ -215,17 +220,6 @@ internal class InvokableGenerator(ProxyGenerationContext generationContext)
         }
 
         return result.Append(" }").ToString();
-    }
-
-    private static string GetActivityName(InvokableMethodDescription methodDescription)
-    {
-        // This property is intended to contain a value suitable for use as an OpenTelemetry Span Name for RPC calls.
-        // Therefore, the interface name and method name components must not include periods or slashes.
-        // In order to avoid that, we omit the namespace from the interface name.
-        // See: https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/trace/semantic_conventions/rpc.md
-        var interfaceName = methodDescription.Method.ContainingType.ToDisplayName(methodDescription.TypeParameterSubstitutions, includeGlobalSpecifier: false, includeNamespace: false);
-        var methodName = methodDescription.Method.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
-        return $"{interfaceName}/{methodName}";
     }
 
     private static bool ShouldDisposeBase(INamedTypeSymbol baseClassType)
