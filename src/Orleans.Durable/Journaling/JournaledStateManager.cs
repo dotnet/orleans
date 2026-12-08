@@ -164,7 +164,7 @@ internal partial class JournaledStateManager : IJournaledStateManager, IJournalS
                 _workLoop = Start();
             }
 
-            task = EnqueueOrGetPendingWorkItem<InitializeWorkItem>(out didEnqueue);
+            task = EnqueueOrGetPendingWorkItem<InitializeWorkItem>(out didEnqueue).Task;
         }
 
         if (didEnqueue)
@@ -272,14 +272,14 @@ internal partial class JournaledStateManager : IJournaledStateManager, IJournalS
 
                     try
                     {
-                        if (workItem is AppendJournalWorkItem or WriteSnapshotWorkItem
+                        if (workItem is AppendJournalWorkItem
                             && workItem.DeletionGeneration != Volatile.Read(ref _deletionGeneration))
                         {
                             throw new InvalidOperationException(
                                 "The journaled state operation was queued before deletion reset its state.");
                         }
 
-                        if (workItem is AppendJournalWorkItem or WriteSnapshotWorkItem)
+                        if (workItem is AppendJournalWorkItem)
                         {
                             try
                             {
@@ -296,23 +296,32 @@ internal partial class JournaledStateManager : IJournaledStateManager, IJournalS
                         // We are ok sacrificing some code organization for performance in the inner loop.
                         switch (workItem)
                         {
-                            case AppendJournalWorkItem:
-                            case WriteSnapshotWorkItem:
+                            case AppendJournalWorkItem appendWorkItem:
                                 {
-                                    // TODO: decide whether it's best to snapshot or append. Eg, by summing the size of the most recent snapshots and the current journal length.
-                                    //       If the current journal length is greater than the snapshot size, then take a snapshot instead of appending more journal entries.
-                                    var isSnapshot = workItem is WriteSnapshotWorkItem
-                                        || _migrationSnapshotRequired
+                                    // Provider hints are read here so they cannot race an earlier storage operation.
+                                    var policyCompactionRequested = !_migrationSnapshotRequired
+                                        && IsPolicyCompactionRequested();
+                                    var isSnapshot = _migrationSnapshotRequired
+                                        || policyCompactionRequested
                                         || _storage.IsCompactionRequested;
                                     var operationLabel = isSnapshot
                                         ? JournalingInstruments.OperationSnapshot
                                         : JournalingInstruments.OperationAppend;
+                                    appendWorkItem.Operation = operationLabel;
+                                    queueOperation = operationLabel;
+
                                     if (isSnapshot)
                                     {
-                                        var compactionReason = workItem is WriteSnapshotWorkItem
-                                            ? JournalingInstruments.CompactionReasonUserSnapshot
-                                            : _migrationSnapshotRequired
-                                                ? JournalingInstruments.CompactionReasonMigration
+                                        if (storageActivity is not null)
+                                        {
+                                            storageActivity.DisplayName = "journal snapshot";
+                                            storageActivity.SetTag(ActivityTagKeys.JournalStorageOperation, operationLabel);
+                                        }
+
+                                        var compactionReason = _migrationSnapshotRequired
+                                            ? JournalingInstruments.CompactionReasonMigration
+                                            : policyCompactionRequested
+                                                ? JournalingInstruments.CompactionReasonPolicyRequested
                                                 : JournalingInstruments.CompactionReasonStorageRequested;
                                         _shared.Instruments.OnCompactionTriggered(compactionReason);
                                     }
@@ -807,7 +816,7 @@ internal partial class JournaledStateManager : IJournaledStateManager, IJournalS
         lock (_lock)
         {
             ThrowIfStateOperationsUnavailable();
-            task = EnqueueOrGetPendingWorkItem<DeleteStateWorkItem>(out didEnqueue);
+            task = EnqueueOrGetPendingWorkItem<DeleteStateWorkItem>(out didEnqueue).Task;
         }
 
         if (didEnqueue)
@@ -990,17 +999,12 @@ internal partial class JournaledStateManager : IJournaledStateManager, IJournalS
     {
         cancellationToken.ThrowIfCancellationRequested();
 
-        Task pendingWrite;
+        AppendJournalWorkItem pendingWrite;
         bool didEnqueue;
-        string operation;
         lock (_lock)
         {
             ThrowIfStateOperationsUnavailable();
-            var isSnapshot = _migrationSnapshotRequired || _storage.IsCompactionRequested;
-            operation = isSnapshot ? JournalingInstruments.OperationSnapshot : JournalingInstruments.OperationAppend;
-            pendingWrite = isSnapshot
-                ? EnqueueOrGetPendingWorkItem<WriteSnapshotWorkItem>(out didEnqueue)
-                : EnqueueOrGetPendingWorkItem<AppendJournalWorkItem>(out didEnqueue);
+            pendingWrite = EnqueueOrGetPendingWorkItem<AppendJournalWorkItem>(out didEnqueue);
         }
 
         if (didEnqueue)
@@ -1011,12 +1015,12 @@ internal partial class JournaledStateManager : IJournaledStateManager, IJournalS
         var startTimestamp = _shared.TimeProvider.GetTimestamp();
         try
         {
-            await pendingWrite.WaitAsync(cancellationToken);
-            _shared.Instruments.OnStateWriteRequest(operation, _shared.TimeProvider.GetElapsedTime(startTimestamp), succeeded: true);
+            await pendingWrite.Task.WaitAsync(cancellationToken);
+            _shared.Instruments.OnStateWriteRequest(pendingWrite.Operation, _shared.TimeProvider.GetElapsedTime(startTimestamp), succeeded: true);
         }
         catch
         {
-            _shared.Instruments.OnStateWriteRequest(operation, _shared.TimeProvider.GetElapsedTime(startTimestamp), succeeded: false);
+            _shared.Instruments.OnStateWriteRequest(pendingWrite.Operation, _shared.TimeProvider.GetElapsedTime(startTimestamp), succeeded: false);
             throw;
         }
     }
@@ -1029,6 +1033,21 @@ internal partial class JournaledStateManager : IJournaledStateManager, IJournalS
         {
             throw new InvalidOperationException("The journaled state manager has not been initialized.");
         }
+    }
+
+    private bool IsPolicyCompactionRequested()
+    {
+        var options = _shared.Options;
+        if (options.CompactionAppendCountThreshold == 0 && options.CompactionSizeThreshold == 0)
+        {
+            return false;
+        }
+
+        var statistics = _storage.GetStatistics();
+        Debug.Assert(statistics.AppendCount >= 0);
+        Debug.Assert(statistics.AppendedBytes >= 0);
+        return (options.CompactionAppendCountThreshold > 0 && statistics.AppendCount >= options.CompactionAppendCountThreshold)
+            || (options.CompactionSizeThreshold > 0 && statistics.AppendedBytes >= options.CompactionSizeThreshold);
     }
 
     private void ThrowIfFenced()
@@ -1101,17 +1120,17 @@ internal partial class JournaledStateManager : IJournaledStateManager, IJournalS
         }
     }
 
-    private Task EnqueueOrGetPendingWorkItem<TWorkItem>(out bool didEnqueue)
+    private TWorkItem EnqueueOrGetPendingWorkItem<TWorkItem>(out bool didEnqueue)
         where TWorkItem : WorkItem, new()
     {
-        foreach (var workItem in _workQueue)
+        foreach (var queuedWorkItem in _workQueue)
         {
-            if (workItem.GetType() != typeof(TWorkItem))
+            if (queuedWorkItem is not TWorkItem workItem)
             {
                 continue;
             }
 
-            if (workItem is AppendJournalWorkItem or WriteSnapshotWorkItem
+            if (workItem is AppendJournalWorkItem
                 && workItem.DeletionGeneration != _deletionGeneration)
             {
                 continue;
@@ -1120,7 +1139,7 @@ internal partial class JournaledStateManager : IJournaledStateManager, IJournalS
             workItem.RecordTraceContext();
             workItem.AddCaller();
             didEnqueue = false;
-            return workItem.Task;
+            return workItem;
         }
 
         var newWorkItem = new TWorkItem();
@@ -1129,7 +1148,7 @@ internal partial class JournaledStateManager : IJournaledStateManager, IJournalS
         newWorkItem.RecordTraceContext();
         _workQueue.Enqueue(newWorkItem);
         didEnqueue = true;
-        return newWorkItem.Task;
+        return newWorkItem;
     }
 
     private void BindState(string name, uint id)
@@ -1301,16 +1320,16 @@ internal partial class JournaledStateManager : IJournaledStateManager, IJournalS
         workItem switch
         {
             AppendJournalWorkItem => JournalingInstruments.OperationAppend,
-            WriteSnapshotWorkItem => JournalingInstruments.OperationSnapshot,
             DeleteStateWorkItem => JournalingInstruments.OperationDelete,
             _ => null
         };
 
     private sealed class InitializeWorkItem : WorkItem;
 
-    private sealed class AppendJournalWorkItem : WorkItem;
-
-    private sealed class WriteSnapshotWorkItem : WorkItem;
+    private sealed class AppendJournalWorkItem : WorkItem
+    {
+        public string Operation { get; set; } = JournalingInstruments.OperationAppend;
+    }
 
     private sealed class DeleteStateWorkItem : WorkItem;
 

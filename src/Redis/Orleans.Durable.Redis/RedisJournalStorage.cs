@@ -15,6 +15,7 @@ internal sealed class RedisJournalStorage : IJournalStorage
         = new ReadOnlyDictionary<string, string>(new Dictionary<string, string>());
 
     internal const string AppendLengthMetadataKey = "$append-length";
+    internal const string AppendCountMetadataKey = "$append-count";
     internal const string ContentETagMetadataKey = "$content-etag";
     internal const string ETagMetadataKey = "$etag";
     internal const string FormatMetadataKey = "$format";
@@ -78,6 +79,7 @@ internal sealed class RedisJournalStorage : IJournalStorage
             '$content-etag', ARGV[1],
             '$journal-id', ARGV[3],
             '$append-length', 0,
+            '$append-count', 0,
             '$format', ARGV[2],
             '$schema-version', '1')
 
@@ -145,9 +147,10 @@ internal sealed class RedisJournalStorage : IJournalStorage
                 '$content-etag', ARGV[2],
                 '$journal-id', ARGV[5],
                 '$append-length', appendLength,
+                '$append-count', 1,
                 '$format', ARGV[4],
                 '$schema-version', '1')
-            return { 1, appendLength }
+            return { 1, appendLength, 1 }
         end
 
         local state = redis.call(
@@ -183,6 +186,14 @@ internal sealed class RedisJournalStorage : IJournalStorage
             return { -1 }
         end
 
+        local appendCount = redis.call('HGET', KEYS[2], '$append-count')
+        if appendCount ~= false then
+            if appendCount ~= ARGV[6] then
+                return { -3 }
+            end
+            appendCount = ARGV[7]
+        end
+
         redis.call('APPEND', KEYS[1], ARGV[3])
         appendLength = appendLength + string.len(ARGV[3])
         redis.call(
@@ -195,7 +206,11 @@ internal sealed class RedisJournalStorage : IJournalStorage
             redis.call('HSET', KEYS[2], '$format', ARGV[4])
         end
 
-        return { 1, appendLength }
+        if appendCount ~= false then
+            redis.call('HSET', KEYS[2], '$append-count', appendCount)
+        end
+
+        return { 1, appendLength, appendCount }
         """;
 
     private const string ReplaceOrCreateScript =
@@ -213,9 +228,10 @@ internal sealed class RedisJournalStorage : IJournalStorage
                 '$content-etag', ARGV[2],
                 '$journal-id', ARGV[5],
                 '$append-length', 0,
+                '$append-count', 0,
                 '$format', ARGV[4],
                 '$schema-version', '1')
-            return { 1, 0 }
+            return { 1, 0, 0 }
         end
 
         local state = redis.call(
@@ -257,12 +273,13 @@ internal sealed class RedisJournalStorage : IJournalStorage
             KEYS[2],
             '$etag', ARGV[2],
             '$content-etag', ARGV[2],
-            '$append-length', 0)
+            '$append-length', 0,
+            '$append-count', 0)
         if state[5] ~= ARGV[4] then
             redis.call('HSET', KEYS[2], '$format', ARGV[4])
         end
 
-        return { 1, 0 }
+        return { 1, 0, 0 }
         """;
 
     private const string DeleteScript =
@@ -395,6 +412,7 @@ internal sealed class RedisJournalStorage : IJournalStorage
     // Null until read or creation, empty for an absent journal.
     private string? _contentETag;
     private long _appendLength;
+    private long? _appendCount = 0;
 
     public RedisJournalStorage(
         IDatabase database,
@@ -425,6 +443,12 @@ internal sealed class RedisJournalStorage : IJournalStorage
     }
 
     public bool IsCompactionRequested => _options.CompactionThresholdBytes > 0 && _appendLength >= _options.CompactionThresholdBytes;
+
+    public JournalStorageStatistics GetStatistics()
+        => new(
+            _appendCount
+                ?? throw new InvalidOperationException("Redis journal append-batch statistics are unavailable. Write a snapshot before enabling shared compaction thresholds."),
+            _appendLength);
 
     public async ValueTask<bool> CreateIfNotExistsAsync(
         IReadOnlyDictionary<string, string>? metadata = null,
@@ -547,6 +571,7 @@ internal sealed class RedisJournalStorage : IJournalStorage
         ThrowIfWriteBeforeRead(nameof(AppendAsync));
         var expectedContentETag = _contentETag;
         var newETag = CreateETag();
+        var nextAppendCount = checked(_appendCount + 1);
         RedisValue payload = value.IsSingleSegment ? value.First : value.ToArray();
         var result = await EvaluateArrayAsync(
             AppendOrCreateScript,
@@ -557,11 +582,13 @@ internal sealed class RedisJournalStorage : IJournalStorage
                 payload,
                 _journalFormatKey,
                 _encodedJournalId,
+                _appendCount?.ToString(CultureInfo.InvariantCulture) ?? string.Empty,
+                nextAppendCount?.ToString(CultureInfo.InvariantCulture) ?? string.Empty,
             ]).ConfigureAwait(false);
         var status = GetStatus(result, nameof(AppendAsync));
         ThrowForStatus(status, nameof(AppendAsync), expectedContentETag);
 
-        SetWritten(newETag, (long)result[1]);
+        SetWritten(newETag, (long)result[1], result[2].IsNull ? null : (long)result[2]);
     }
 
     public async ValueTask ReplaceAsync(ReadOnlySequence<byte> value, CancellationToken cancellationToken)
@@ -584,7 +611,7 @@ internal sealed class RedisJournalStorage : IJournalStorage
         var status = GetStatus(result, nameof(ReplaceAsync));
         ThrowForStatus(status, nameof(ReplaceAsync), expectedContentETag);
 
-        SetWritten(newETag, (long)result[1]);
+        SetWritten(newETag, (long)result[1], (long)result[2]);
     }
 
     public async ValueTask DeleteAsync(CancellationToken cancellationToken)
@@ -737,6 +764,7 @@ internal sealed class RedisJournalStorage : IJournalStorage
 
         Dictionary<string, string>? properties = null;
         string? appendLengthValue = null;
+        long? appendCount = null;
         string? contentETag = null;
         string? eTag = null;
         string? format = null;
@@ -762,6 +790,14 @@ internal sealed class RedisJournalStorage : IJournalStorage
                     break;
                 case AppendLengthMetadataKey:
                     appendLengthValue = value.ToString();
+                    break;
+                case AppendCountMetadataKey:
+                    if (!long.TryParse(value.ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out var count))
+                    {
+                        throw new InvalidOperationException($"Redis journal '{_journalId}' has invalid append count metadata.");
+                    }
+
+                    appendCount = count;
                     break;
                 case SchemaVersionMetadataKey:
                     schemaVersion = value.ToString();
@@ -802,15 +838,16 @@ internal sealed class RedisJournalStorage : IJournalStorage
                 $"Redis journal key mapping collision ({operation}): the configured key for JournalId={_journalId} is already owned by journal '{journalId}'.");
         }
 
-        return new(new RedisJournalMetadata(format, eTag, properties ?? EmptyProperties), contentETag, appendLength);
+        return new(new RedisJournalMetadata(format, eTag, properties ?? EmptyProperties), contentETag, appendLength, appendCount);
     }
 
-    private void SetState(StorageState state) => SetWritten(state.ContentETag, state.AppendLength);
+    private void SetState(StorageState state) => SetWritten(state.ContentETag, state.AppendLength, state.AppendCount);
 
-    private void SetWritten(string contentETag, long appendLength)
+    private void SetWritten(string contentETag, long appendLength, long? appendCount)
     {
         _contentETag = contentETag;
         _appendLength = appendLength;
+        _appendCount = appendCount;
     }
 
     // Records that this instance observed the journal absent.
@@ -818,6 +855,7 @@ internal sealed class RedisJournalStorage : IJournalStorage
     {
         _contentETag = string.Empty;
         _appendLength = 0;
+        _appendCount = 0;
     }
 
     private static IEnumerable<ReadOnlyMemory<byte>> GetSegments(
@@ -1012,7 +1050,8 @@ internal sealed class RedisJournalStorage : IJournalStorage
     private readonly record struct StorageState(
         IJournalMetadata Metadata,
         string ContentETag,
-        long AppendLength);
+        long AppendLength,
+        long? AppendCount);
 
     private sealed class RedisJournalMetadata(
         string format,

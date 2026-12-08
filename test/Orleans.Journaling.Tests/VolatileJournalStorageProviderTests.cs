@@ -10,6 +10,14 @@ namespace Orleans.Durable.Journaling.Tests;
 [TestCategory("BVT")]
 public sealed class VolatileJournalStorageProviderTests
 {
+    [Fact]
+    public Task Statistics_TrackSuccessfulBatchesAcrossRecoveryAndReset()
+    {
+        var provider = new VolatileJournalStorageProvider();
+        return JournalStorageContractTests.StatisticsTrackSuccessfulBatchesAcrossRecoveryAndReset(
+            () => provider.CreateStorage(new("statistics")));
+    }
+
     [Theory]
     [InlineData("append")]
     [InlineData("replace")]

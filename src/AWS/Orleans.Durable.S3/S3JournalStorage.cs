@@ -18,11 +18,10 @@ internal sealed partial class S3JournalStorage : IJournalStorage
     internal const string CheckpointOffsetMetadataKey = "checkpoint-offset";
     internal const string WalGenerationMetadataKey = "wal-generation";
     internal const string MetadataVersionMetadataKey = "metadata-version";
+    internal const string AppendCountMetadataKey = "append-count";
 
     private const string MetadataHeaderPrefix = "x-amz-meta-";
     private const int MaxAppendPartsPerObject = 10_000;
-    private const int HeadroomPartCount = 100;
-    private const int RequestCompactionPartCount = 9_800;
     private const int CompactedWalMarkerBytes = 16;
     private const int MaxConditionalRequestConflictRetries = 5;
     private const long MaxSinglePutObjectBytes = 5_000_000_000;
@@ -37,7 +36,24 @@ internal sealed partial class S3JournalStorage : IJournalStorage
 
     private bool WalExists => _walETag is { Length: > 0 };
 
-    public bool IsCompactionRequested => _walProviderState.PartsCount > RequestCompactionPartCount;
+    public bool IsCompactionRequested => _walProviderState.PartsCount > _shared.Options.CompactionPartCountThreshold;
+
+    public JournalStorageStatistics GetStatistics()
+    {
+        if (!WalExists)
+        {
+            return default;
+        }
+
+        return new(
+            GetAppendCount(_walProviderState)
+                ?? throw new InvalidOperationException("S3 journal append-batch statistics are unavailable. Write a snapshot before enabling shared compaction thresholds."),
+            _walProviderState.ContentLength - _walProviderState.CheckpointOffset);
+    }
+
+    // Native appends add parts. A rewrite folds their count into metadata because it collapses the object to one part.
+    private static long? GetAppendCount(WalProviderState state)
+        => checked(state.AppendCountBase + state.PartsCount - 1);
 
     internal S3JournalStorage(S3JournalStorageShared shared, IAmazonS3 client, JournalId journalId)
     {
@@ -149,7 +165,12 @@ internal sealed partial class S3JournalStorage : IJournalStorage
                     return null;
                 }
 
-                var walState = CreateWalState(properties);
+                var partsCount = await GetWalPartsCountAsync(
+                    properties.ETag,
+                    properties.ContentLength,
+                    properties.PartsCount,
+                    cancellationToken).ConfigureAwait(false);
+                var walState = CreateWalState(properties, partsCount);
 
                 // Metadata operations never establish or move the content precondition: they follow the WAL only from the version this
                 // instance holds.
@@ -166,16 +187,9 @@ internal sealed partial class S3JournalStorage : IJournalStorage
 
                 if (!ApplyCallerMetadataUpdate(metadata, setValues, removeValues))
                 {
-                    var partsCount = await GetWalPartsCountAsync(
-                        walState.ETag,
-                        walState.ProviderState.ContentLength,
-                        properties.PartsCount,
-                        cancellationToken).ConfigureAwait(false);
                     if (holdsWalVersion)
                     {
-                        SetWal(
-                            walState.ETag,
-                            walState.ProviderState with { PartsCount = partsCount ?? walState.ProviderState.PartsCount });
+                        SetWal(walState.ETag, walState.ProviderState);
                     }
 
                     succeeded = true;
@@ -217,6 +231,11 @@ internal sealed partial class S3JournalStorage : IJournalStorage
 
                     await walResult.ResponseStream.CopyToAsync(payload, cancellationToken).ConfigureAwait(false);
                     metadata[CheckpointOffsetMetadataKey] = marker.Length.ToString(CultureInfo.InvariantCulture);
+                    if (GetAppendCount(walState.ProviderState) is { } appendCount)
+                    {
+                        metadata[AppendCountMetadataKey] = appendCount.ToString(CultureInfo.InvariantCulture);
+                    }
+
                     payload.Position = 0;
                     var request = CreatePutObjectRequest(_walObjectKey, payload, metadata);
                     request.IfMatch = properties.ETag;
@@ -788,17 +807,23 @@ internal sealed partial class S3JournalStorage : IJournalStorage
         }
 
         payload.Position = 0;
-        var request = CreatePutObjectRequest(_walObjectKey, payload, CreateWalMetadata(manifest));
+        var metadata = CreateWalMetadata(manifest);
+        if (GetAppendCount(expectedProviderState) is { } appendCount)
+        {
+            metadata[AppendCountMetadataKey] = checked(appendCount + 1).ToString(CultureInfo.InvariantCulture);
+        }
+
+        var request = CreatePutObjectRequest(_walObjectKey, payload, metadata);
         request.IfMatch = expectedETag;
         var response = await _client.PutObjectAsync(request, cancellationToken).ConfigureAwait(false);
         SetWal(
             response.ETag,
-            CreateWalProviderState(manifest, payload.Length, partsCount: 1));
+            CreateWalProviderState(CreateWalManifest(metadata), payload.Length, partsCount: 1));
     }
 
     private void ThrowIfCompactionRequired()
     {
-        if (_walProviderState.PartsCount < MaxAppendPartsPerObject - HeadroomPartCount)
+        if (_walProviderState.PartsCount < _shared.Options.CompactionRequiredPartCountThreshold)
         {
             return;
         }
@@ -1120,6 +1145,7 @@ internal sealed partial class S3JournalStorage : IJournalStorage
         var metadata = CreateObjectMetadata(_shared.JournalFormatKey);
         metadata[MetadataVersionMetadataKey] = CreateMetadataVersion();
         metadata[WalGenerationMetadataKey] = Guid.NewGuid().ToString("N");
+        metadata[AppendCountMetadataKey] = "0";
         if (callerMetadata is not null)
         {
             foreach (var (key, value) in callerMetadata)
@@ -1166,6 +1192,11 @@ internal sealed partial class S3JournalStorage : IJournalStorage
             metadata[CheckpointOffsetMetadataKey] = manifest.WalOffset.ToString(CultureInfo.InvariantCulture);
         }
 
+        if (manifest.AppendCountBase is { } appendCount)
+        {
+            metadata[AppendCountMetadataKey] = appendCount.ToString(CultureInfo.InvariantCulture);
+        }
+
         return metadata;
     }
 
@@ -1200,7 +1231,18 @@ internal sealed partial class S3JournalStorage : IJournalStorage
             && checkpointName is { Length: > 0 }
                 ? new CheckpointReference(checkpointName, walOffset)
                 : null;
-        return new WalManifest(fileMetadata, checkpoint, walOffset, generation, metadataVersion);
+        long? appendCount = null;
+        if (metadata is not null && metadata.TryGetValue(AppendCountMetadataKey, out var appendCountValue))
+        {
+            if (!long.TryParse(appendCountValue, NumberStyles.None, CultureInfo.InvariantCulture, out var parsedAppendCount))
+            {
+                throw new InvalidOperationException($"S3 journal append count metadata is invalid: '{appendCountValue}'.");
+            }
+
+            appendCount = parsedAppendCount;
+        }
+
+        return new WalManifest(fileMetadata, checkpoint, walOffset, generation, metadataVersion, appendCount);
     }
 
     private static WalState CreateWalState(GetObjectMetadataResponse properties, int? partsCount = null)
@@ -1221,7 +1263,8 @@ internal sealed partial class S3JournalStorage : IJournalStorage
             manifest.WalOffset,
             manifest.Generation,
             contentLength,
-            Math.Max(0, partsCount ?? (contentLength == 0 ? 0 : 1)));
+            Math.Max(0, partsCount ?? (contentLength == 0 ? 0 : 1)),
+            manifest.AppendCountBase);
 
     private static IJournalMetadata ValidateCheckpointMetadata(
         CheckpointReference checkpoint,
@@ -1474,6 +1517,7 @@ internal sealed partial class S3JournalStorage : IJournalStorage
         return string.Equals(key, FormatMetadataKey, StringComparison.OrdinalIgnoreCase)
             || string.Equals(key, CheckpointMetadataKey, StringComparison.OrdinalIgnoreCase)
             || string.Equals(key, CheckpointOffsetMetadataKey, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(key, AppendCountMetadataKey, StringComparison.OrdinalIgnoreCase)
             || string.Equals(key, WalGenerationMetadataKey, StringComparison.OrdinalIgnoreCase)
             || string.Equals(key, MetadataVersionMetadataKey, StringComparison.OrdinalIgnoreCase)
             || key.StartsWith("$", StringComparison.Ordinal);
@@ -1553,7 +1597,7 @@ internal sealed partial class S3JournalStorage : IJournalStorage
         Message = "Failed to delete obsolete S3 journal checkpoint \"{BucketName}/{ObjectKey}\"")]
     private static partial void LogCheckpointCleanupFailure(ILogger logger, string bucketName, string objectKey, Exception exception);
 
-    private sealed record WalManifest(IJournalMetadata Metadata, CheckpointReference? Checkpoint, long WalOffset, string? Generation, string? MetadataVersion);
+    private sealed record WalManifest(IJournalMetadata Metadata, CheckpointReference? Checkpoint, long WalOffset, string? Generation, string? MetadataVersion, long? AppendCountBase);
 
     private readonly record struct WalProviderState(
         string? Format,
@@ -1561,7 +1605,8 @@ internal sealed partial class S3JournalStorage : IJournalStorage
         long CheckpointOffset,
         string? Generation,
         long ContentLength,
-        int PartsCount);
+        int PartsCount,
+        long? AppendCountBase);
 
     private readonly record struct WalState(string ETag, DateTime? LastModified, WalManifest Manifest, WalProviderState ProviderState);
 
@@ -1586,6 +1631,17 @@ internal sealed partial class S3JournalStorage : IJournalStorage
             Options = options.Value;
             Instruments = instruments;
             ArgumentNullException.ThrowIfNull(Options);
+            if (Options.CompactionPartCountThreshold <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(options), $"{nameof(S3JournalStorageOptions.CompactionPartCountThreshold)} must be positive.");
+            }
+
+            if (Options.CompactionRequiredPartCountThreshold <= Options.CompactionPartCountThreshold
+                || Options.CompactionRequiredPartCountThreshold > MaxAppendPartsPerObject)
+            {
+                throw new ArgumentOutOfRangeException(nameof(options), $"{nameof(S3JournalStorageOptions.CompactionRequiredPartCountThreshold)} must exceed {nameof(S3JournalStorageOptions.CompactionPartCountThreshold)} and be at most {MaxAppendPartsPerObject}.");
+            }
+
             var bucketName = Options.BucketName;
             if (string.IsNullOrWhiteSpace(bucketName))
             {

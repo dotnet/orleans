@@ -586,6 +586,7 @@ namespace Orleans.Durable.Journaling
         System.Threading.Tasks.ValueTask<bool> CreateIfNotExistsAsync(System.Collections.Generic.IReadOnlyDictionary<string, string>? metadata = null, System.Threading.CancellationToken cancellationToken = default);
         System.Threading.Tasks.ValueTask DeleteAsync(System.Threading.CancellationToken cancellationToken);
         System.Threading.Tasks.ValueTask<IJournalMetadata?> GetMetadataAsync(System.Threading.CancellationToken cancellationToken = default);
+        JournalStorageStatistics GetStatistics();
         System.Threading.Tasks.ValueTask ReadAsync(IJournalStorageConsumer consumer, System.Threading.CancellationToken cancellationToken);
         System.Threading.Tasks.ValueTask ReplaceAsync(System.Buffers.ReadOnlySequence<byte> value, System.Threading.CancellationToken cancellationToken);
         System.Threading.Tasks.ValueTask<IJournalMetadata?> UpdateMetadataAsync(System.Collections.Generic.IReadOnlyDictionary<string, string>? set = null, System.Collections.Generic.IEnumerable<string>? remove = null, string? expectedETag = null, System.Threading.CancellationToken cancellationToken = default);
@@ -743,6 +744,10 @@ namespace Orleans.Durable.Journaling
     public sealed partial class JournaledStateManagerOptions
     {
         public static readonly System.TimeSpan DEFAULT_RETIREMENT_GRACE_PERIOD;
+        public long CompactionAppendCountThreshold { get { throw null; } set { } }
+
+        public long CompactionSizeThreshold { get { throw null; } set { } }
+
         public string JournalFormatKey { get { throw null; } set { } }
 
         public System.TimeSpan RetirementGracePeriod { get { throw null; } set { } }
@@ -886,6 +891,37 @@ namespace Orleans.Durable.Journaling
         public string ProviderName { get { throw null; } }
 
         public void Populate(System.IServiceProvider services, System.Type grainClass, Runtime.GrainType grainType, System.Collections.Generic.Dictionary<string, string> properties) { }
+    }
+
+    public readonly partial struct JournalStorageStatistics : System.IEquatable<JournalStorageStatistics>
+    {
+        private readonly int _dummyPrimitive;
+        public JournalStorageStatistics(long AppendCount, long AppendedBytes) { }
+
+        public long AppendCount { get { throw null; } init { } }
+
+        public long AppendedBytes { get { throw null; } init { } }
+
+        [System.Runtime.CompilerServices.CompilerGenerated]
+        public readonly void Deconstruct(out long AppendCount, out long AppendedBytes) { throw null; }
+
+        [System.Runtime.CompilerServices.CompilerGenerated]
+        public readonly bool Equals(JournalStorageStatistics other) { throw null; }
+
+        [System.Runtime.CompilerServices.CompilerGenerated]
+        public override readonly bool Equals(object obj) { throw null; }
+
+        [System.Runtime.CompilerServices.CompilerGenerated]
+        public override readonly int GetHashCode() { throw null; }
+
+        [System.Runtime.CompilerServices.CompilerGenerated]
+        public static bool operator ==(JournalStorageStatistics left, JournalStorageStatistics right) { throw null; }
+
+        [System.Runtime.CompilerServices.CompilerGenerated]
+        public static bool operator !=(JournalStorageStatistics left, JournalStorageStatistics right) { throw null; }
+
+        [System.Runtime.CompilerServices.CompilerGenerated]
+        public override readonly string ToString() { throw null; }
     }
 
     public readonly partial struct JournalStreamId : System.IEquatable<JournalStreamId>
@@ -1116,6 +1152,8 @@ namespace Orleans.Durable.Journaling
         public System.Threading.Tasks.ValueTask DeleteAsync(System.Threading.CancellationToken cancellationToken) { throw null; }
 
         public System.Threading.Tasks.ValueTask<IJournalMetadata?> GetMetadataAsync(System.Threading.CancellationToken cancellationToken = default) { throw null; }
+
+        public JournalStorageStatistics GetStatistics() { throw null; }
 
         public System.Threading.Tasks.ValueTask ReadAsync(IJournalStorageConsumer consumer, System.Threading.CancellationToken cancellationToken) { throw null; }
 

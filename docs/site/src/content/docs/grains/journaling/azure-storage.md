@@ -44,7 +44,9 @@ Recovery reads the published checkpoint followed by the WAL tail. A replacement 
 
 Customize <xref:Orleans.Durable.Journaling.AzureBlobJournalStorageOptions.GetWalBlobName> and <xref:Orleans.Durable.Journaling.AzureBlobJournalStorageOptions.GetCheckpointBlobName> to apply a tenant or application prefix. Keep the mapping stable or migrate every referenced blob and its metadata together.
 
-Each append is one append block, so Azure commits the whole batch or none of it. Azure append blobs limit append-block size and block count. The provider accepts an encoded append batch up to 100 MiB and rejects a larger batch before sending any request. It requests compaction after 49,000 committed blocks and reserves additional headroom before the 50,000-block service limit.
+Each append is one append block, so Azure commits the whole batch or none of it. Azure append blobs limit append-block size and block count. The provider accepts an encoded append batch up to 100 MiB and rejects a larger batch before sending any request.
+
+Configure <xref:Orleans.Durable.Journaling.AzureBlobJournalStorageOptions.CompactionBlockCountThreshold> to request compaction when the committed WAL block count exceeds the threshold (49,000 by default). <xref:Orleans.Durable.Journaling.AzureBlobJournalStorageOptions.CompactionRequiredBlockCountThreshold> stops further appends at the configured block count until compaction succeeds (49,900 by default). The request threshold must be positive and lower than the required threshold, which can be at most Azure's 50,000-block service limit. Both options are also supported in provider configuration.
 
 The journal catalog selects append blobs in the `wal/` namespace of the configured container. Custom naming delegates participating in catalog discovery produce `wal/<journalId>` for each journal. The separate checkpoint namespace keeps checkpoints out of listing pages. Raw journal-id prefixes and conservative ASCII bounds narrow the native listing on both flat-namespace and hierarchical-namespace (HNS) accounts.
 

@@ -16,6 +16,9 @@ internal sealed class AzureBlobStorageJournalingProviderBuilder : IProviderBuild
         var optionsBuilder = builder.Services.AddJournalStorageOptions<AzureBlobJournalStorageOptions>(name);
         optionsBuilder.Configure<IServiceProvider>((options, services) =>
         {
+            options.CompactionBlockCountThreshold = configurationSection.GetValue(nameof(options.CompactionBlockCountThreshold), options.CompactionBlockCountThreshold);
+            options.CompactionRequiredBlockCountThreshold = configurationSection.GetValue(nameof(options.CompactionRequiredBlockCountThreshold), options.CompactionRequiredBlockCountThreshold);
+
             var containerName = configurationSection["ContainerName"];
             if (!string.IsNullOrEmpty(containerName))
             {

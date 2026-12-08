@@ -63,7 +63,7 @@ public abstract class JournalingTestBase
     /// Creates a journal manager with in-memory storage
     /// </summary>
     internal (IJournaledStateManager Manager, IJournalStorage Storage, ILifecycleSubject Lifecycle)
-        CreateTestSystem(IJournalStorage? storage = null, TimeProvider? provider = null, IJournalFormat? journalFormat = null)
+        CreateTestSystem(IJournalStorage? storage = null, TimeProvider? provider = null, IJournalFormat? journalFormat = null, JournalingInstruments? instruments = null)
     {
         storage ??= CreateStorage();
         provider ??= TimeProvider.System;
@@ -74,6 +74,8 @@ public abstract class JournalingTestBase
             : new JournaledStateManagerOptions
             {
                 JournalFormatKey = journalFormat.FormatKey,
+                CompactionAppendCountThreshold = ManagerOptions.CompactionAppendCountThreshold,
+                CompactionSizeThreshold = ManagerOptions.CompactionSizeThreshold,
                 RetirementGracePeriod = ManagerOptions.RetirementGracePeriod
             };
         if (storage is VolatileJournalStorage volatileStorage)
@@ -85,7 +87,8 @@ public abstract class JournalingTestBase
             serviceProvider.GetRequiredService<ILogger<JournaledStateManager>>(),
             Options.Create(options),
             provider,
-            serviceProvider);
+            serviceProvider,
+            instruments);
         var manager = new JournaledStateManager(shared, storage);
         var lifecycle = new GrainLifecycle(serviceProvider.GetRequiredService<ILogger<GrainLifecycle>>());
         (manager as ILifecycleParticipant<IGrainLifecycle>)?.Participate(lifecycle);
