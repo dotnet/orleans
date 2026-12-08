@@ -717,16 +717,76 @@ public sealed class AzureBlobJournalStorageTests
         Assert.Contains("json-lines", exception.Message);
     }
 
-    [Fact]
-    public async Task ReadAsync_UpdatesCompactionRequestFromCommittedBlockCount()
+    [Theory]
+    [InlineData(49_000, false)]
+    [InlineData(49_001, true)]
+    public async Task ReadAsync_UpdatesCompactionRequestFromCommittedBlockCount(int blockCount, bool expected)
     {
         var appendBlobs = new FakeAppendBlobStore();
-        appendBlobs.Add("blob/wal", [1], metadata: WalMetadata(), isSealed: false, committedBlockCount: 49_001);
+        appendBlobs.Add("blob/wal", [1], metadata: WalMetadata(), isSealed: false, committedBlockCount: blockCount);
         var storage = CreateStorage(appendBlobs);
 
         await storage.ReadAsync(DiscardingJournalStorageConsumer.Instance, CancellationToken.None);
 
-        Assert.True(storage.IsCompactionRequested);
+        Assert.Equal(expected, storage.IsCompactionRequested);
+    }
+
+    [Theory]
+    [InlineData(3, 5, 2, false)]
+    [InlineData(3, 5, 3, false)]
+    [InlineData(3, 5, 4, true)]
+    [InlineData(3, 5, 5, true)]
+    [InlineData(3, 5, 6, true)]
+    [InlineData(1, 2, 1, false)]
+    [InlineData(49_999, 50_000, 49_999, false)]
+    public async Task Compaction_UsesConfiguredBlockCountThresholds(int requested, int required, int blockCount, bool compactionRequested)
+    {
+        var appendBlobs = new FakeAppendBlobStore();
+        appendBlobs.Add("blob/wal", [1], metadata: WalMetadata(), isSealed: false, committedBlockCount: blockCount);
+        var storage = CreateStorage(appendBlobs, options: new AzureBlobJournalStorageOptions
+        {
+            CompactionBlockCountThreshold = requested,
+            CompactionRequiredBlockCountThreshold = required,
+        });
+        await storage.ReadAsync(DiscardingJournalStorageConsumer.Instance, CancellationToken.None);
+        Assert.Equal(compactionRequested, storage.IsCompactionRequested);
+
+        while (blockCount < required)
+        {
+            await storage.AppendAsync(new ReadOnlySequence<byte>([2]), CancellationToken.None);
+            blockCount++;
+            Assert.Equal(blockCount > requested, storage.IsCompactionRequested);
+        }
+
+        var appendCount = appendBlobs.AppendCalls.Count;
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => storage.AppendAsync(new ReadOnlySequence<byte>([3]), CancellationToken.None).AsTask());
+        Assert.Contains("compacted", exception.Message);
+        Assert.Equal(appendCount, appendBlobs.AppendCalls.Count);
+
+        await storage.ReplaceAsync(new ReadOnlySequence<byte>([4]), CancellationToken.None);
+        Assert.False(storage.IsCompactionRequested);
+        await storage.AppendAsync(new ReadOnlySequence<byte>([5]), CancellationToken.None);
+        Assert.Equal(appendCount + 1, appendBlobs.AppendCalls.Count);
+    }
+
+    [Theory]
+    [InlineData(0, 5, nameof(AzureBlobJournalStorageOptions.CompactionBlockCountThreshold))]
+    [InlineData(-1, 5, nameof(AzureBlobJournalStorageOptions.CompactionBlockCountThreshold))]
+    [InlineData(3, 0, nameof(AzureBlobJournalStorageOptions.CompactionRequiredBlockCountThreshold))]
+    [InlineData(3, -1, nameof(AzureBlobJournalStorageOptions.CompactionRequiredBlockCountThreshold))]
+    [InlineData(3, 2, nameof(AzureBlobJournalStorageOptions.CompactionRequiredBlockCountThreshold))]
+    [InlineData(3, 3, nameof(AzureBlobJournalStorageOptions.CompactionRequiredBlockCountThreshold))]
+    [InlineData(3, 50_001, nameof(AzureBlobJournalStorageOptions.CompactionRequiredBlockCountThreshold))]
+    public void Compaction_InvalidBlockCountThresholds_Throw(int requested, int required, string optionName)
+    {
+        var exception = Assert.Throws<ArgumentOutOfRangeException>(() => CreateStorage(new FakeAppendBlobStore(), options: new AzureBlobJournalStorageOptions
+        {
+            CompactionBlockCountThreshold = requested,
+            CompactionRequiredBlockCountThreshold = required,
+        }));
+
+        Assert.Contains(optionName, exception.Message);
     }
 
     [Fact]
@@ -849,7 +909,8 @@ public sealed class AzureBlobJournalStorageTests
         bool deleteOldCheckpoints = true,
         string? walBlobName = null,
         Func<string, string>? getCheckpointName = null,
-        AzureBlobJournalStorageInstruments? instruments = null)
+        AzureBlobJournalStorageInstruments? instruments = null,
+        AzureBlobJournalStorageOptions? options = null)
     {
         checkpoints ??= new FakeBlockBlobStore();
         walBlobName ??= "blob/wal";
@@ -857,7 +918,7 @@ public sealed class AzureBlobJournalStorageTests
         return new AzureBlobJournalStorage(
             new AzureBlobJournalStorage.AzureBlobJournalStorageShared(
                 NullLogger<AzureBlobJournalStorage>.Instance,
-                Options.Create(new AzureBlobJournalStorageOptions { DeleteOldCheckpoints = deleteOldCheckpoints }),
+                Options.Create(options ?? new AzureBlobJournalStorageOptions { DeleteOldCheckpoints = deleteOldCheckpoints }),
                 new FakeBlobClientProvider(appendBlobs, checkpoints, walBlobName, getCheckpointName),
                 instruments ?? CreateAzureBlobJournalStorageInstruments(),
                 mimeType,

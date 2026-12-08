@@ -30,12 +30,6 @@ internal sealed partial class AzureBlobJournalStorage : IJournalStorage
     // ThrowIfCompactionRequired uses Azure's hard committed-block cap to fail clearly before Azure rejects an append.
     private const int MaxBlocksPerBlob = 50_000;
 
-    // ThrowIfCompactionRequired preserves this many blocks of append capacity after compaction becomes mandatory.
-    private const int HeadroomBlockCount = 100;
-
-    // IsCompactionRequested trips at this block count so callers compact before the hard append-blob limit.
-    private const int RequestCompactionBlockCount = 49_000;
-
     private readonly AzureBlobJournalStorageShared _shared;
     private readonly JournalId _journalId;
     private readonly AppendBlobClient _walClient;
@@ -45,7 +39,7 @@ internal sealed partial class AzureBlobJournalStorage : IJournalStorage
 
     private bool WalExists => _walETag is { } eTag && eTag != default;
 
-    public bool IsCompactionRequested => _walProviderState.CommittedBlockCount > RequestCompactionBlockCount;
+    public bool IsCompactionRequested => _walProviderState.CommittedBlockCount > _shared.Options.CompactionBlockCountThreshold;
 
     internal AzureBlobJournalStorage(
         AzureBlobJournalStorageShared shared,
@@ -628,8 +622,8 @@ internal sealed partial class AzureBlobJournalStorage : IJournalStorage
 
     private void ThrowIfCompactionRequired()
     {
-        // Stop before Azure's hard block cap so the caller can compact while there is still append headroom.
-        if (_walProviderState.CommittedBlockCount < MaxBlocksPerBlob - HeadroomBlockCount)
+        // Enforce the configured append budget, which is bounded by Azure's hard block cap.
+        if (_walProviderState.CommittedBlockCount < _shared.Options.CompactionRequiredBlockCountThreshold)
         {
             return;
         }
@@ -1164,6 +1158,17 @@ internal sealed partial class AzureBlobJournalStorage : IJournalStorage
             Logger = logger;
             Options = options.Value;
             ArgumentNullException.ThrowIfNull(Options);
+            if (Options.CompactionBlockCountThreshold <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(options), $"{nameof(AzureBlobJournalStorageOptions.CompactionBlockCountThreshold)} must be positive.");
+            }
+
+            if (Options.CompactionRequiredBlockCountThreshold <= Options.CompactionBlockCountThreshold
+                || Options.CompactionRequiredBlockCountThreshold > MaxBlocksPerBlob)
+            {
+                throw new ArgumentOutOfRangeException(nameof(options), $"{nameof(AzureBlobJournalStorageOptions.CompactionRequiredBlockCountThreshold)} must exceed {nameof(AzureBlobJournalStorageOptions.CompactionBlockCountThreshold)} and be at most {MaxBlocksPerBlob}.");
+            }
+
             if (Options.MaxMetadataOnlyConflictRetries < 0)
             {
                 throw new ArgumentOutOfRangeException(nameof(options), $"{nameof(AzureBlobJournalStorageOptions.MaxMetadataOnlyConflictRetries)} must be non-negative.");
