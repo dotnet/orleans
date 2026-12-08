@@ -20,7 +20,23 @@ function Get-TestInventory {
         throw "Test discovery failed for $Solution ($Framework): exit code $LASTEXITCODE."
     }
 
-    $discovery = ($output -join [Environment]::NewLine) | ConvertFrom-Json
+    # SDK/test-platform diagnostics can precede the JSON document on stdout.
+    # Keep the entire document (and reject trailing garbage), rather than extracting
+    # arbitrary brace-delimited fragments from diagnostic text.
+    $lines = @(($output -join [Environment]::NewLine) -split '\r?\n')
+    $jsonStart = -1
+    for ($index = 0; $index -lt $lines.Count; $index++) {
+        if ($lines[$index] -match '^\s*\{') {
+            $jsonStart = $index
+            break
+        }
+    }
+    try {
+        if ($jsonStart -lt 0) { throw 'No JSON object was found in discovery output.' }
+        $discovery = ($lines[$jsonStart..($lines.Count - 1)] -join [Environment]::NewLine) | ConvertFrom-Json
+    } catch {
+        throw "Failed to parse test discovery for $Solution ($Framework): $($_.Exception.Message)$([Environment]::NewLine)Raw discovery output:$([Environment]::NewLine)$($output -join [Environment]::NewLine)"
+    }
     if ($discovery.version -cne '1.0') {
         throw "Unexpected test inventory version '$($discovery.version)'."
     }
