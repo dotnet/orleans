@@ -52,102 +52,167 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
             var implicitProperties = context.Options.AnalyzerConfigOptionsProvider.GlobalOptions.TryGetValue(
                 "build_property.Orleans_GenerateFieldIds", out var fieldIds) && fieldIds is "PublicProperties" or "1";
             var symbols = new SerializationSymbols(context.Compilation, grain, generateSerializer, implicitProperties);
-            var serializers = new LazySerializationSupport(context.Compilation, generateSerializer);
+            var serializers = SerializationSupport.Create(context.Compilation, generateSerializer, context.CancellationToken);
             context.RegisterSymbolAction(context => AnalyzeType(context, symbols, serializers), SymbolKind.NamedType);
         });
     }
 
-    private static void AnalyzeType(SymbolAnalysisContext context, SerializationSymbols symbols, LazySerializationSupport lazySerializers)
+    private static void AnalyzeType(SymbolAnalysisContext context, SerializationSymbols symbols, SerializationSupport serializers)
     {
         var type = (INamedTypeSymbol)context.Symbol;
-        if (type.TypeKind == TypeKind.Interface && symbols.IsGrainContract(type))
+        if (type.TypeKind == TypeKind.Interface)
         {
-            AnalyzeContracts(context, [type], type, symbols, lazySerializers.Get(context.CancellationToken));
+            if (symbols.IsGrainContract(type))
+            {
+                AnalyzeContracts(context, [type], type, symbols, serializers);
+            }
         }
-        else if (type.TypeKind == TypeKind.Class && symbols.IsGrainImplementation(type))
+        else if (type.TypeKind == TypeKind.Class && !type.IsStatic && symbols.IsGrainImplementation(type))
         {
-            var serializers = lazySerializers.Get(context.CancellationToken);
-
             // Source interfaces own their diagnostics. A grain class also checks contracts supplied by another assembly.
-            AnalyzeContracts(context, type.AllInterfaces.Where(contract => symbols.IsGrainContract(contract)
-                && (!contract.Locations.Any(static location => location.IsInSource)
-                    || !SymbolEqualityComparer.Default.Equals(contract, contract.OriginalDefinition))), type, symbols, serializers);
+            List<INamedTypeSymbol>? externalOrConstructedContracts = null;
+            var interfaces = type.AllInterfaces;
+            for (var i = 0; i < interfaces.Length; i++)
+            {
+                var contract = interfaces[i];
+                if (symbols.IsGrainContract(contract)
+                    && (!IsInSource(contract) || !SymbolEqualityComparer.Default.Equals(contract, contract.OriginalDefinition)))
+                {
+                    (externalOrConstructedContracts ??= []).Add(contract);
+                }
+            }
+
+            if (externalOrConstructedContracts is not null)
+            {
+                AnalyzeContracts(context, externalOrConstructedContracts, type, symbols, serializers);
+            }
 
             AnalyzeState(context, type, symbols, serializers);
         }
     }
 
-    private static void AnalyzeContracts(SymbolAnalysisContext context, IEnumerable<INamedTypeSymbol> contracts, INamedTypeSymbol owner,
+    private static bool IsInSource(ISymbol symbol)
+    {
+        var locations = symbol.Locations;
+        for (var i = 0; i < locations.Length; i++)
+        {
+            if (locations[i].IsInSource)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static void AnalyzeContracts(SymbolAnalysisContext context, IReadOnlyList<INamedTypeSymbol> contracts, INamedTypeSymbol owner,
         SerializationSymbols symbols, SerializationSupport serializers)
     {
-        var methods = new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default);
-        foreach (var contract in contracts)
-            foreach (var declaringType in contract.AllInterfaces.Prepend(contract))
+        HashSet<IMethodSymbol>? methods = null;
+        HashSet<INamedTypeSymbol>? inspectedInterfaces = null;
+        for (var c = 0; c < contracts.Count; c++)
+        {
+            var contract = contracts[c];
+            InspectInterface(contract, isRootContract: true);
+            var inherited = contract.AllInterfaces;
+            for (var j = 0; j < inherited.Length; j++)
             {
-                if (owner.TypeKind == TypeKind.Interface && !SymbolEqualityComparer.Default.Equals(declaringType, contract)
-                    && symbols.IsGrainContract(declaringType) && declaringType.Locations.Any(static location => location.IsInSource)
-                    && SymbolEqualityComparer.Default.Equals(declaringType, declaringType.OriginalDefinition))
+                InspectInterface(inherited[j], isRootContract: false);
+            }
+        }
+
+        void InspectInterface(INamedTypeSymbol declaringType, bool isRootContract)
+        {
+            if (symbols.IsWellKnownEmptyGrainInterface(declaringType))
+            {
+                return;
+            }
+
+            if (contracts.Count > 1 || !isRootContract)
+            {
+                inspectedInterfaces ??= new HashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default);
+                if (!inspectedInterfaces.Add(declaringType))
+                {
+                    return;
+                }
+            }
+
+            if (owner.TypeKind == TypeKind.Interface && !isRootContract
+                && symbols.IsGrainContract(declaringType) && IsInSource(declaringType)
+                && SymbolEqualityComparer.Default.Equals(declaringType, declaringType.OriginalDefinition))
+            {
+                return;
+            }
+
+            var members = declaringType.GetMembers();
+            for (var i = 0; i < members.Length; i++)
+            {
+                if (members[i] is not IMethodSymbol method
+                    || method.MethodKind != MethodKind.Ordinary || method.IsStatic
+                    || method.DeclaredAccessibility != Accessibility.Public)
                 {
                     continue;
                 }
 
-                foreach (var method in declaringType.GetMembers().OfType<IMethodSymbol>())
+                methods ??= new HashSet<IMethodSymbol>(SymbolEqualityComparer.Default);
+                if (!methods.Add(method))
                 {
-                    if (method.MethodKind != MethodKind.Ordinary || method.IsStatic
-                        || method.DeclaredAccessibility != Accessibility.Public || !methods.Add(method))
+                    continue;
+                }
+
+                var returnType = method.ReturnType;
+                if (!symbols.IsReturnWrapper(returnType) || returnType is INamedTypeSymbol { TypeArguments.Length: 1 })
+                {
+                    if (symbols.IsReturnWrapper(returnType) && returnType is INamedTypeSymbol { TypeArguments.Length: 1 } wrapper)
+                    {
+                        returnType = wrapper.TypeArguments[0];
+                    }
+
+                    AnalyzeGraph(context, returnType, new LocationSource(owner, method, null),
+                        method, ContractRule, symbols, serializers);
+                }
+
+                var parameters = method.Parameters;
+                for (var p = 0; p < parameters.Length; p++)
+                {
+                    var parameter = parameters[p];
+                    var declaredParameterType = parameter.OriginalDefinition.Type;
+                    if (symbols.IsCancellationToken(declaredParameterType))
                     {
                         continue;
                     }
 
-                    var implementation = owner.TypeKind == TypeKind.Class ? owner.FindImplementationForInterfaceMember(method) : null;
-                    var fallback = implementation?.Locations.FirstOrDefault(static location => location.IsInSource)
-                        ?? owner.Locations.First(static location => location.IsInSource);
-                    var declaration = method.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax(context.CancellationToken) as MethodDeclarationSyntax;
-                    var returnType = method.ReturnType;
-                    if (!symbols.IsReturnWrapper(returnType) || returnType is INamedTypeSymbol { TypeArguments.Length: 1 })
-                    {
-                        if (symbols.IsReturnWrapper(returnType) && returnType is INamedTypeSymbol { TypeArguments.Length: 1 } wrapper)
-                        {
-                            returnType = wrapper.TypeArguments[0];
-                        }
-
-                        AnalyzeGraph(context, returnType, declaration?.ReturnType.GetLocation() ?? fallback,
-                            method, ContractRule, symbols, serializers);
-                    }
-
-                    foreach (var parameter in method.Parameters)
-                    {
-                        if (symbols.IsCancellationToken(parameter.OriginalDefinition.Type))
-                        {
-                            continue;
-                        }
-
-                        var parameterSyntax = parameter.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax(context.CancellationToken) as ParameterSyntax;
-                        AnalyzeGraph(context, parameter.Type, parameterSyntax?.Type?.GetLocation() ?? fallback,
-                            method, ContractRule, symbols, serializers, parameter.OriginalDefinition.Type);
-                    }
+                    AnalyzeGraph(context, parameter.Type, new LocationSource(owner, method, parameter),
+                        method, ContractRule, symbols, serializers, declaredParameterType);
                 }
             }
+        }
     }
 
     private static void AnalyzeState(SymbolAnalysisContext context, INamedTypeSymbol grain,
         SerializationSymbols symbols, SerializationSupport serializers)
     {
-        var states = new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default);
-        for (var type = grain; type is not null; type = type.BaseType)
+        HashSet<ITypeSymbol>? states = null;
+        for (var type = grain;
+            type is { SpecialType: not SpecialType.System_Object } && !symbols.IsBaseGrainClass(type);
+            type = type.BaseType)
         {
             if (SymbolEqualityComparer.Default.Equals(type.OriginalDefinition, symbols.StatefulGrain))
             {
                 Check(type.TypeArguments[0], grain);
+                continue;
             }
 
-            foreach (var member in type.GetMembers())
+            var members = type.GetMembers();
+            for (var i = 0; i < members.Length; i++)
             {
+                var member = members[i];
                 if (member is IMethodSymbol { MethodKind: MethodKind.Constructor } constructor)
                 {
-                    foreach (var parameter in constructor.Parameters)
+                    var parameters = constructor.Parameters;
+                    for (var p = 0; p < parameters.Length; p++)
                     {
-                        CheckContainer(parameter.Type, parameter);
+                        CheckContainer(parameters[p].Type, parameters[p]);
                     }
                 }
                 else if (member is IFieldSymbol { IsStatic: false } field)
@@ -163,10 +228,18 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
 
         void CheckContainer(ITypeSymbol type, ISymbol member)
         {
-            if (type is INamedTypeSymbol named)
+            if (type is INamedTypeSymbol { SpecialType: SpecialType.None } named
+                && named.TypeKind is not (TypeKind.Enum or TypeKind.Delegate))
             {
-                foreach (var candidate in named.AllInterfaces.Prepend(named))
+                if (SymbolEqualityComparer.Default.Equals(named.OriginalDefinition, symbols.PersistentState))
                 {
+                    Check(named.TypeArguments[0], member);
+                }
+
+                var interfaces = named.AllInterfaces;
+                for (var i = 0; i < interfaces.Length; i++)
+                {
+                    var candidate = interfaces[i];
                     if (SymbolEqualityComparer.Default.Equals(candidate.OriginalDefinition, symbols.PersistentState))
                     {
                         Check(candidate.TypeArguments[0], member);
@@ -177,22 +250,28 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
 
         void Check(ITypeSymbol state, ISymbol member)
         {
+            states ??= new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default);
             if (states.Add(state))
             {
-                var location = member.Locations.FirstOrDefault(static location => location.IsInSource)
-                    ?? grain.Locations.First(static location => location.IsInSource);
-                AnalyzeGraph(context, state, location, grain, StateRule, symbols, serializers);
+                AnalyzeGraph(context, state, new LocationSource(grain, null, member), grain, StateRule, symbols, serializers);
             }
         }
     }
 
-    private static void AnalyzeGraph(SymbolAnalysisContext context, ITypeSymbol root, Location location, ISymbol owner,
+    private static void AnalyzeGraph(SymbolAnalysisContext context, ITypeSymbol root, LocationSource locationSource, ISymbol owner,
         DiagnosticDescriptor rule, SerializationSymbols symbols, SerializationSupport serializers,
         ITypeSymbol? rootDeclaredType = null)
     {
+        if (symbols.IsVerifiedCleanRoot(root, rootDeclaredType))
+        {
+            return;
+        }
+
         const int generatedFieldRequirementBit = 1 << 3;
         var pending = new Stack<PendingType>();
         var visited = new Dictionary<ITypeSymbol, int>(SymbolEqualityComparer.Default);
+        var reported = false;
+        Location? resolvedLocation = null;
         pending.Push(new(root, 0, SerializationSupport.Requirement.Field, null, rootDeclaredType));
         while (pending.Count > 0)
         {
@@ -246,8 +325,9 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
                     break;
                 }
 
-                foreach (var dependency in generatedDependencies)
+                for (var i = 0; i < generatedDependencies.Length; i++)
                 {
+                    var dependency = generatedDependencies[i];
                     pending.Push(new(dependency.Type, item.Depth + 1, dependency.Requirement, null));
                 }
 
@@ -280,8 +360,9 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
                         new(type, item.ConverterPath)));
                 }
 
-                foreach (var dependency in dependencies)
+                for (var i = 0; i < dependencies.Length; i++)
                 {
+                    var dependency = dependencies[i];
                     pending.Push(new(dependency.Type, item.Depth + 1, dependency.Requirement, null));
                 }
 
@@ -317,9 +398,9 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
 
                 if (taggedCases == SerializationSymbols.TaggedCaseStatus.UnionCases)
                 {
-                    foreach (var caseType in caseTypes)
+                    for (var i = 0; i < caseTypes.Length; i++)
                     {
-                        pending.Push(new(caseType, item.Depth + 1, SerializationSupport.Requirement.Field, null));
+                        pending.Push(new(caseTypes[i], item.Depth + 1, SerializationSupport.Requirement.Field, null));
                     }
 
                     continue;
@@ -332,9 +413,9 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
                 }
                 else if (taggedCases == SerializationSymbols.TaggedCaseStatus.ClosedHierarchyCases)
                 {
-                    foreach (var caseType in caseTypes)
+                    for (var i = 0; i < caseTypes.Length; i++)
                     {
-                        pending.Push(new(caseType, item.Depth + 1, SerializationSupport.Requirement.Field, null));
+                        pending.Push(new(caseTypes[i], item.Depth + 1, SerializationSupport.Requirement.Field, null));
                     }
                 }
             }
@@ -357,26 +438,33 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
                 Report(namedType, "its serialized schema is in metadata whose non-public members are unavailable; verify the producer's schema");
             }
 
-            var baseType = namedType.BaseType;
-            while (baseType is not null && symbols.IsSerializerTransparent(baseType))
-            {
-                baseType = baseType.BaseType;
-            }
-
-            if (baseType is { SpecialType: not SpecialType.System_Object and not SpecialType.System_ValueType })
+            var schema = symbols.GetSerializedModelSchema(namedType, attribute);
+            if (schema.EffectiveBaseType is { } baseType)
             {
                 pending.Push(new(baseType, item.Depth + 1, SerializationSupport.Requirement.Base, null));
             }
 
-            foreach (var (memberType, declaredMemberType) in symbols.GetSerializedMembers(namedType, attribute))
+            var serializedMembers = schema.Members;
+            for (var i = 0; i < serializedMembers.Length; i++)
             {
+                var (memberType, declaredMemberType) = serializedMembers[i];
                 pending.Push(new(memberType, item.Depth + 1, SerializationSupport.Requirement.Field, null, declaredMemberType));
             }
         }
 
-        void Report(ITypeSymbol type, string reason) => context.ReportDiagnostic(Diagnostic.Create(rule, location,
-            type.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat),
-            owner.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat), reason));
+        if (!reported)
+        {
+            symbols.MarkVerifiedCleanRoot(root, rootDeclaredType);
+        }
+
+        void Report(ITypeSymbol type, string reason)
+        {
+            reported = true;
+            resolvedLocation ??= locationSource.GetLocation(context.CancellationToken);
+            context.ReportDiagnostic(Diagnostic.Create(rule, resolvedLocation,
+                type.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat),
+                owner.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat), reason));
+        }
 
         static bool Contains(ConverterPath? path, ITypeSymbol type)
         {
@@ -389,36 +477,43 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
         }
     }
 
-    private sealed record PendingType(ITypeSymbol Type, int Depth, SerializationSupport.Requirement Requirement,
+    private readonly struct LocationSource(INamedTypeSymbol owner, IMethodSymbol? method, ISymbol? member)
+    {
+        public Location GetLocation(CancellationToken cancellationToken)
+        {
+            if (method is not null)
+            {
+                if (member is IParameterSymbol parameter)
+                {
+                    var parameterSyntax = parameter.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax(cancellationToken) as ParameterSyntax;
+                    if (parameterSyntax?.Type is { } parameterTypeSyntax)
+                    {
+                        return parameterTypeSyntax.GetLocation();
+                    }
+                }
+                else
+                {
+                    var declaration = method.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax(cancellationToken) as MethodDeclarationSyntax;
+                    if (declaration is not null)
+                    {
+                        return declaration.ReturnType.GetLocation();
+                    }
+                }
+
+                var implementation = owner.TypeKind == TypeKind.Class ? owner.FindImplementationForInterfaceMember(method) : null;
+                return implementation?.Locations.FirstOrDefault(static location => location.IsInSource)
+                    ?? owner.Locations.First(static location => location.IsInSource);
+            }
+
+            return member?.Locations.FirstOrDefault(static location => location.IsInSource)
+                ?? owner.Locations.First(static location => location.IsInSource);
+        }
+    }
+
+    private readonly record struct PendingType(ITypeSymbol Type, int Depth, SerializationSupport.Requirement Requirement,
         ConverterPath? ConverterPath, ITypeSymbol? DeclaredType = null);
 
     private sealed record ConverterPath(ITypeSymbol Type, ConverterPath? Parent);
-
-    private sealed class LazySerializationSupport(Compilation compilation, INamedTypeSymbol generateSerializer)
-    {
-        private readonly object _gate = new();
-        private SerializationSupport? _value;
-
-        public SerializationSupport Get(CancellationToken cancellationToken)
-        {
-            if (Volatile.Read(ref _value) is { } existing)
-            {
-                return existing;
-            }
-
-            lock (_gate)
-            {
-                if (_value is { } value)
-                {
-                    return value;
-                }
-
-                value = SerializationSupport.Create(compilation, generateSerializer, cancellationToken);
-                Volatile.Write(ref _value, value);
-                return value;
-            }
-        }
-    }
 
     private sealed class SerializationSymbols
     {
@@ -426,6 +521,7 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
         private readonly INamedTypeSymbol? _observer;
         private readonly INamedTypeSymbol? _addressable;
         private readonly INamedTypeSymbol? _grainBase;
+        private readonly INamedTypeSymbol? _grainClass;
         private readonly INamedTypeSymbol? _id;
         private readonly INamedTypeSymbol? _nonSerialized;
         private readonly INamedTypeSymbol? _serializerTransparent;
@@ -439,7 +535,10 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
         private readonly bool _metadataImportAll;
         private readonly HashSet<INamedTypeSymbol> _leaves = new(SymbolEqualityComparer.Default);
         private readonly HashSet<INamedTypeSymbol> _returnWrappers = new(SymbolEqualityComparer.Default);
+        private readonly HashSet<INamedTypeSymbol> _wellKnownEmptyGrainInterfaces = new(SymbolEqualityComparer.Default);
         private readonly ConcurrentDictionary<INamedTypeSymbol, ImmutableArray<INamedTypeSymbol>> _closedSubtypes = new(SymbolEqualityComparer.Default);
+        private readonly ConcurrentDictionary<(ITypeSymbol Type, ITypeSymbol? DeclaredType), byte> _verifiedCleanRoots = new(RootKeyComparer.Instance);
+        private readonly ConcurrentDictionary<INamedTypeSymbol, SerializedModelSchema> _serializedModels = new(SymbolEqualityComparer.Default);
         private static readonly PropertyInfo? IsClosedAccessor = typeof(ITypeSymbol).GetProperty("IsClosed");
         private static readonly PropertyInfo? IsUnionAccessor = typeof(ITypeSymbol).GetProperty("IsUnion");
         private static readonly PropertyInfo? UnionCaseTypesAccessor = typeof(ITypeSymbol).GetProperty("UnionCaseTypes");
@@ -457,6 +556,7 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
             _observer = compilation.GetTypeByMetadataName("Orleans.IGrainObserver");
             _addressable = compilation.GetTypeByMetadataName(Constants.IAddressibleFullyQualifiedName);
             _grainBase = compilation.GetTypeByMetadataName(Constants.IGrainBaseFullyQualifiedName);
+            _grainClass = compilation.GetTypeByMetadataName(Constants.GrainBaseFullyQualifiedName);
             _id = compilation.GetTypeByMetadataName(Constants.IdAttributeFullyQualifiedName);
             _nonSerialized = compilation.GetTypeByMetadataName(Constants.NonSerializedAttributeFullyQualifiedName);
             _serializerTransparent = compilation.GetTypeByMetadataName("Orleans.SerializerTransparentAttribute");
@@ -478,14 +578,66 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
             {
                 if (compilation.GetTypeByMetadataName(name) is { } type) _returnWrappers.Add(type);
             }
+
+            _wellKnownEmptyGrainInterfaces.Add(grain);
+            if (_observer is not null) _wellKnownEmptyGrainInterfaces.Add(_observer);
+            if (_addressable is not null) _wellKnownEmptyGrainInterfaces.Add(_addressable);
+            foreach (var name in new[] { "Orleans.IGrainWithGuidKey", "Orleans.IGrainWithIntegerKey",
+                "Orleans.IGrainWithStringKey", "Orleans.IGrainWithGuidCompoundKey", "Orleans.IGrainWithIntegerCompoundKey" })
+            {
+                if (compilation.GetTypeByMetadataName(name) is { } type) _wellKnownEmptyGrainInterfaces.Add(type);
+            }
         }
 
         public INamedTypeSymbol GenerateSerializer { get; }
         public IArrayTypeSymbol IntArrayType { get; }
         public INamedTypeSymbol? StatefulGrain { get; }
         public INamedTypeSymbol? PersistentState { get; }
-        public bool IsGrainContract(INamedTypeSymbol type) => Implements(type, _grain) || Implements(type, _observer);
-        public bool IsGrainImplementation(INamedTypeSymbol type) => IsGrainContract(type) || Implements(type, _grainBase);
+        public bool IsWellKnownEmptyGrainInterface(INamedTypeSymbol type) => _wellKnownEmptyGrainInterfaces.Contains(type);
+        public bool IsBaseGrainClass(INamedTypeSymbol type) => _grainClass is not null
+            && SymbolEqualityComparer.Default.Equals(type, _grainClass);
+        public bool IsVerifiedCleanRoot(ITypeSymbol root, ITypeSymbol? declaredType) => _verifiedCleanRoots.ContainsKey((root, declaredType));
+        public void MarkVerifiedCleanRoot(ITypeSymbol root, ITypeSymbol? declaredType) => _verifiedCleanRoots.TryAdd((root, declaredType), 0);
+
+        public bool IsGrainContract(INamedTypeSymbol type)
+        {
+            if (SymbolEqualityComparer.Default.Equals(type, _grain)
+                || _observer is not null && SymbolEqualityComparer.Default.Equals(type, _observer))
+            {
+                return true;
+            }
+
+            var interfaces = type.AllInterfaces;
+            for (var i = 0; i < interfaces.Length; i++)
+            {
+                var candidate = interfaces[i];
+                if (SymbolEqualityComparer.Default.Equals(candidate, _grain)
+                    || _observer is not null && SymbolEqualityComparer.Default.Equals(candidate, _observer))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        public bool IsGrainImplementation(INamedTypeSymbol type)
+        {
+            var interfaces = type.AllInterfaces;
+            for (var i = 0; i < interfaces.Length; i++)
+            {
+                var candidate = interfaces[i];
+                if (SymbolEqualityComparer.Default.Equals(candidate, _grain)
+                    || _observer is not null && SymbolEqualityComparer.Default.Equals(candidate, _observer)
+                    || _grainBase is not null && SymbolEqualityComparer.Default.Equals(candidate, _grainBase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
         public bool IsReturnWrapper(ITypeSymbol type) => type is INamedTypeSymbol named && _returnWrappers.Contains(named.OriginalDefinition);
         public bool IsCancellationToken(ITypeSymbol type) => _cancellationToken is not null
             && SymbolEqualityComparer.Default.Equals(type, _cancellationToken);
@@ -498,6 +650,27 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
             || _metadataImportAll
             || type.IsValueType && type.ContainingAssembly.Name == "Orleans.Serialization"
                 && type.ContainingNamespace.ToDisplayString() == "Orleans.Serialization.Codecs";
+
+        public SerializedModelSchema GetSerializedModelSchema(INamedTypeSymbol type, AttributeData attribute)
+        {
+            if (_serializedModels.TryGetValue(type, out var cached))
+            {
+                return cached;
+            }
+
+            var baseType = type.BaseType;
+            while (baseType is not null && IsSerializerTransparent(baseType))
+            {
+                baseType = baseType.BaseType;
+            }
+
+            var effectiveBase = baseType is { SpecialType: not SpecialType.System_Object and not SpecialType.System_ValueType }
+                ? baseType
+                : null;
+            var schema = new SerializedModelSchema(effectiveBase, GetSerializedMembers(type, attribute).ToImmutableArray());
+            _serializedModels.TryAdd(type, schema);
+            return schema;
+        }
 
         private static bool IsBuiltInSpecialType(SpecialType specialType) => specialType is
             SpecialType.System_Object or SpecialType.System_Void or SpecialType.System_Boolean or SpecialType.System_Char
@@ -596,18 +769,30 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
 
         private static IEnumerable<INamedTypeSymbol> GetDeclaredTypes(IAssemblySymbol assembly)
         {
-            var pending = new Stack<INamespaceOrTypeSymbol>();
-            pending.Push(assembly.GlobalNamespace);
-            while (pending.Count > 0)
+            var pendingNamespaces = new Stack<INamespaceSymbol>();
+            var pendingTypes = new Stack<INamedTypeSymbol>();
+            pendingNamespaces.Push(assembly.GlobalNamespace);
+            while (pendingNamespaces.Count > 0)
             {
-                var current = pending.Pop();
-                foreach (var member in current.GetMembers().OfType<INamespaceOrTypeSymbol>())
+                var currentNamespace = pendingNamespaces.Pop();
+                foreach (var childNamespace in currentNamespace.GetNamespaceMembers())
                 {
-                    pending.Push(member);
+                    pendingNamespaces.Push(childNamespace);
                 }
 
-                if (current is INamedTypeSymbol type)
+                foreach (var rootType in currentNamespace.GetTypeMembers())
                 {
+                    pendingTypes.Push(rootType);
+                }
+
+                while (pendingTypes.Count > 0)
+                {
+                    var type = pendingTypes.Pop();
+                    foreach (var nested in type.GetTypeMembers())
+                    {
+                        pendingTypes.Push(nested);
+                    }
+
                     yield return type;
                 }
             }
@@ -647,12 +832,48 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
                 : null;
         }
 
-        private static bool Implements(INamedTypeSymbol type, INamedTypeSymbol? contract) => contract is not null
-            && (SymbolEqualityComparer.Default.Equals(type, contract)
-                || type.AllInterfaces.Any(candidate => SymbolEqualityComparer.Default.Equals(candidate, contract)));
+        private static bool Implements(INamedTypeSymbol type, INamedTypeSymbol? contract)
+        {
+            if (contract is null)
+            {
+                return false;
+            }
 
-        public AttributeData? GetAttribute(ISymbol symbol, INamedTypeSymbol? attribute) => symbol.GetAttributes()
-            .FirstOrDefault(candidate => SymbolEqualityComparer.Default.Equals(candidate.AttributeClass, attribute));
+            if (SymbolEqualityComparer.Default.Equals(type, contract))
+            {
+                return true;
+            }
+
+            var interfaces = type.AllInterfaces;
+            for (var i = 0; i < interfaces.Length; i++)
+            {
+                if (SymbolEqualityComparer.Default.Equals(interfaces[i], contract))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        public AttributeData? GetAttribute(ISymbol symbol, INamedTypeSymbol? attribute)
+        {
+            if (attribute is null)
+            {
+                return null;
+            }
+
+            var attributes = symbol.GetAttributes();
+            for (var i = 0; i < attributes.Length; i++)
+            {
+                if (SymbolEqualityComparer.Default.Equals(attributes[i].AttributeClass, attribute))
+                {
+                    return attributes[i];
+                }
+            }
+
+            return null;
+        }
 
         private bool IsNonSerialized(ISymbol member)
         {
@@ -765,6 +986,22 @@ public sealed class GrainContractSerializationAnalyzer : DiagnosticAnalyzer
         {
             name = name.TrimStart('_');
             return name.Length > 0 && char.IsUpper(name[0]) ? char.ToLowerInvariant(name[0]) + name.Substring(1) : name;
+        }
+
+        public readonly record struct SerializedModelSchema(INamedTypeSymbol? EffectiveBaseType,
+            ImmutableArray<(ITypeSymbol Type, ITypeSymbol DeclaredType)> Members);
+
+        private sealed class RootKeyComparer : IEqualityComparer<(ITypeSymbol Type, ITypeSymbol? DeclaredType)>
+        {
+            public static readonly RootKeyComparer Instance = new();
+
+            public bool Equals((ITypeSymbol Type, ITypeSymbol? DeclaredType) x, (ITypeSymbol Type, ITypeSymbol? DeclaredType) y) =>
+                SymbolEqualityComparer.Default.Equals(x.Type, y.Type)
+                && SymbolEqualityComparer.Default.Equals(x.DeclaredType, y.DeclaredType);
+
+            public int GetHashCode((ITypeSymbol Type, ITypeSymbol? DeclaredType) obj) =>
+                unchecked((SymbolEqualityComparer.Default.GetHashCode(obj.Type) * 397)
+                    ^ (obj.DeclaredType is not null ? SymbolEqualityComparer.Default.GetHashCode(obj.DeclaredType) : 0));
         }
     }
 }

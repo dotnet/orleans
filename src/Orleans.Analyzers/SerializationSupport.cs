@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using System.Collections.Generic;
 using System.Linq;
@@ -22,6 +23,7 @@ internal sealed class SerializationSupport
     private readonly List<Registration> _arrayRegistrations = [];
     private readonly HashSet<ITypeSymbol> _staticCodecTargets = new(SymbolEqualityComparer.Default);
     private readonly Dictionary<INamedTypeSymbol, GeneratedCodecInfo> _wellKnownCodecs = new(SymbolEqualityComparer.Default);
+    private readonly ConcurrentDictionary<(ITypeSymbol Type, Requirement Requirement), SupportResult> _supportCache = new(SupportKeyComparer.Instance);
     private readonly GeneratedCodecInfo? _arrayCodecInfo;
 
     private SerializationSupport(Compilation compilation, INamedTypeSymbol generateSerializer,
@@ -58,6 +60,8 @@ internal sealed class SerializationSupport
         var result = new SerializationSupport(compilation, generateSerializer, arrayCodecInfo);
         PopulateStaticCodecTargets(compilation, result._staticCodecTargets);
         PopulateWellKnownCodecs(compilation, fieldCodec, baseCodec, valueSerializer, result._wellKnownCodecs);
+        var pendingNamespaces = new Stack<INamespaceSymbol>();
+        var pendingTypes = new Stack<INamedTypeSymbol>();
         foreach (var assembly in compilation.SourceModule.ReferencedAssemblySymbols.Prepend(compilation.Assembly))
         {
             // Assemblies without a reference to the annotations cannot declare a registration.
@@ -67,75 +71,133 @@ internal sealed class SerializationSupport
                 continue;
             }
 
-            var pending = new Stack<INamespaceOrTypeSymbol>();
-            pending.Push(assembly.GlobalNamespace);
-            while (pending.Count > 0)
+            var isBuiltInSerialization = assembly.Name == "Orleans.Serialization";
+            pendingNamespaces.Push(assembly.GlobalNamespace);
+            while (pendingNamespaces.Count > 0)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var current = pending.Pop();
-                if (current is INamedTypeSymbol container
-                    && container.DeclaredAccessibility is not (Accessibility.Public or Accessibility.Internal))
+                var currentNamespace = pendingNamespaces.Pop();
+                foreach (var childNamespace in currentNamespace.GetNamespaceMembers())
                 {
-                    continue;
+                    pendingNamespaces.Push(childNamespace);
                 }
 
-                foreach (var member in current.GetMembers().OfType<INamespaceOrTypeSymbol>()) pending.Push(member);
-                if (current is not INamedTypeSymbol type || type.IsAbstract
-                    || type.TypeKind is not (TypeKind.Class or TypeKind.Struct)) continue;
-                var serializer = HasAttribute(type, registerSerializer);
-                var surrogateConverter = HasAttribute(type, registerConverter);
-                if (!serializer && !surrogateConverter) continue;
-                var supportsDerivedTypes = derivedTypeCodec is not null && type.AllInterfaces.Any(candidate =>
-                    SymbolEqualityComparer.Default.Equals(candidate, derivedTypeCodec));
-                foreach (var implemented in type.AllInterfaces)
+                foreach (var rootType in currentNamespace.GetTypeMembers())
                 {
-                    var kind = serializer && SymbolEqualityComparer.Default.Equals(implemented.OriginalDefinition, fieldCodec)
-                        ? RegistrationKind.FieldCodec
-                        : serializer && SymbolEqualityComparer.Default.Equals(implemented.OriginalDefinition, baseCodec)
-                            ? RegistrationKind.BaseCodec
-                            : serializer && SymbolEqualityComparer.Default.Equals(implemented.OriginalDefinition, valueSerializer)
-                                ? RegistrationKind.ValueSerializer
-                                : surrogateConverter && SymbolEqualityComparer.Default.Equals(implemented.OriginalDefinition, converter)
-                                    ? RegistrationKind.Converter
-                                    : (RegistrationKind?)null;
-                    if (kind is { } registrationKind && implemented.TypeArguments[0] is { } target
-                        && target is INamedTypeSymbol or IArrayTypeSymbol or ITypeParameterSymbol)
+                    pendingTypes.Push(rootType);
+                }
+
+                while (pendingTypes.Count > 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var type = pendingTypes.Pop();
+                    if (type.DeclaredAccessibility is not (Accessibility.Public or Accessibility.Internal))
                     {
-                        if (target.SpecialType == SpecialType.System_Object)
-                        {
-                            continue;
-                        }
+                        continue;
+                    }
 
-                        if (registrationKind == RegistrationKind.FieldCodec && target is IArrayTypeSymbol
-                            && arrayCodec is not null && SymbolEqualityComparer.Default.Equals(type.OriginalDefinition, arrayCodec))
-                        {
-                            continue;
-                        }
+                    foreach (var nested in type.GetTypeMembers())
+                    {
+                        pendingTypes.Push(nested);
+                    }
 
-                        var registration = new Registration(target,
-                            registrationKind == RegistrationKind.Converter ? implemented.TypeArguments[1] : null,
-                            assembly.Name == "Orleans.Serialization"
-                                ? GetCodecDependencies(type, fieldCodec, baseCodec, valueSerializer)
-                                : ImmutableArray<CodecDependency>.Empty,
-                            type, registrationKind,
-                            supportsDerivedTypes && registrationKind == RegistrationKind.FieldCodec);
-                        if (target is IArrayTypeSymbol)
+                    if (type.IsAbstract || type.TypeKind is not (TypeKind.Class or TypeKind.Struct))
+                    {
+                        continue;
+                    }
+
+                    var serializer = false;
+                    var surrogateConverter = false;
+                    foreach (var attr in type.GetAttributes())
+                    {
+                        var attrClass = attr.AttributeClass;
+                        if (registerSerializer is not null && SymbolEqualityComparer.Default.Equals(attrClass, registerSerializer))
                         {
-                            result._arrayRegistrations.Add(registration);
+                            serializer = true;
                         }
-                        else if (target is ITypeParameterSymbol)
+                        else if (registerConverter is not null && SymbolEqualityComparer.Default.Equals(attrClass, registerConverter))
                         {
-                            result._parameterRegistrations.Add(registration);
+                            surrogateConverter = true;
                         }
-                        else
+                    }
+
+                    if (!serializer && !surrogateConverter) continue;
+
+                    var allInterfaces = type.AllInterfaces;
+                    var supportsDerivedTypes = false;
+                    if (serializer && derivedTypeCodec is not null)
+                    {
+                        for (var i = 0; i < allInterfaces.Length; i++)
                         {
-                            var namedTarget = (INamedTypeSymbol)target;
-                            if (!result._registrations.TryGetValue(namedTarget.OriginalDefinition, out var registrations))
+                            if (SymbolEqualityComparer.Default.Equals(allInterfaces[i], derivedTypeCodec))
                             {
-                                result._registrations.Add(namedTarget.OriginalDefinition, registrations = []);
+                                supportsDerivedTypes = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    var implementationTypeParameters = GetTypeParameters(type);
+                    var builtInDependencies = isBuiltInSerialization
+                        ? GetCodecDependencies(type, fieldCodec, baseCodec, valueSerializer)
+                        : ImmutableArray<CodecDependency>.Empty;
+
+                    for (var i = 0; i < allInterfaces.Length; i++)
+                    {
+                        var implemented = allInterfaces[i];
+                        if (!implemented.IsGenericType)
+                        {
+                            continue;
+                        }
+
+                        var originalDefinition = implemented.OriginalDefinition;
+                        var kind = serializer && SymbolEqualityComparer.Default.Equals(originalDefinition, fieldCodec)
+                            ? RegistrationKind.FieldCodec
+                            : serializer && SymbolEqualityComparer.Default.Equals(originalDefinition, baseCodec)
+                                ? RegistrationKind.BaseCodec
+                                : serializer && SymbolEqualityComparer.Default.Equals(originalDefinition, valueSerializer)
+                                    ? RegistrationKind.ValueSerializer
+                                    : surrogateConverter && SymbolEqualityComparer.Default.Equals(originalDefinition, converter)
+                                        ? RegistrationKind.Converter
+                                        : (RegistrationKind?)null;
+                        if (kind is { } registrationKind && implemented.TypeArguments[0] is { } target
+                            && target is INamedTypeSymbol or IArrayTypeSymbol or ITypeParameterSymbol)
+                        {
+                            if (target.SpecialType == SpecialType.System_Object)
+                            {
+                                continue;
                             }
 
-                            registrations.Add(registration);
+                            if (registrationKind == RegistrationKind.FieldCodec && target is IArrayTypeSymbol
+                                && arrayCodec is not null && SymbolEqualityComparer.Default.Equals(type.OriginalDefinition, arrayCodec))
+                            {
+                                continue;
+                            }
+
+                            var registration = new Registration(target,
+                                registrationKind == RegistrationKind.Converter ? implemented.TypeArguments[1] : null,
+                                builtInDependencies,
+                                implementationTypeParameters,
+                                registrationKind,
+                                supportsDerivedTypes && registrationKind == RegistrationKind.FieldCodec);
+                            if (target is IArrayTypeSymbol)
+                            {
+                                result._arrayRegistrations.Add(registration);
+                            }
+                            else if (target is ITypeParameterSymbol)
+                            {
+                                result._parameterRegistrations.Add(registration);
+                            }
+                            else
+                            {
+                                var namedTarget = (INamedTypeSymbol)target;
+                                if (!result._registrations.TryGetValue(namedTarget.OriginalDefinition, out var registrations))
+                                {
+                                    result._registrations.Add(namedTarget.OriginalDefinition, registrations = []);
+                                }
+
+                                registrations.Add(registration);
+                            }
                         }
                     }
                 }
@@ -228,16 +290,32 @@ internal sealed class SerializationSupport
             return true;
         }
 
-        var candidates = new List<SupportCandidate>();
+        var key = (type, requirement);
+        if (!_supportCache.TryGetValue(key, out var result))
+        {
+            result = ComputeSupport(type, requirement);
+            _supportCache.TryAdd(key, result);
+        }
+        dependencies = result.Dependencies;
+        surrogate = result.Surrogate;
+        ambiguous = result.Ambiguous;
+        exceededLimit = result.ExceededLimit;
+        return result.Found;
+    }
+
+    private SupportResult ComputeSupport(ITypeSymbol type, Requirement requirement)
+    {
+        List<SupportCandidate>? candidates = null;
         if (type is INamedTypeSymbol named)
         {
             AddMatches(named, false);
-            foreach (var registration in _parameterRegistrations)
+            for (var i = 0; i < _parameterRegistrations.Count; i++)
             {
-                AddCandidate(registration, named, false);
+                AddCandidate(_parameterRegistrations[i], named, false);
             }
 
-            if (requirement == Requirement.Field && named.IsReferenceType)
+            // Derived-type base fallback has priority 4, so it can never outrank a direct match (priorities 0..3).
+            if (candidates is null && requirement == Requirement.Field && named.IsReferenceType)
             {
                 for (var baseType = named.BaseType;
                     baseType is { SpecialType: not SpecialType.System_Object };
@@ -252,95 +330,102 @@ internal sealed class SerializationSupport
         }
         else if (type is IArrayTypeSymbol array)
         {
-            foreach (var registration in _arrayRegistrations)
+            for (var i = 0; i < _arrayRegistrations.Count; i++)
             {
-                AddCandidate(registration, array, false);
+                AddCandidate(_arrayRegistrations[i], array, false);
             }
 
-            foreach (var registration in _parameterRegistrations)
+            for (var i = 0; i < _parameterRegistrations.Count; i++)
             {
-                AddCandidate(registration, array, false);
+                AddCandidate(_parameterRegistrations[i], array, false);
             }
         }
 
-        if (candidates.Count > 0)
+        if (candidates is { Count: > 0 })
         {
-            var best = candidates.Min(static candidate => candidate.Priority);
-            var bestSpecificity = candidates.Where(candidate => candidate.Priority == best)
-                .Min(static candidate => candidate.TargetSpecificity);
-            var selected = candidates.First(candidate => candidate.Priority == best
-                && candidate.TargetSpecificity == bestSpecificity);
-            var equalPriorityConverters = selected.Registration.Kind == RegistrationKind.Converter
-                ? candidates.Where(candidate => candidate.Priority == best
-                    && candidate.TargetSpecificity == bestSpecificity
-                    && candidate.Registration.Kind == RegistrationKind.Converter).ToList()
-                : null;
-            exceededLimit = equalPriorityConverters is not null
-                ? equalPriorityConverters.Any(static candidate => candidate.ExceededLimit)
-                : selected.ExceededLimit;
-            ambiguous = !exceededLimit
-                && equalPriorityConverters is not null
-                && equalPriorityConverters.Any(candidate =>
-                    !SymbolEqualityComparer.Default.Equals(candidate.Surrogate, selected.Surrogate));
-            dependencies = exceededLimit ? ImmutableArray<CodecDependency>.Empty : selected.Dependencies;
-            surrogate = ambiguous || exceededLimit ? null : selected.Surrogate;
-            return true;
+            var selected = SelectBest(candidates);
+            var exceededLimit = selected.ExceededLimit;
+            var ambiguous = false;
+            if (selected.Registration.Kind == RegistrationKind.Converter)
+            {
+                for (var i = 0; i < candidates.Count; i++)
+                {
+                    var candidate = candidates[i];
+                    if (candidate.Priority != selected.Priority
+                        || candidate.TargetSpecificity != selected.TargetSpecificity
+                        || candidate.Registration.Kind != RegistrationKind.Converter)
+                    {
+                        continue;
+                    }
+
+                    if (candidate.ExceededLimit)
+                    {
+                        exceededLimit = true;
+                        ambiguous = false;
+                        break;
+                    }
+
+                    if (!SymbolEqualityComparer.Default.Equals(candidate.Surrogate, selected.Surrogate))
+                    {
+                        ambiguous = true;
+                    }
+                }
+            }
+
+            return new(
+                Found: true,
+                Dependencies: exceededLimit ? ImmutableArray<CodecDependency>.Empty : selected.Dependencies,
+                Surrogate: ambiguous || exceededLimit ? null : selected.Surrogate,
+                Ambiguous: ambiguous,
+                ExceededLimit: exceededLimit);
         }
 
-        dependencies = ImmutableArray<CodecDependency>.Empty;
-        surrogate = null;
-        ambiguous = false;
-        exceededLimit = false;
-        return false;
+        return SupportResult.NotFound;
 
         bool AddMatches(INamedTypeSymbol candidateType, bool derivedType)
         {
-            var matches = new List<SupportCandidate>();
+            List<SupportCandidate>? matches = null;
             if (_registrations.TryGetValue(candidateType.OriginalDefinition, out var registrations))
             {
-                foreach (var registration in registrations)
+                for (var i = 0; i < registrations.Count; i++)
                 {
-                    if (TryCreateCandidate(registration, candidateType, false, out var candidate))
+                    if (TryCreateCandidate(registrations[i], candidateType, false, out var candidate))
                     {
-                        matches.Add(candidate);
+                        (matches ??= []).Add(candidate);
                     }
                 }
             }
 
             if (derivedType)
             {
-                foreach (var registration in _parameterRegistrations)
+                for (var i = 0; i < _parameterRegistrations.Count; i++)
                 {
-                    if (TryCreateCandidate(registration, candidateType, false, out var candidate))
+                    if (TryCreateCandidate(_parameterRegistrations[i], candidateType, false, out var candidate))
                     {
-                        matches.Add(candidate);
+                        (matches ??= []).Add(candidate);
                     }
                 }
             }
 
             var hasGenerated = derivedType && HasAttribute(candidateType, _generateSerializer);
-            if (matches.Count == 0) return hasGenerated;
+            if (matches is null) return hasGenerated;
             if (!derivedType)
             {
-                candidates.AddRange(matches);
+                (candidates ??= []).AddRange(matches);
                 return true;
             }
 
             // The runtime selects a codec for the nearest constructed base before checking whether it supports derived values.
             // A non-derived named, generated, or parameter-target registration on a base therefore blocks farther fallback.
-            var bestPriority = matches.Min(static candidate => candidate.Priority);
-            var bestSpecificity = matches.Where(candidate => candidate.Priority == bestPriority)
-                .Min(static candidate => candidate.TargetSpecificity);
-            if (hasGenerated && (bestPriority > 0 || bestSpecificity > 0))
+            var selected = SelectBest(matches);
+            if (hasGenerated && (selected.Priority > 0 || selected.TargetSpecificity > 0))
             {
                 return true;
             }
 
-            var selected = matches.First(candidate => candidate.Priority == bestPriority
-                && candidate.TargetSpecificity == bestSpecificity);
             if (selected.Registration.SupportsDerivedTypes)
             {
-                candidates.Add(selected with { Priority = Priority(selected.Registration.Kind, requirement, true) });
+                (candidates ??= []).Add(selected with { Priority = Priority(selected.Registration.Kind, requirement, true) });
             }
 
             return true;
@@ -350,7 +435,7 @@ internal sealed class SerializationSupport
         {
             if (TryCreateCandidate(registration, candidateType, derivedType, out var candidate))
             {
-                candidates.Add(candidate);
+                (candidates ??= []).Add(candidate);
             }
         }
 
@@ -363,29 +448,73 @@ internal sealed class SerializationSupport
                 return false;
             }
 
-            var arguments = new Dictionary<ITypeParameterSymbol, ITypeSymbol>(SymbolEqualityComparer.Default);
-            if (!Matches(registration.Target, candidateType, arguments))
+            Dictionary<ITypeParameterSymbol, ITypeSymbol>? arguments = null;
+            if (registration.TypeParameters.IsEmpty)
             {
-                candidate = null!;
-                return false;
+                if (!SymbolEqualityComparer.Default.Equals(registration.Target, candidateType))
+                {
+                    candidate = null!;
+                    return false;
+                }
+            }
+            else
+            {
+                arguments = new Dictionary<ITypeParameterSymbol, ITypeSymbol>(SymbolEqualityComparer.Default);
+                if (!Matches(registration.Target, candidateType, arguments))
+                {
+                    candidate = null!;
+                    return false;
+                }
+
+                // Do not infer support from a constrained open registration for an ineligible construction.
+                for (var i = 0; i < registration.TypeParameters.Length; i++)
+                {
+                    var parameter = registration.TypeParameters[i];
+                    if (!arguments.TryGetValue(parameter, out var argument) || !SatisfiesConstraints(parameter, argument))
+                    {
+                        candidate = null!;
+                        return false;
+                    }
+                }
             }
 
-            // Do not infer support from a constrained open registration for an ineligible construction.
-            if (GetTypeParameters(registration.Implementation).Any(parameter =>
-                !arguments.TryGetValue(parameter, out var argument) || !SatisfiesConstraints(parameter, argument)))
-            {
-                candidate = null!;
-                return false;
-            }
-
-            var targetSpecificity = SymbolEqualityComparer.Default.Equals(registration.Target, candidateType) ? 0
+            var targetSpecificity = registration.TypeParameters.IsEmpty || SymbolEqualityComparer.Default.Equals(registration.Target, candidateType) ? 0
                 : registration.Target is ITypeParameterSymbol ? 2
                 : 1;
-            var surrogateExceededLimit = !TrySubstitute(registration.Surrogate, arguments, out var substitutedSurrogate);
-            var dependenciesExceededLimit = !TrySubstituteDependencies(registration.Dependencies, arguments, out var substitutedDependencies);
+            ITypeSymbol? substitutedSurrogate;
+            ImmutableArray<CodecDependency> substitutedDependencies;
+            var surrogateExceededLimit = false;
+            var dependenciesExceededLimit = false;
+            if (arguments is null)
+            {
+                substitutedSurrogate = registration.Surrogate;
+                substitutedDependencies = registration.Dependencies;
+            }
+            else
+            {
+                surrogateExceededLimit = !TrySubstitute(registration.Surrogate, arguments, out substitutedSurrogate);
+                dependenciesExceededLimit = !TrySubstituteDependencies(registration.Dependencies, arguments, out substitutedDependencies);
+            }
+
             candidate = new(registration, Priority(registration.Kind, requirement, derivedType),
                 targetSpecificity, substitutedSurrogate, surrogateExceededLimit || dependenciesExceededLimit, substitutedDependencies);
             return true;
+        }
+
+        static SupportCandidate SelectBest(List<SupportCandidate> items)
+        {
+            var best = items[0];
+            for (var i = 1; i < items.Count; i++)
+            {
+                var current = items[i];
+                if (current.Priority < best.Priority
+                    || current.Priority == best.Priority && current.TargetSpecificity < best.TargetSpecificity)
+                {
+                    best = current;
+                }
+            }
+
+            return best;
         }
     }
 
@@ -538,15 +667,39 @@ internal sealed class SerializationSupport
             _ => int.MaxValue
         };
 
-    private static bool HasAttribute(INamedTypeSymbol type, INamedTypeSymbol? attribute) => attribute is not null
-        && type.GetAttributes().Any(candidate => SymbolEqualityComparer.Default.Equals(candidate.AttributeClass, attribute));
-
-    private static IEnumerable<ITypeParameterSymbol> GetTypeParameters(INamedTypeSymbol type)
+    private static bool HasAttribute(INamedTypeSymbol type, INamedTypeSymbol? attribute)
     {
+        if (attribute is null)
+        {
+            return false;
+        }
+
+        var attributes = type.GetAttributes();
+        for (var i = 0; i < attributes.Length; i++)
+        {
+            if (SymbolEqualityComparer.Default.Equals(attributes[i].AttributeClass, attribute))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static ImmutableArray<ITypeParameterSymbol> GetTypeParameters(INamedTypeSymbol type)
+    {
+        if (!type.IsGenericType)
+        {
+            return ImmutableArray<ITypeParameterSymbol>.Empty;
+        }
+
+        var builder = ImmutableArray.CreateBuilder<ITypeParameterSymbol>();
         for (var declaringType = type; declaringType is not null; declaringType = declaringType.ContainingType)
         {
-            foreach (var parameter in declaringType.TypeParameters) yield return parameter;
+            builder.AddRange(declaringType.TypeParameters);
         }
+
+        return builder.ToImmutable();
     }
 
     private static bool Matches(ITypeSymbol pattern, ITypeSymbol type, Dictionary<ITypeParameterSymbol, ITypeSymbol> arguments)
@@ -726,8 +879,25 @@ internal sealed class SerializationSupport
     private sealed record GeneratedCodecInfo(INamedTypeSymbol Implementation, ImmutableArray<CodecDependency> Dependencies);
 
     private sealed record Registration(ITypeSymbol Target, ITypeSymbol? Surrogate, ImmutableArray<CodecDependency> Dependencies,
-        INamedTypeSymbol Implementation, RegistrationKind Kind, bool SupportsDerivedTypes);
+        ImmutableArray<ITypeParameterSymbol> TypeParameters, RegistrationKind Kind, bool SupportsDerivedTypes);
 
     private sealed record SupportCandidate(Registration Registration, int Priority, int TargetSpecificity, ITypeSymbol? Surrogate,
         bool ExceededLimit, ImmutableArray<CodecDependency> Dependencies);
+
+    private readonly record struct SupportResult(bool Found, ImmutableArray<CodecDependency> Dependencies, ITypeSymbol? Surrogate,
+        bool Ambiguous, bool ExceededLimit)
+    {
+        public static SupportResult NotFound => new(false, ImmutableArray<CodecDependency>.Empty, null, false, false);
+    }
+
+    private sealed class SupportKeyComparer : IEqualityComparer<(ITypeSymbol Type, Requirement Requirement)>
+    {
+        public static readonly SupportKeyComparer Instance = new();
+
+        public bool Equals((ITypeSymbol Type, Requirement Requirement) x, (ITypeSymbol Type, Requirement Requirement) y) =>
+            x.Requirement == y.Requirement && SymbolEqualityComparer.Default.Equals(x.Type, y.Type);
+
+        public int GetHashCode((ITypeSymbol Type, Requirement Requirement) obj) =>
+            unchecked((SymbolEqualityComparer.Default.GetHashCode(obj.Type) * 397) ^ (int)obj.Requirement);
+    }
 }
