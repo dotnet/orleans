@@ -13,11 +13,13 @@ Reminders are durable schedules with volatile local execution. A reminder row is
 
 `ReminderRegistry` validates names, due times, periods, and the configured minimum period before forwarding the operation to the grain service for the grain's current owner. `LocalReminderService` performs a responsibility check, upserts the row, and reconciles its local entry using the returned ETag. Conditional removal succeeds for the matching ETag and preserves newer registrations.
 
-The reminder service is a grain service attached to the consistent ring. Ownership changes when membership changes; a new owner reconstructs responsibility from the durable row during its next table read.
+The reminder service is a grain service attached to the consistent ring. Ownership changes when membership changes. Each service immediately stops reminders outside its new ownership and queues reads of newly acquired ranges. Notifications which preserve or reduce ownership reuse the already loaded schedules.
 
 ## Refresh and reconciliation
 
-After the reminder table starts successfully, the service refreshes the ring range periodically. Reads are staggered and retried during initialization. Each refresh reads the range, compares the table sequence with local mutations, starts or updates owned entries whose next tick is within <xref:Orleans.Hosting.ReminderOptions.ReminderLoadingWindow>, and stops entries which disappeared, moved elsewhere, or no longer fall within the loading window. A local sequence prevents a concurrent registration or removal from being overwritten by an older refresh result.
+After the reminder table starts successfully, the service loads its owned ranges and periodically refreshes them in full. The periodic refresh loop staggers its first tick and backs off after refresh failures. Each read compares the table sequence with local mutations, starts or updates owned entries whose next tick is within <xref:Orleans.Hosting.ReminderOptions.ReminderLoadingWindow>, and stops entries which disappeared or no longer fall within the loading window. A local sequence prevents a concurrent registration or removal from being overwritten by an older read result.
+
+Startup, ownership changes, and periodic refreshes share one reconciliation worker per silo, with one range read in flight at a time. Full refresh requests coalesce and subsume queued reads. Membership changes clip queued work to current ownership and add acquired ranges. Failed reads retain their still-owned coverage for a subsequent reconciliation attempt. When ownership changes during a read, its result is discarded and its still-owned portion is queued again, including ranges lost and reacquired before the read completes.
 
 The reminder table contract returns every row in the owner's consistent-hash range. A refresh therefore transfers and materializes all owned rows before applying the loading window. Resident schedules scale with reminders due within the window, while refresh I/O, deserialization, and peak allocations scale with all reminders owned by the silo.
 
