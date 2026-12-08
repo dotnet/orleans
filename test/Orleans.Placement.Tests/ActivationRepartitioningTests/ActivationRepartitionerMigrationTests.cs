@@ -43,6 +43,25 @@ public class ActivationRepartitionerMigrationTests(ActivationRepartitionerMigrat
         }
     }
 
+    [Fact]
+    public async Task FinalizeProtocol_PreservesActivation_WhenNoAlternativeSiloExists()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var services = PrimarySilo.SiloHost.Services;
+        var directory = services.GetRequiredService<ActivationDirectory>();
+        var repartitioner = services.GetRequiredService<ActivationRepartitioner>();
+        var grain = _fixture.GrainFactory.GetGrain<IRepartitionerMigrationProbe>(Guid.NewGuid());
+        var before = await grain.GetAddress().WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
+        var activation = Assert.IsType<ActivationData>(directory.FindTarget(grain.GetGrainId()));
+
+        await repartitioner.FinalizeProtocol([grain.GetGrainId()], [], SiloAddress.Zero, [])
+            .WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+
+        Assert.Equal(ActivationState.Active, activation.State);
+        Assert.False(activation.Deactivated.IsCompleted);
+        Assert.Equal(before, await grain.GetAddress().WaitAsync(TimeSpan.FromSeconds(10), cancellationToken));
+    }
+
     public class Fixture : BaseTestClusterFixture
     {
         protected override void ConfigureTestCluster(TestClusterBuilder builder)
@@ -91,4 +110,14 @@ public class ActivationRepartitionerMigrationTests(ActivationRepartitionerMigrat
         public object? GetComponent(Type componentType) => null;
         public bool Equals(IGrainContext? other) => ReferenceEquals(this, other);
     }
+}
+
+public interface IRepartitionerMigrationProbe : IGrainWithGuidKey
+{
+    Task<GrainAddress> GetAddress();
+}
+
+public sealed class RepartitionerMigrationProbe : Grain, IRepartitionerMigrationProbe
+{
+    public Task<GrainAddress> GetAddress() => Task.FromResult(GrainContext.Address);
 }

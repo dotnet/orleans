@@ -944,10 +944,79 @@ internal sealed partial class ActivationData :
         }
     }
 
-    public void Migrate(Dictionary<string, object>? requestContext, CancellationToken cancellationToken = default) =>
-        TryStartMigration(requestContext, cancellationToken);
+    public void Migrate(Dictionary<string, object>? requestContext, CancellationToken cancellationToken = default)
+    {
+        var capturedRequestContext = requestContext is { Count: > 0 } ? new Dictionary<string, object>(requestContext) : null;
+        var migrationTask = TryMigrateAsync(capturedRequestContext, cancellationToken);
+        if (!migrationTask.IsCompletedSuccessfully)
+        {
+            ObserveMigrationAsync(migrationTask, cancellationToken).Ignore();
+        }
+    }
 
-    internal bool TryStartMigration(Dictionary<string, object>? requestContext, CancellationToken cancellationToken = default)
+    private async Task ObserveMigrationAsync(ValueTask<bool> migrationTask, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await migrationTask.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception exception)
+        {
+            LogErrorSelectingMigrationDestination(_shared.Logger, exception, GrainId);
+        }
+    }
+
+    internal ValueTask<bool> TryMigrateAsync(Dictionary<string, object>? requestContext, CancellationToken cancellationToken = default)
+    {
+        bool canOptInDuringTeardown;
+        lock (_lock)
+        {
+            if (State is ActivationState.Deactivating or ActivationState.Stopping && GetFlag(CompletedActivationFlag))
+            {
+                canOptInDuringTeardown = true;
+            }
+            else if (State is not ActivationState.Active || cancellationToken.IsCancellationRequested)
+            {
+                return new(false);
+            }
+            else
+            {
+                canOptInDuringTeardown = false;
+            }
+        }
+
+        if (canOptInDuringTeardown)
+        {
+            // OnDeactivateAsync or lifecycle OnStop can still opt an already retiring activation into migration.
+            return new(TryStartMigration(requestContext, cancellationToken));
+        }
+
+        return PlaceAndStartMigrationAsync(requestContext, cancellationToken);
+    }
+
+    private async ValueTask<bool> PlaceAndStartMigrationAsync(Dictionary<string, object>? requestContext, CancellationToken cancellationToken)
+    {
+        var selectedAddress = await PlaceMigratingGrainAsync(requestContext, cancellationToken).ConfigureAwait(false);
+        if (selectedAddress is null || cancellationToken.IsCancellationRequested)
+        {
+            return false;
+        }
+
+        // Only commit if the activation is still Active; shutdown or another deactivation can win while placement is in flight.
+        return TryStartMigrationCore(requestContext, selectedAddress, requireActive: true, cancellationToken);
+    }
+
+    internal bool TryStartMigration(Dictionary<string, object>? requestContext, CancellationToken cancellationToken = default) =>
+        TryStartMigrationCore(requestContext, forwardingAddress: null, requireActive: false, cancellationToken);
+
+    private bool TryStartMigrationCore(
+        Dictionary<string, object>? requestContext,
+        SiloAddress? forwardingAddress,
+        bool requireActive,
+        CancellationToken cancellationToken)
     {
         var currentActivity = Activity.Current;
         Activity? deactivateActivity = null;
@@ -971,8 +1040,13 @@ internal sealed partial class ActivationData :
             {
                 // Migration requests are accepted once activation completes, until teardown reaches Dehydrating (including from
                 // OnDeactivateAsync or lifecycle OnStop, e.g. during silo shutdown or DeactivateOnIdle).
-                if (State is ActivationState.Active)
+                if (State is ActivationState.Active && !(requireActive && cancellationToken.IsCancellationRequested))
                 {
+                    if (forwardingAddress is not null)
+                    {
+                        ForwardingAddress = forwardingAddress;
+                    }
+
                     var reason = new DeactivationReason(DeactivationReasonCode.Migrating, "Migrating to a new location.");
                     scheduledCommand = RecordDeactivationLocked(
                         reason,
@@ -988,7 +1062,7 @@ internal sealed partial class ActivationData :
                     DehydrationContext ??= new(_shared.SerializerSessionPool, requestContext);
                     accepted = true;
                 }
-                else if (State is ActivationState.Deactivating or ActivationState.Stopping && GetFlag(CompletedActivationFlag))
+                else if (!requireActive && State is ActivationState.Deactivating or ActivationState.Stopping && GetFlag(CompletedActivationFlag))
                 {
                     DehydrationContext ??= new(_shared.SerializerSessionPool, requestContext);
                     accepted = true;
@@ -997,6 +1071,11 @@ internal sealed partial class ActivationData :
 
             if (scheduledCommand is not null)
             {
+                if (forwardingAddress is not null)
+                {
+                    LogDebugMigrating(_shared.Logger, GrainId, forwardingAddress);
+                }
+
                 InvokeDeactivationCallouts(scheduledCommand, pendingToCancel, deactivationReason);
             }
 
@@ -3551,25 +3630,29 @@ internal sealed partial class ActivationData :
     {
         cancellationToken.ThrowIfCancellationRequested();
         var requestContextData = RequestContext.CallContextData?.Value.Values;
-        var selectedAddress = await PlaceMigratingGrainAsync(requestContextData, cancellationToken);
-        if (selectedAddress is null)
-        {
-            return;
-        }
-
-        // Only migrate if a different silo was selected.
-        ForwardingAddress = selectedAddress;
-        LogDebugMigrating(_shared.Logger, GrainId, ForwardingAddress);
-        Migrate(requestContextData, cancellationToken);
+        await TryMigrateAsync(requestContextData, cancellationToken);
     }
 
     private async ValueTask<SiloAddress?> PlaceMigratingGrainAsync(Dictionary<string, object>? requestContextData, CancellationToken cancellationToken)
     {
+        Task<SiloAddress>? placementTask = null;
         try
         {
-            var placementService = _shared.Runtime.ServiceProvider.GetRequiredService<PlacementService>();
-            var selectedAddress = await placementService.PlaceGrainAsync(GrainId, requestContextData, PlacementStrategy)
-                .WaitAsync(cancellationToken);
+            var placementService = _shared.InternalRuntime.RuntimeClient.ServiceProvider.GetRequiredService<PlacementService>();
+            placementTask = placementService.PlaceGrainAsync(GrainId, requestContextData, PlacementStrategy);
+            SiloAddress? selectedAddress;
+            if (placementTask.IsCompleted)
+            {
+                selectedAddress = await placementTask.ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+            else
+            {
+                selectedAddress = await placementTask.WaitAsync(
+                    _shared.InternalRuntime.CollectionOptions.Value.DeactivationTimeout,
+                    GrainRuntime.TimeProvider,
+                    cancellationToken).ConfigureAwait(false);
+            }
 
             if (selectedAddress is null)
             {
@@ -3589,10 +3672,12 @@ internal sealed partial class ActivationData :
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            placementTask?.Ignore();
             throw;
         }
         catch (Exception exception)
         {
+            placementTask?.Ignore();
             LogErrorSelectingMigrationDestination(_shared.Logger, exception, GrainId);
             return null;
         }

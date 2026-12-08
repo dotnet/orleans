@@ -122,7 +122,7 @@ internal sealed partial class ActivationRebalancerMonitor : SystemTarget, IActiv
             {
                 if (activationData.State.IsSettingUp())
                 {
-                    // Wait for setup to settle before requesting migration, since TryStartMigration rejects activations still in setup.
+                    // Wait for setup to settle before requesting migration, since TryMigrateAsync rejects activations still in setup.
                     await activationData.WaitForActivationReadyAsync(cancellationToken);
                     if (cancellationToken.IsCancellationRequested)
                     {
@@ -130,7 +130,7 @@ internal sealed partial class ActivationRebalancerMonitor : SystemTarget, IActiv
                     }
                 }
 
-                if (activationData.TryStartMigration(null, cancellationToken))
+                if (await activationData.TryMigrateAsync(null, cancellationToken))
                 {
                     LogMigratingRebalancer(Silo);
                     await activationData.Deactivated.WaitAsync(cancellationToken);
