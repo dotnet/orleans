@@ -78,6 +78,7 @@ jobs:
     - name: Check CodeGen graph inventory
       shell: pwsh
       run: |
+        ./.github/scripts/test-codegenerator-graph-output.ps1
         foreach ($framework in 'net10.0', 'net11.0') {
           ./.github/scripts/test-codegenerator-graph.ps1 -Framework $framework
         }
