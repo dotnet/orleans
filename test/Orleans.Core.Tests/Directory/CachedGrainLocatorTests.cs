@@ -779,7 +779,7 @@ namespace UnitTests.Directory
             await this.grainLocator.Register(expectedAddr, previousAddress: null, cancellationToken);
 
             // Unregister and check if cache was cleaned
-            await this.grainLocator.Unregister(expectedAddr, UnregistrationCause.Force).WaitAsync(cancellationToken);
+            await this.grainLocator.Unregister(expectedAddr, UnregistrationCause.Force, cancellationToken);
             Assert.False(this.grainLocator.TryLookupInCache(expectedAddr.GrainId, out _));
         }
 
@@ -807,11 +807,32 @@ namespace UnitTests.Directory
             await this.grainLocator.Register(expectedAddr, previousAddress: null, cancellationToken);
 
             // Unregister and check if cache was cleaned
-            var unregisterTask = this.grainLocator.Unregister(expectedAddr, UnregistrationCause.Force);
+            var unregisterTask = this.grainLocator.Unregister(expectedAddr, UnregistrationCause.Force, cancellationToken);
             Assert.False(this.grainLocator.TryLookupInCache(expectedAddr.GrainId, out _));
 
             unregisterCompletion.TrySetResult();
             await unregisterTask.WaitAsync(cancellationToken);
+        }
+
+        [Fact]
+        public async Task UnregisterHonorsCancellationWhenDirectoryIgnoresToken()
+        {
+            var cancellationToken = TestContext.Current.CancellationToken;
+            var expectedSilo = GenerateSiloAddress();
+
+            this.mockMembershipService.UpdateSiloStatus(expectedSilo, SiloStatus.Active, "exp");
+            await this.lifecycle.OnStart(cancellationToken);
+            await WaitUntilClusterChangePropagated(cancellationToken);
+
+            var expectedAddr = GenerateGrainAddress(expectedSilo);
+            var neverCompletes = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            ConfigureLegacyUnregister(expectedAddr, neverCompletes.Task);
+
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            var unregisterTask = this.grainLocator.Unregister(expectedAddr, UnregistrationCause.Force, cts.Token);
+            cts.Cancel();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => unregisterTask.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken));
         }
 
         [Fact]
@@ -837,7 +858,7 @@ namespace UnitTests.Directory
             await this.grainLocator.Register(expectedAddr, previousAddress: null, cancellationToken);
 
             // Unregister and check if cache was cleaned
-            Task t = this.grainLocator.Unregister(expectedAddr, UnregistrationCause.Force);
+            Task t = this.grainLocator.Unregister(expectedAddr, UnregistrationCause.Force, cancellationToken);
             Assert.False(this.grainLocator.TryLookupInCache(expectedAddr.GrainId, out _));
 
             // Add back to cache simulating a race from lookup
@@ -877,7 +898,7 @@ namespace UnitTests.Directory
             await this.grainLocator.Register(expectedAddr, previousAddress: null, cancellationToken);
 
             // Unregister and check if cache was cleaned
-            Task t = this.grainLocator.Unregister(expectedAddr, UnregistrationCause.Force);
+            Task t = this.grainLocator.Unregister(expectedAddr, UnregistrationCause.Force, cancellationToken);
             Assert.False(this.grainLocator.TryLookupInCache(expectedAddr.GrainId, out _));
 
             // Add back to cache simulating a race from lookup

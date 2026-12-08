@@ -112,8 +112,31 @@ internal sealed partial class ActivationRebalancerMonitor : SystemTarget, IActiv
     {
         await this.RunOrQueueTask(async () =>
         {
-            if (!cancellationToken.IsCancellationRequested &&
-                _activationDirectory.FindTarget(_rebalancerGrain.GetGrainId()) is { } activation)
+            if (cancellationToken.IsCancellationRequested ||
+                _activationDirectory.FindTarget(_rebalancerGrain.GetGrainId()) is not { } activation)
+            {
+                return;
+            }
+
+            if (activation is ActivationData activationData)
+            {
+                if (activationData.State.IsSettingUp())
+                {
+                    // Wait for setup to settle before requesting migration, since TryStartMigration rejects activations still in setup.
+                    await activationData.WaitForActivationReadyAsync(cancellationToken);
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        return;
+                    }
+                }
+
+                if (activationData.TryStartMigration(null, cancellationToken))
+                {
+                    LogMigratingRebalancer(Silo);
+                    await activationData.Deactivated.WaitAsync(cancellationToken);
+                }
+            }
+            else
             {
                 LogMigratingRebalancer(Silo);
                 activation.Migrate(null, cancellationToken); // migrate it anywhere else
