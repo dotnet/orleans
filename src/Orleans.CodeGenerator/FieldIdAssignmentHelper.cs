@@ -26,8 +26,17 @@ internal class FieldIdAssignmentHelper
         GenerateFieldIds implicitMemberSelectionStrategy, LibraryTypes libraryTypes)
     {
         _constructorParameters = constructorParameters;
-        _implicitMemberSelectionStrategy = implicitMemberSelectionStrategy;
         _libraryTypes = libraryTypes;
+        if (typeSymbol.TypeKind == TypeKind.Enum)
+        {
+            // Enums serialize as their underlying integral type and have no serializable members.
+            _implicitMemberSelectionStrategy = GenerateFieldIds.None;
+            _memberSymbols = [];
+            IsValidForSerialization = true;
+            return;
+        }
+
+        _implicitMemberSelectionStrategy = implicitMemberSelectionStrategy;
         _memberSymbols = [.. GetMembers(typeSymbol)];
 
         var isValidForSerialization = _implicitMemberSelectionStrategy != GenerateFieldIds.None && !HasMemberWithIdAnnotation()
