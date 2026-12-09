@@ -743,8 +743,8 @@ internal partial class LocalDurableJobManager : SystemTarget, ILocalDurableJobMa
 
     private bool ShouldStartShardNow(IJobShard shard)
     {
-        var activationTime = shard.StartTime.Subtract(_options.ShardActivationBufferPeriod);
-        return _timeProvider.GetUtcNow() >= activationTime;
+        // Compare durations so a shard near MinValue does not underflow when applying the buffer.
+        return shard.StartTime - _timeProvider.GetUtcNow() <= _options.ShardActivationBufferPeriod;
     }
 
     private bool IsWritableShard(WritableShardKey shardKey, IJobShard shard)
