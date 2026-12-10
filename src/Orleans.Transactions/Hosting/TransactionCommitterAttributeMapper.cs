@@ -14,7 +14,7 @@ namespace Orleans.Transactions
             return genericCreate.CreateDelegate<Factory<IGrainContext, object>>(attribute);
         }
 
-        private static ITransactionCommitter<TState> Create<TState>(TransactionCommitterAttribute config, IGrainContext context) where TState : class, new()
+        private static ITransactionCommitter<TState> Create<TState>(TransactionCommitterAttribute config, IGrainContext context) where TState : class
         {
             var factory = context.ActivationServices.GetRequiredService<ITransactionCommitterFactory>();
             return factory.Create<TState>(config);
