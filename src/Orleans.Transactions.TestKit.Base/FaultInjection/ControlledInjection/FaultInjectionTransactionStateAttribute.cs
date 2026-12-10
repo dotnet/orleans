@@ -87,23 +87,20 @@ namespace Orleans.Transactions.TestKit
     /// </summary>
     public class FaultInjectionTransactionalStateAttributeMapper : IAttributeToFactoryMapper<FaultInjectionTransactionalStateAttribute>
     {
-        private static readonly MethodInfo create =
-            typeof(IFaultInjectionTransactionalStateFactory).GetMethod("Create")!;
+        private static readonly MethodInfo CreateMethodInfo = typeof(FaultInjectionTransactionalStateAttributeMapper).GetMethod(nameof(Create), BindingFlags.Static | BindingFlags.NonPublic)!;
+
         /// <inheritdoc />
         public Factory<IGrainContext, object> GetFactory(ParameterInfo parameter, FaultInjectionTransactionalStateAttribute attribute)
         {
             ArgumentNullException.ThrowIfNull(parameter);
-            IFaultInjectionTransactionalStateConfiguration config = attribute;
-            // use generic type args to define collection type.
-            MethodInfo genericCreate = create.MakeGenericMethod(parameter.ParameterType.GetGenericArguments());
-            object[] args = new object[] { config };
-            return context => Create(context, genericCreate, args);
+            var genericCreate = CreateMethodInfo.MakeGenericMethod(parameter.ParameterType.GetGenericArguments());
+            return genericCreate.CreateDelegate<Factory<IGrainContext, object>>(attribute);
         }
 
-        private static object Create(IGrainContext context, MethodInfo genericCreate, object[] args)
+        private static IFaultInjectionTransactionalState<TState> Create<TState>(FaultInjectionTransactionalStateAttribute config, IGrainContext context) where TState : class, new()
         {
-            IFaultInjectionTransactionalStateFactory factory = context.ActivationServices.GetRequiredService<IFaultInjectionTransactionalStateFactory>();
-            return genericCreate.Invoke(factory, args)!;
+            var factory = context.ActivationServices.GetRequiredService<IFaultInjectionTransactionalStateFactory>();
+            return factory.Create<TState>(config);
         }
     }
 }

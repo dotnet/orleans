@@ -1,27 +1,23 @@
-using Microsoft.Extensions.DependencyInjection;
-using Orleans.Runtime;
-using Orleans.Transactions.Abstractions;
 using System.Reflection;
+using Microsoft.Extensions.DependencyInjection;
+using Orleans.Transactions.Abstractions;
 
 namespace Orleans.Transactions
 {
-    internal class TransactionCommitterAttributeMapper : IAttributeToFactoryMapper<TransactionCommitterAttribute>
+    internal sealed class TransactionCommitterAttributeMapper : IAttributeToFactoryMapper<TransactionCommitterAttribute>
     {
-        private static readonly MethodInfo create = typeof(ITransactionCommitterFactory).GetMethod("Create")!;
+        private static readonly MethodInfo CreateMethodInfo = typeof(TransactionCommitterAttributeMapper).GetMethod(nameof(Create), BindingFlags.Static | BindingFlags.NonPublic)!;
 
         public Factory<IGrainContext, object> GetFactory(ParameterInfo parameter, TransactionCommitterAttribute attribute)
         {
-            TransactionCommitterAttribute config = attribute;
-            // use generic type args to define collection type.
-            MethodInfo genericCreate = create.MakeGenericMethod(parameter.ParameterType.GetGenericArguments());
-            object[] args = new object[] { config };
-            return context => Create(context, genericCreate, args);
+            var genericCreate = CreateMethodInfo.MakeGenericMethod(parameter.ParameterType.GetGenericArguments());
+            return genericCreate.CreateDelegate<Factory<IGrainContext, object>>(attribute);
         }
 
-        private static object Create(IGrainContext context, MethodInfo genericCreate, object[] args)
+        private static ITransactionCommitter<TState> Create<TState>(TransactionCommitterAttribute config, IGrainContext context) where TState : class, new()
         {
-            ITransactionCommitterFactory factory = context.ActivationServices.GetRequiredService<ITransactionCommitterFactory>();
-            return genericCreate.Invoke(factory, args)!;
+            var factory = context.ActivationServices.GetRequiredService<ITransactionCommitterFactory>();
+            return factory.Create<TState>(config);
         }
     }
 }

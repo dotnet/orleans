@@ -1,7 +1,5 @@
-using System;
 using System.Reflection;
 using Microsoft.Extensions.DependencyInjection;
-using Orleans.Runtime;
 
 namespace Orleans
 {
@@ -10,16 +8,16 @@ namespace Orleans
     /// </summary>
     public class PersistentStateAttributeMapper : IAttributeToFactoryMapper<PersistentStateAttribute>
     {
-        private static readonly MethodInfo CreateMethodInfo = typeof(IPersistentStateFactory).GetMethod("Create")!;
+        private static readonly MethodInfo CreateMethodInfo = typeof(PersistentStateAttributeMapper).GetMethod(nameof(Create), BindingFlags.Static | BindingFlags.NonPublic)!;
 
         /// <inheritdoc/>
         public Factory<IGrainContext, object> GetFactory(ParameterInfo parameter, PersistentStateAttribute attribute)
         {
-            IPersistentStateConfiguration config = attribute;
+            var config = attribute;
             // set state name to parameter name, if not already specified
             if (string.IsNullOrEmpty(config.StateName))
             {
-                config = new PersistentStateConfiguration() { StateName = parameter.Name!, StorageName = attribute.StorageName };
+                config = new(parameter.Name!, attribute.StorageName);
             }
 
             if (!parameter.ParameterType.IsGenericType || !typeof(IPersistentState<>).Equals(parameter.ParameterType.GetGenericTypeDefinition()))
@@ -30,23 +28,14 @@ namespace Orleans
                     parameter.Name);
             }
 
-            // use generic type args to define collection type.
-            MethodInfo genericCreate = CreateMethodInfo.MakeGenericMethod(parameter.ParameterType.GetGenericArguments());
-            return context => Create(context, genericCreate, config);
+            var genericCreate = CreateMethodInfo.MakeGenericMethod(parameter.ParameterType.GetGenericArguments());
+            return genericCreate.CreateDelegate<Factory<IGrainContext, object>>(config);
         }
 
-        private static object Create(IGrainContext context, MethodInfo genericCreate, IPersistentStateConfiguration config)
+        private static IPersistentState<TState> Create<TState>(PersistentStateAttribute config, IGrainContext context)
         {
-            IPersistentStateFactory factory = context.ActivationServices.GetRequiredService<IPersistentStateFactory>();
-            object[] args = [context, config];
-            return genericCreate.Invoke(factory, args)!;
-        }
-
-        private class PersistentStateConfiguration : IPersistentStateConfiguration
-        {
-            public string StateName { get; set; } = null!;
-
-            public string? StorageName { get; set; }
+            var factory = context.ActivationServices.GetRequiredService<IPersistentStateFactory>();
+            return factory.Create<TState>(context, config);
         }
     }
 }
