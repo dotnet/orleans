@@ -52,9 +52,11 @@ public class LocalDurableJobManagerTests
             created.TryScheduleJobAsync(Arg.Any<ScheduleJobRequest>(), Arg.Any<CancellationToken>())
                 .Returns(call => Task.FromResult<DurableJob?>(new DurableJob
                 {
-                    Id = "job", Name = call.Arg<ScheduleJobRequest>().JobName,
+                    Id = "job",
+                    Name = call.Arg<ScheduleJobRequest>().JobName,
                     DueTime = call.Arg<ScheduleJobRequest>().DueTime,
-                    TargetGrainId = call.Arg<ScheduleJobRequest>().Target, ShardId = created.Id
+                    TargetGrainId = call.Arg<ScheduleJobRequest>().Target,
+                    ShardId = created.Id
                 }));
             return Task.FromResult(created);
         };
