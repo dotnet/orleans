@@ -32,6 +32,87 @@ namespace NonSilo.Tests.DurableJobs;
 [TestCategory("BVT"), TestCategory("DurableJobs")]
 public class LocalDurableJobManagerTests
 {
+    [Theory]
+    [InlineData(0L)]
+    [InlineData(1L)]
+    public async Task ScheduleJobAsync_NearMinimumClock_WithActivationBuffer_SchedulesAndStartsShard(long ticks)
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var clock = new FakeTimeProvider(DateTimeOffset.MinValue.AddTicks(ticks));
+        var options = CreateOptions();
+        options.ShardActivationBufferPeriod = TimeSpan.FromMinutes(5);
+        var pendingJobs = Channel.CreateUnbounded<IJobRunContext>();
+        var shardManager = new TestJobShardManager();
+        IJobShard? created = null;
+        shardManager.CreateShard = (start, end, _, _) =>
+        {
+            Assert.Equal(DateTimeOffset.MinValue, start);
+            created = CreateSubstituteShard("minimum-clock", start, end);
+            created.ConsumeDurableJobsAsync().Returns(pendingJobs.Reader.ReadAllAsync(cancellationToken));
+            created.TryScheduleJobAsync(Arg.Any<ScheduleJobRequest>(), Arg.Any<CancellationToken>())
+                .Returns(call => Task.FromResult<DurableJob?>(new DurableJob
+                {
+                    Id = "job",
+                    Name = call.Arg<ScheduleJobRequest>().JobName,
+                    DueTime = call.Arg<ScheduleJobRequest>().DueTime,
+                    TargetGrainId = call.Arg<ScheduleJobRequest>().Target,
+                    ShardId = created.Id
+                }));
+            return Task.FromResult(created);
+        };
+        var manager = CreateManager(shardManager, clock, options);
+        var accessor = new LocalDurableJobManager.TestAccessor(manager);
+        try
+        {
+            var job = await manager.ScheduleJobAsync(CreateScheduleRequest(clock.GetUtcNow()), cancellationToken);
+            Assert.Equal(clock.GetUtcNow(), job.DueTime);
+            Assert.NotNull(created);
+            Assert.Equal(created.Id, job.ShardId);
+            Assert.True(accessor.TryGetRunningShardTask(created.Id, out _));
+        }
+        finally
+        {
+            await CreateLifecycleObserver(manager).OnStop(cancellationToken)
+                .WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+        }
+    }
+
+    [Theory]
+    [InlineData(0L, true)]
+    [InlineData(1L, true)]
+    [InlineData(2999999999L, true)]
+    [InlineData(3000000000L, true)]
+    [InlineData(3000000001L, false)]
+    public async Task TryActivateShard_MinimumClock_RespectsActivationBuffer(long startTicks, bool starts)
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var clock = new FakeTimeProvider(DateTimeOffset.MinValue);
+        var options = CreateOptions();
+        options.ShardActivationBufferPeriod = TimeSpan.FromMinutes(5);
+        var start = DateTimeOffset.MinValue.AddTicks(startTicks);
+        var shard = CreateSubstituteShard("buffer-boundary", start, start.AddHours(1));
+        var pendingJobs = Channel.CreateUnbounded<IJobRunContext>();
+        shard.ConsumeDurableJobsAsync().Returns(pendingJobs.Reader.ReadAllAsync(cancellationToken));
+        var manager = CreateManager(new TestJobShardManager(), clock, options);
+        var accessor = new LocalDurableJobManager.TestAccessor(manager);
+        try
+        {
+            accessor.TryActivateShard(shard);
+            Assert.Equal(starts, accessor.TryGetRunningShardTask(shard.Id, out _));
+            if (!starts)
+            {
+                clock.Advance(TimeSpan.FromTicks(1));
+                accessor.TryActivateShard(shard);
+                Assert.True(accessor.TryGetRunningShardTask(shard.Id, out _));
+            }
+        }
+        finally
+        {
+            await CreateLifecycleObserver(manager).OnStop(cancellationToken)
+                .WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+        }
+    }
+
     [Fact]
     public async Task Stop_WhenRequestCancellationCallbacksThrow_DrainsRequestsAndCleansUp()
     {
