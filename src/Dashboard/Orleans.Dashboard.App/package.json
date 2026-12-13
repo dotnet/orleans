@@ -12,7 +12,8 @@
   "scripts": {
     "dev": "vite",
     "restore": "node scripts/install.mjs",
-    "build": "vite build",
+    "build": "npm run typecheck && vite build",
+    "typecheck": "tsc --noEmit",
     "preview": "vite preview",
     "lint": "eslint .",
     "test:ui": "playwright test",

@@ -1,15 +1,11 @@
 import React from 'react';
 import CounterWidget from '../components/counter-widget';
-import ReminderTable from '../components/reminder-table';
+import ReminderTable, { type ReminderData } from '../components/reminder-table';
 import Panel from '../components/panel';
 
-interface Reminder {
-  [key: string]: any;
-}
-
-interface RemindersData {
+export interface RemindersData {
   count: number;
-  reminders: Reminder[];
+  reminders: ReminderData[];
 }
 
 interface RemindersProps {

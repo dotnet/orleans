@@ -1,9 +1,9 @@
 import React from 'react';
 
-interface ReminderData {
+export interface ReminderData {
+  activationCount?: number;
   grainReference: string;
   primaryKey: string;
-  activationCount: number;
   name: string;
   startAt: string;
   period: string;

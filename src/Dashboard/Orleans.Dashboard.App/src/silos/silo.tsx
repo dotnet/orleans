@@ -1,4 +1,5 @@
 import React from 'react';
+import type { DashboardCounters } from '../lib/dashboard-types';
 import Gauge from '../components/gauge-widget';
 import PropertiesWidget from '../components/properties-widget';
 import GrainBreakdown from '../components/grain-table';
@@ -33,28 +34,8 @@ interface SiloDataPoint {
   clientCount?: number;
 }
 
-interface SiloStatsData {
+export interface SiloStatsData {
   [key: string]: SiloDataPoint;
-}
-
-interface SimpleGrainStat {
-  siloAddress: string;
-  [key: string]: any;
-}
-
-interface Host {
-  siloAddress: string;
-  hostName?: string;
-  roleName?: string;
-  siloName?: string;
-  proxyPort?: number;
-  updateZone?: number;
-  faultZone?: number;
-}
-
-interface DashboardCounters {
-  simpleGrainStats?: SimpleGrainStat[];
-  hosts: Host[];
 }
 
 interface SiloProperties {
@@ -162,16 +143,14 @@ export default class Silo extends React.Component<SiloProps> {
 
     const grainStats = (
       this.props.dashboardCounters.simpleGrainStats || []
-    ).filter(function(x) {
-      return x.siloAddress === this.props.silo;
-    }, this);
+    ).filter(x => x.siloAddress === this.props.silo);
 
     const silo =
       this.props.dashboardCounters.hosts.filter(
         x => x.siloAddress === this.props.silo
       )[0] || {};
 
-    const configuration: { [key: string]: string | number | undefined } = {
+    const configuration: { [key: string]: string | number | null | undefined } = {
       'Host name': silo.hostName,
       'Role name': silo.roleName,
       'Silo name': silo.siloName,

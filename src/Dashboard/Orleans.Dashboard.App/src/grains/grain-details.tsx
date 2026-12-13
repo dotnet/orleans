@@ -35,7 +35,7 @@ export default class GrainDetails extends React.Component<GrainDetailsProps, Gra
   handleSubmit(event: React.MouseEvent<HTMLInputElement>) {
     const component = this;
 
-    http.get('GrainState?grainId=' + this.state.grainId + '&grainType=' + this.state.grainType, function (err, data) {
+    http.get('GrainState?grainId=' + this.state.grainId + '&grainType=' + this.state.grainType, function (_err, data) {
       component.setState({ grainState: data });
     }).then(() => {
 

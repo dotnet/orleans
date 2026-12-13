@@ -28,7 +28,7 @@ export default class MultiSeriesChartWidget extends React.Component<MultiSeriesC
     this.getDimensions();
   }
 
-  componentDidUpdate(prevProps: MultiSeriesChartWidgetProps, prevState: MultiSeriesChartWidgetState) {
+  componentDidUpdate(_prevProps: MultiSeriesChartWidgetProps, prevState: MultiSeriesChartWidgetState) {
     // Re-measure if dimensions are still 0 (e.g., after tab switch)
     if ((prevState.width === 0 && this.state.width === 0) ||
         (prevState.height === 0 && this.state.height === 0)) {
@@ -80,7 +80,7 @@ export default class MultiSeriesChartWidget extends React.Component<MultiSeriesC
           responsive: true,
           scales: {
             y: {
-              ticks: { beginAtZero: true }
+              beginAtZero: true
             }
           }
         }}

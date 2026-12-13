@@ -31,7 +31,7 @@ export default class CheckboxFilter extends React.Component<CheckboxFilterProps,
     // Prevent link navigation.
     e.preventDefault();
 
-    const hidden = (e.target as HTMLAnchorElement).getAttribute('name') === 'hidden';
+    const hidden = e.currentTarget.dataset.visibility === 'hidden';
     const newSettings: Partial<Settings> = {
       [this.props.preference === 'system'
         ? 'systemGrainsHidden'
@@ -47,7 +47,7 @@ export default class CheckboxFilter extends React.Component<CheckboxFilterProps,
         <a
           href="#/"
           className={this.state.hidden ? 'btn btn-default' : 'btn btn-primary'}
-          name="visible"
+          data-visibility="visible"
           onClick={this.handleChangeFilter}
         >
           Visible
@@ -55,7 +55,7 @@ export default class CheckboxFilter extends React.Component<CheckboxFilterProps,
         <a
           href="#/"
           className={this.state.hidden ? 'btn btn-primary' : 'btn btn-default'}
-          name="hidden"
+          data-visibility="hidden"
           onClick={this.handleChangeFilter}
         >
           Hidden

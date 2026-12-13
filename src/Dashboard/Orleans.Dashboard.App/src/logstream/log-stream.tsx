@@ -90,7 +90,7 @@ export default class LogStream extends React.Component<LogStreamProps, LogStream
   }
 
   getFilteredLog(): string {
-    if (!this.state.filter) return this.state.log;
+    if (!this.state.filter || !this.state.filterRegex) return this.state.log;
 
     const matches = this.state.log.match(this.state.filterRegex);
     return matches ? matches.join('\r\n') : '';

@@ -1,4 +1,5 @@
 import React from 'react';
+import type { DashboardCounters } from '../lib/dashboard-types';
 import CounterWidget from '../components/counter-widget';
 import Panel from '../components/panel';
 import Chart from '../components/time-series-chart';
@@ -15,20 +16,9 @@ interface ClusterStats {
   [key: string]: ClusterStatsValue;
 }
 
-interface SimpleGrainStat {
-  activationCount: number;
-  totalSeconds: number;
-  totalAwaitTime: number;
-  totalCalls: number;
-  totalExceptions: number;
-}
-
-interface DashboardCounters {
-  simpleGrainStats: SimpleGrainStat[];
-  totalActiveHostCount: number;
-}
-
 interface GrainMethodStat {
+  grain: string;
+  method: string;
   count: number;
   elapsedTime: number;
   exceptionCount: number;

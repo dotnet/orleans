@@ -1,17 +1,8 @@
 import React from 'react';
+import type { SimpleGrainStat as GrainStat } from '../lib/dashboard-types';
 
 interface SiloStat {
   siloAddress: string;
-  activationCount: number;
-  totalSeconds: number;
-  totalAwaitTime: number;
-  totalCalls: number;
-  totalExceptions: number;
-}
-
-interface GrainStat {
-  siloAddress: string;
-  grainType: string;
   activationCount: number;
   totalSeconds: number;
   totalAwaitTime: number;
