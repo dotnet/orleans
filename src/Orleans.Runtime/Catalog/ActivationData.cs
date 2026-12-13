@@ -3727,6 +3727,29 @@ internal sealed partial class ActivationData :
         return tracker.IsReentrantSectionActive(reentrancyId);
     }
 
+    // The stateless worker wrapper uses request headers to route cancellation without
+    // invoking user code or decoding a queued request on its message-loop thread.
+    internal bool HasRequest(GrainId senderGrainId, CorrelationId messageId)
+    {
+        lock (_lock)
+        {
+            foreach (var candidate in _runningRequests.Keys)
+            {
+                if (Matches(candidate)) return true;
+            }
+
+            foreach (var (candidate, _) in _waitingRequests)
+            {
+                if (Matches(candidate)) return true;
+            }
+        }
+
+        return false;
+
+        bool Matches(Message candidate) => candidate.Direction == Message.Directions.Request
+            && candidate.Id == messageId && candidate.SendingGrain == senderGrainId;
+    }
+
     ValueTask IGrainCallCancellationExtension.CancelRequestAsync(
         GrainId senderGrainId,
         CorrelationId messageId,
