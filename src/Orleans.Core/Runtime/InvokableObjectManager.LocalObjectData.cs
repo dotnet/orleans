@@ -41,6 +41,9 @@ internal partial class InvokableObjectManager
         internal Queue<Message> Messages { get; }
         internal bool Running { get; set; }
 
+        // Exception logs carry the observer's id and type: invokable stack traces name only the generated proxy, not the failing object.
+        private Type? ObserverType => LocalObject.Target?.GetType();
+
         GrainId IGrainContext.GrainId => this.ObserverId.GrainId;
 
         GrainReference IGrainContext.GrainReference =>
@@ -322,7 +325,7 @@ internal partial class InvokableObjectManager
                 }
                 catch (Exception deserializationException)
                 {
-                    LogErrorDeserializingMessageBody(_manager.logger, deserializationException, message);
+                    LogErrorDeserializingMessageBody(_manager.logger, deserializationException, ObserverId, ObserverType, message);
                     _manager.runtimeClient.SendResponse(message, Response.FromException(deserializationException));
                     return;
                 }
@@ -363,7 +366,7 @@ internal partial class InvokableObjectManager
             catch (Exception outerException)
             {
                 // Ignore and keep looping.
-                LogErrorProcessingMessage(_manager.logger, outerException, message);
+                LogErrorProcessingMessage(_manager.logger, outerException, ObserverId, ObserverType, message);
             }
             finally
             {
@@ -393,7 +396,7 @@ internal partial class InvokableObjectManager
             }
             catch (Exception exception)
             {
-                LogErrorCancellationCallbackFailed(_manager.logger, exception);
+                LogErrorCancellationCallbackFailed(_manager.logger, exception, ObserverId, ObserverType);
                 return true;
             }
         }
@@ -419,7 +422,7 @@ internal partial class InvokableObjectManager
             catch (Exception exc2)
             {
                 _manager.runtimeClient.SendResponse(message, Response.FromException(exc2));
-                LogErrorSendingResponse(_manager.logger, exc2);
+                LogErrorSendingResponse(_manager.logger, exc2, ObserverId, ObserverType);
                 return;
             }
 
@@ -433,7 +436,7 @@ internal partial class InvokableObjectManager
             switch (message.Direction)
             {
                 case Message.Directions.OneWay:
-                    LogErrorInvokingOneWayRequest(_manager.logger, exception, message.BodyObject?.ToString(), message.InterfaceType);
+                    LogErrorInvokingOneWayRequest(_manager.logger, exception, message.BodyObject?.ToString(), message.InterfaceType, ObserverId, ObserverType);
                     break;
 
                 case Message.Directions.Request:
@@ -447,7 +450,7 @@ internal partial class InvokableObjectManager
                     catch (Exception ex2)
                     {
                         _manager.runtimeClient.SendResponse(message, Response.FromException(ex2));
-                        LogErrorSendingExceptionResponse(_manager.logger, ex2);
+                        LogErrorSendingExceptionResponse(_manager.logger, ex2, ObserverId, ObserverType);
                         return;
                     }
 
@@ -640,7 +643,7 @@ internal partial class InvokableObjectManager
                 }
                 catch (Exception exception)
                 {
-                    LogErrorDisposingAsyncEnumerableExtension(_manager.logger, exception);
+                    LogErrorDisposingAsyncEnumerableExtension(_manager.logger, exception, ObserverId, ObserverType);
                 }
                 finally
                 {
@@ -651,14 +654,14 @@ internal partial class InvokableObjectManager
 
         [LoggerMessage(
             Level = LogLevel.Warning,
-            Message = "Error disposing observer async enumerable extension.")]
-        private static partial void LogErrorDisposingAsyncEnumerableExtension(ILogger logger, Exception exception);
+            Message = "Error disposing the async enumerable extension of observer '{ObserverId}' ({ObserverType}).")]
+        private static partial void LogErrorDisposingAsyncEnumerableExtension(ILogger logger, Exception exception, ObserverGrainId observerId, Type? observerType);
 
         [LoggerMessage(
             Level = LogLevel.Warning,
-            Message = "One or more cancellation callbacks failed."
+            Message = "One or more cancellation callbacks failed for observer '{ObserverId}' ({ObserverType})."
         )]
-        private static partial void LogErrorCancellationCallbackFailed(ILogger logger, Exception exception);
+        private static partial void LogErrorCancellationCallbackFailed(ILogger logger, Exception exception, ObserverGrainId observerId, Type? observerType);
 
         public Task Deactivated => Task.CompletedTask;
     }
