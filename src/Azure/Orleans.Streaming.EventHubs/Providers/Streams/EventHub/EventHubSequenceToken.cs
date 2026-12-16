@@ -50,6 +50,11 @@ namespace Orleans.Streaming.EventHubs
         [JsonProperty]
         public string EventHubOffset { get; } = null!;
 
+        // The partition qualifies the offset for checkpointing. Token ordering and equality
+        // retain their sequence/index semantics, including for older tokens without a partition.
+        [Id(1)]
+        internal string? PartitionId { get; set; }
+
         /// <summary>
         /// Initializes a new instance of the <see cref="EventHubSequenceToken" /> class.
         /// </summary>

@@ -294,7 +294,9 @@ namespace Orleans.Streaming.EventHubs
 
         public void UpdateDeliveryProgress(StreamSequenceToken? earliestSubscriptionToken, DateTime utcNow)
         {
-            if (earliestSubscriptionToken is IEventHubPartitionLocation location
+            // A subscription can move between partitions and carry its previous delivery token with it.
+            if (earliestSubscriptionToken is EventHubSequenceToken { PartitionId: { } partitionId } location
+                && partitionId == this.settings.Partition
                 && long.TryParse(location.EventHubOffset, NumberStyles.Integer, CultureInfo.InvariantCulture, out _))
             {
                 this.checkpointer?.Update(location.EventHubOffset, utcNow, CancellationToken.None);

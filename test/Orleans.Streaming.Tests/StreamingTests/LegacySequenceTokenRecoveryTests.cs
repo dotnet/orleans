@@ -186,6 +186,14 @@ public sealed class LegacySequenceTokenRecoveryTests
 
 public static class LegacyTokenRecoveryFixture
 {
+    public static async Task<StreamSequenceToken> DeliverAndGetHandshakeProgress(IBatchContainer batch, Orleans.Serialization.Serializer serializer)
+    {
+        var handle = CreateHandle(batch.StreamId, new RecordingObserver(), handshake: null);
+        Assert.Null(await handle.DeliverBatch(batch, handshakeToken: null));
+        var handshake = serializer.Deserialize<StreamHandshakeToken>(serializer.SerializeToArray(handle.GetSequenceToken()));
+        return Assert.IsAssignableFrom<StreamSequenceToken>(PersistentStreamPullingAgent.GetInitialDeliveryProgress(handshake));
+    }
+
     public static StreamSequenceToken LoadLegacyToken(bool v2)
     {
         // Earlier inherited factories persisted an exact base token, even for a custom provider.

@@ -3,11 +3,15 @@ using System.Reflection;
 using Azure;
 using Azure.Messaging.EventHubs;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using Orleans.Providers.Streams.Common;
 using Orleans.Runtime;
+using Orleans.Serialization;
 using Orleans.Streaming.EventHubs;
+using Orleans.Streaming.EventHubs.StatisticMonitors;
 using Orleans.Streaming.EventHubs.Testing;
 using Orleans.Streams;
+using UnitTests.StreamingTests;
 using Xunit;
 
 namespace ServiceBus.Tests.CheckpointerTests;
@@ -20,6 +24,8 @@ namespace ServiceBus.Tests.CheckpointerTests;
 [TestCategory("EventHub"), TestCategory("Streaming")]
 public class EventHubCheckpointerTests
 {
+    private const string LocalPartition = "TestPartition";
+
     /// <summary>
     /// A test checkpointer that records all updates for verification.
     /// </summary>
@@ -32,7 +38,7 @@ public class EventHubCheckpointerTests
         public string? FlushedOffset { get; private set; }
         public int FlushCount { get; private set; }
 
-        public Task<string> Load() => Task.FromResult(LoadedOffset);
+        public Task<string> Load() => Task.FromResult(FlushedOffset ?? LoadedOffset);
 
         public void Update(string offset, DateTime utcNow)
         {
@@ -337,7 +343,7 @@ public class EventHubCheckpointerTests
 
     private static EventHubSequenceToken MakeToken(long offset, long sequenceNumber = 0)
     {
-        return new EventHubSequenceToken(offset.ToString(), sequenceNumber, 0);
+        return new EventHubSequenceToken(offset.ToString(CultureInfo.InvariantCulture), sequenceNumber, 0) { PartitionId = LocalPartition };
     }
 
     private static void UpdateDeliveryProgress(EventHubAdapterReceiver receiver, StreamSequenceToken token)
@@ -352,14 +358,14 @@ public class EventHubCheckpointerTests
 
     private static async Task<EventHubAdapterReceiver> CreateReceiver(
         TestCheckpointer checkpointer,
-        TestEventHubQueueCache? cache = null,
+        IEventHubQueueCache? cache = null,
         IEventHubReceiver? eventHubReceiver = null,
         Action<string>? onReceiverCreated = null)
     {
         var settings = new EventHubPartitionSettings
         {
             Hub = new Orleans.Configuration.EventHubOptions(),
-            Partition = "TestPartition",
+            Partition = LocalPartition,
             ReceiverOptions = new Orleans.Configuration.EventHubReceiverOptions()
         };
         var instruments = new ServiceCollection()
@@ -686,6 +692,65 @@ public class EventHubCheckpointerTests
 
         Assert.Equal(1, checkpointer.FlushCount);
         Assert.Equal("100", checkpointer.FlushedOffset);
+    }
+
+    [TestSuite("BVT")]
+    [Theory]
+    [InlineData("OtherPartition", "200", "100")] // Same sequence and offset in both partitions.
+    [InlineData("OtherPartition", "250", "100")] // Within the local offset range.
+    [InlineData("OtherPartition", "1000", "100")] // Beyond the local tail.
+    [InlineData(LocalPartition, "200", "200")]
+    public async Task Shutdown_RestartsFromLastPartitionOwnedProgress(
+        string sourcePartition, string sourceOffset, string expectedOffset)
+    {
+        using var services = new ServiceCollection().AddMetrics().AddSerializer().BuildServiceProvider();
+        var serializer = services.GetRequiredService<Serializer>();
+        var body = EventHubBatchContainer.ToEventData(serializer, StreamId.Create("ns", "stream"), new[] { 42 }, null).EventBody;
+        var factory = new EventHubQueueCacheFactory(
+            new(), new(), new(), new EventHubDataAdapter(serializer),
+            new EventHubMonitorAggregationDimensions("hub"),
+            new OrleansInstruments(services.GetRequiredService<System.Diagnostics.Metrics.IMeterFactory>()));
+        var checkpointer = new TestCheckpointer();
+        using var source = factory.CreateCache(sourcePartition, NoOpCheckpointer.Instance, NullLoggerFactory.Instance);
+        var local = factory.CreateCache(LocalPartition, checkpointer, NullLoggerFactory.Instance);
+        var receiver = await CreateReceiver(checkpointer, local);
+        var positions = local.Add([Message(1, "100"), Message(2, "200"), Message(3, "300")], DateTime.UtcNow);
+        var prior = Assert.Single(source.Add([Message(2, sourceOffset)], DateTime.UtcNow));
+
+        var localEvent = Assert.Single(ReadBatch(local, positions[0]).GetEvents<int>());
+        UpdateDeliveryProgress(receiver, localEvent.Item2);
+        var progress = await LegacyTokenRecoveryFixture.DeliverAndGetHandshakeProgress(ReadBatch(source, prior), serializer);
+        UpdateDeliveryProgress(receiver, progress);
+        await receiver.Shutdown(TimeSpan.FromSeconds(5));
+
+        string? restartOffset = null;
+        var restarted = await CreateReceiver(checkpointer, onReceiverCreated: offset => restartOffset = offset);
+        await restarted.Shutdown(TimeSpan.FromSeconds(5));
+        Assert.Equal(expectedOffset, restartOffset);
+
+        EventData Message(long sequence, string offset) => EventHubsModelFactory.EventData(
+            eventBody: body, partitionKey: "stream", sequenceNumber: sequence, offsetString: offset);
+
+        static IBatchContainer ReadBatch(IEventHubQueueCache cache, StreamPosition position)
+        {
+            var cursor = cache.TryGetCursor(position.StreamId, position.SequenceToken).Cursor!;
+            Assert.Equal(QueueCacheCursorMoveResultKind.Success, cache.TryGetNextMessageWithResult(cursor, out var message).Kind);
+            return Assert.IsType<EventHubBatchContainer>(message);
+        }
+    }
+
+    [TestSuite("BVT")]
+    [Fact]
+    public async Task DeliveryProgress_RequiresPartitionProvenance()
+    {
+        var checkpointer = new TestCheckpointer();
+        var receiver = await CreateReceiver(checkpointer);
+
+        UpdateDeliveryProgress(receiver, new EventHubSequenceToken("200", 2, 0));
+        await receiver.Shutdown(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(0, checkpointer.UpdateCount);
+        Assert.Null(checkpointer.FlushedOffset);
     }
 
     [TestSuite("BVT")]
