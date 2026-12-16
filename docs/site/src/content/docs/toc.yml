@@ -487,6 +487,18 @@ items:
             href: diagnostics/orleans0027.md
           - name: ORLEANS0028
             href: diagnostics/orleans0028.md
+          - name: ORLEANS0031
+            href: diagnostics/orleans0031.md
+          - name: ORLEANS0032
+            href: diagnostics/orleans0032.md
+          - name: ORLEANS0033
+            href: diagnostics/orleans0033.md
+          - name: ORLEANS0034
+            href: diagnostics/orleans0034.md
+          - name: ORLEANS0035
+            href: diagnostics/orleans0035.md
+          - name: ORLEANS0036
+            href: diagnostics/orleans0036.md
           - name: ORLEANS0200
             href: diagnostics/orleans0200.md
           - name: ORLEANS0201

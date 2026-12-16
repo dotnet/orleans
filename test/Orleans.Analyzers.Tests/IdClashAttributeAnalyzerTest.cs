@@ -160,6 +160,55 @@ public class IdClashAttributeAnalyzerTest : DiagnosticAnalyzerTestBase<IdClashAt
         return VerifyHasNoDiagnostic(code);
     }
 
+    /// <summary>
+    /// Verifies that primary-constructor parameter IDs, which the serializer writes in their own section,
+    /// are checked for clashes, including the positional ID of a parameter without an [Id] attribute.
+    /// </summary>
+    [Fact]
+    public async Task PrimaryConstructorParameters_WithDuplicatedEffectiveIds_ShouldTriggerDiagnostic()
+    {
+        var source = """
+            [GenerateSerializer]
+            public record Explicit([Id(0)] int A, [Id(0)] int B);
+
+            [GenerateSerializer]
+            public record Positional([Id(1)] int A, int B);
+            """;
+
+        var (diagnostics, _) = await GetDiagnosticsAsync(source, Array.Empty<string>());
+
+        Assert.Equal(4, diagnostics.Length);
+        Assert.All(diagnostics, diagnostic => Assert.Equal(IdClashAttributeAnalyzer.RuleId, diagnostic.Id));
+        Assert.Equal(["0", "0", "1", "1"], diagnostics.Select(diagnostic => diagnostic.Properties["IdValue"]).Order());
+    }
+
+    /// <summary>
+    /// Verifies that a primary-constructor parameter and a body member may share an ID,
+    /// because the serializer writes the two sections with independent ID spaces.
+    /// </summary>
+    [Fact]
+    public Task PrimaryConstructorParameterAndBodyMember_WithSameId_ShouldNotTriggerDiagnostic()
+    {
+        var code = """
+                    [GenerateSerializer]
+                    public record R([Id(0)] int A, [Id(1)] int B)
+                    {
+                        [Id(0)] public int C { get; set; }
+                    }
+
+                    [GenerateSerializer(IncludePrimaryConstructorParameters = false)]
+                    public record Excluded(int A, int B)
+                    {
+                        [Id(1)] public int C { get; set; }
+                    }
+
+                    [GenerateSerializer]
+                    public record BackingFieldId([field: Id(0)] int A, [Id(0)] int B);
+                    """;
+
+        return VerifyHasNoDiagnostic(code);
+    }
+
     [Fact]
     public async Task PartialType_WithAliasedAttributes_ShouldReportExactDuplicateIdLocations()
     {
