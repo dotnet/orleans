@@ -63,6 +63,46 @@ public class WorkItemGroupLoggingTests
         Assert.DoesNotContain(provider.TaskValues, value => value.EventId.Id == (int)ErrorCode.SchedulerTurnTooLong3);
     }
 
+    [Theory]
+    [InlineData(0)] // Format the async state in the long-turn warning.
+#if DEBUG
+    [InlineData(1)] // Enqueue
+    [InlineData(2)] // Add to run queue
+    [InlineData(3)] // Start execution
+#endif
+    public async Task FormattingFailureDoesNotInterruptQueuedWork(int throwOnTrace)
+    {
+        using var provider = new TaskValueLoggerProvider(warningsEnabled: true);
+        using var loggerFactory = LoggerFactory.Create(builder => builder.SetMinimumLevel(LogLevel.Trace).AddProvider(provider));
+        using var context = UnitTestSchedulingContext.Create(loggerFactory);
+        context.ActivationServices.GetRequiredService<IOptions<SchedulingOptions>>().Value.TurnWarningLengthThreshold = TimeSpan.FromMilliseconds(-1);
+        var task = throwOnTrace == 0 ? new Task<int>(_ => 42, new ThrowingTaskState()) : new ThrowingTask(throwOnTrace);
+
+        context.WorkItemGroup.QueueTask(task);
+        context.WorkItemGroup.QueueAction(() => provider.FollowingTurnStarted = true);
+        await provider.FollowingTurnChecked.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+
+        Assert.True(task.IsCompletedSuccessfully, task.Status.ToString());
+        Assert.Equal(42, await task);
+        var values = provider.TaskValues.ToArray();
+        Assert.All(values, value => Assert.IsType<string>(value.Value));
+        var failedType = task.AsyncState?.GetType() ?? task.GetType();
+        Assert.Contains(values, value => Equals(value.Value, $"{failedType} (ToString threw InvalidOperationException)"));
+        if (throwOnTrace != 0)
+        {
+            Assert.Contains(values, value => value.EventId.Id == (int)ErrorCode.SchedulerTurnTooLong3 && Equals(value.Value, "custom task"));
+        }
+    }
+
+    private sealed class ThrowingTask(int throwOnCall) : Task<int>(() => 42)
+    {
+        private int _calls;
+
+        public override string ToString() => ++_calls == throwOnCall
+            ? throw new InvalidOperationException()
+            : "custom task";
+    }
+
     private sealed class ThrowingTaskState
     {
         public int FormatCount;
@@ -70,7 +110,7 @@ public class WorkItemGroupLoggingTests
         public override string ToString()
         {
             Interlocked.Increment(ref FormatCount);
-            throw new InvalidOperationException("Disabled warning logging must not format task state.");
+            throw new InvalidOperationException();
         }
     }
 
