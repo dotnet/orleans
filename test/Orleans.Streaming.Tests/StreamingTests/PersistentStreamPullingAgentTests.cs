@@ -32,22 +32,23 @@ namespace UnitTests.StreamingTests
             var token = new EventSequenceTokenV2(1);
             var currentProgress = new EventSequenceTokenV2(2);
 
-            var cache = new RecordingQueueCache();
-            Assert.Null(PersistentStreamPullingAgent.GetInitialDeliveryProgress(cache, null));
-            Assert.Equal(currentProgress, PersistentStreamPullingAgent.GetInitialDeliveryProgress(cache, null, currentProgress));
-            Assert.Null(PersistentStreamPullingAgent.GetInitialDeliveryProgress(cache, StreamHandshakeToken.CreateStartToken(token)));
+            Assert.Null(PersistentStreamPullingAgent.GetInitialDeliveryProgress(null, null));
+            Assert.Equal(currentProgress, PersistentStreamPullingAgent.GetInitialDeliveryProgress(null, null, currentProgress));
+            Assert.Null(PersistentStreamPullingAgent.GetInitialDeliveryProgress(null, StreamHandshakeToken.CreateStartToken(token)));
             Assert.Equal(
                 currentProgress,
                 PersistentStreamPullingAgent.GetInitialDeliveryProgress(
-                    cache,
+                    null,
                     StreamHandshakeToken.CreateStartPositionToken(StreamSubscriptionStartPosition.EarliestAvailable),
                     currentProgress));
             Assert.Null(PersistentStreamPullingAgent.GetInitialDeliveryProgress(
-                cache,
+                null,
                 StreamHandshakeToken.CreateStartPositionToken(StreamSubscriptionStartPosition.EarliestAvailable)));
             Assert.Equal(
                 token,
-                PersistentStreamPullingAgent.GetInitialDeliveryProgress(cache, StreamHandshakeToken.CreateDeliveyToken(token)));
+                PersistentStreamPullingAgent.GetInitialDeliveryProgress(null, StreamHandshakeToken.CreateDeliveyToken(token)));
+            Assert.Null(PersistentStreamPullingAgent.GetInitialDeliveryProgress(
+                null, StreamHandshakeToken.CreateDeliveyToken(new PartitionToken("A", 100))));
         }
 
         [TestSuite("BVT")]
@@ -526,6 +527,11 @@ namespace UnitTests.StreamingTests
             public string PartitionId => partition;
         }
 
+        public class PartitionOwner : IStreamPartition
+        {
+            public string PartitionId => "B";
+        }
+
         private sealed class PartitionToken(string? partition, long sequence) : EventSequenceTokenV2(sequence), IStreamPartition
         {
             public string? PartitionId => partition;
@@ -561,9 +567,15 @@ namespace UnitTests.StreamingTests
         }
 
         private sealed class LegacyPartitionCache(IReadOnlyList<IBatchContainer>? batches = null)
-            : RecoverableCacheMissQueueCache(new QueueCacheMissException("evicted"), batches), IStreamPartition
+            : RecoverableCacheMissQueueCache(new QueueCacheMissException("evicted"), batches), IStreamPartition, IQueueCache
         {
             public string PartitionId => "B";
+            public bool Evicted { get; set; }
+
+            QueueCacheCursorResult<IQueueCacheCursor> IQueueCache.TryGetCacheCursor(StreamId streamId, StreamSequenceToken? token)
+                => Evicted
+                    ? QueueCacheCursorResult<IQueueCacheCursor>.FromCacheMiss(new("requested", "low", "high"))
+                    : QueueCacheCursorResult<IQueueCacheCursor>.FromCursor(GetCacheCursor(streamId, token));
         }
 
         private sealed class RecordingQueueCache : IQueueCache
@@ -3881,16 +3893,19 @@ namespace UnitTests.StreamingTests
         [TestProvider("None")]
         [TestArea("Streaming")]
         [Theory]
-        [InlineData(100, true)]
-        [InlineData(1000, false)]
-        public async Task ForeignHandshake_KeepsFirstLocalBatchAndWithholdsMixedShutdownProgress(long foreignSequence, bool pendingStart)
+        [InlineData(100, true, false)]
+        [InlineData(1000, false, false)]
+        [InlineData(1000, true, true)]
+        public async Task ForeignHandshake_KeepsFirstLocalBatchAndWithholdsMixedShutdownProgress(
+            long foreignSequence, bool pendingStart, bool decoratedCache)
         {
-            var cache = new PartitionCache("B");
+            var cache = decoratedCache ? new RecordingSimpleQueueCache() : new PartitionCache("B");
+            var receiver = decoratedCache ? Substitute.For<IQueueAdapterReceiver, PartitionOwner>() : null;
             var stream = new QualifiedStreamId("provider", StreamId.Create("namespace", Guid.NewGuid()));
             var first = new PartitionToken("B", 100);
             var batch = new GeneratedBatchContainer(stream.StreamId, 1, first);
             cache.AddToCache([batch]);
-            var (accessor, _, data) = await CreateInitializedAgentWithStream(stream, first, cache, new());
+            var (accessor, _, data) = await CreateInitializedAgentWithStream(stream, first, cache, new(), receiver: receiver);
 
             var local = data.AddConsumer(GuidId.GetGuidId(Guid.NewGuid()), stream, null!, null, DateTime.UtcNow);
             local.IsRegistered = true;
@@ -3973,8 +3988,11 @@ namespace UnitTests.StreamingTests
         public async Task ForeignHandshake_ReportsUnsupportedEarliestInsteadOfSeekingToLatest()
         {
             var stream = new QualifiedStreamId("provider", StreamId.Create("namespace", Guid.NewGuid()));
-            var (accessor, _, data) = await CreateInitializedAgentWithStream(stream, new PartitionToken("B", 1), new LegacyPartitionCache(), new());
-            var consumer = new RecordingConsumer(StreamHandshakeToken.CreateDeliveyToken(new PartitionToken("A", 100)));
+            var failureHandler = Substitute.For<IStreamFailureHandler>();
+            var (accessor, _, data) = await CreateInitializedAgentWithStream(
+                stream, new PartitionToken("B", 1), new LegacyPartitionCache(), new(), failureHandler: failureHandler);
+            var foreign = new PartitionToken("A", 100);
+            var consumer = new RecordingConsumer(StreamHandshakeToken.CreateDeliveyToken(foreign));
             var moved = data.AddConsumer(GuidId.GetGuidId(SubscriptionMarker.MarkAsExplicitSubscriptionId(Guid.NewGuid())), stream, consumer, null, DateTime.UtcNow);
 
             await accessor.AddSubscriber(moved);
@@ -3982,6 +4000,57 @@ namespace UnitTests.StreamingTests
 
             Assert.False(moved.IsRegistered);
             Assert.IsType<NotSupportedException>(consumer.Errors[0]);
+            await failureHandler.Received(1).OnSubscriptionFailure(moved.SubscriptionId, "provider", stream.StreamId, foreign);
+        }
+
+        [TestSuite("BVT")]
+        [TestProvider("None")]
+        [TestArea("Streaming")]
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        [InlineData(true, true)]
+        public async Task ExpiredBoundaryWithoutEarliest_ReportsFailureAndStopsDelivery(bool implicitSubscription, bool renegotiate)
+        {
+            var stream = new QualifiedStreamId("provider", StreamId.Create("namespace", Guid.NewGuid()));
+            var first = new PartitionToken("B", 100);
+            var cache = new LegacyPartitionCache(
+                [new GeneratedBatchContainer(stream.StreamId, 1, first), new GeneratedBatchContainer(stream.StreamId, 2, new PartitionToken("B", 101))]);
+            var (accessor, pubSub, data) = await CreateInitializedAgentWithStream(stream, first, cache, new());
+            var foreign = StreamHandshakeToken.CreateDeliveyToken(new PartitionToken("A", 1000));
+            var id = implicitSubscription
+                ? SubscriptionMarker.MarkAsImplictSubscriptionId(Guid.NewGuid())
+                : SubscriptionMarker.MarkAsExplicitSubscriptionId(Guid.NewGuid());
+            var consumer = new RecordingConsumer(renegotiate ? null : foreign);
+            var moved = data.AddConsumer(GuidId.GetGuidId(id), stream, consumer, null, DateTime.UtcNow);
+            moved.IsRegistered = true;
+            Assert.True(await accessor.DoHandshakeWithConsumer(moved, first));
+            cache.Evicted = true;
+            if (renegotiate)
+            {
+                consumer.OnDelivery = _ => Task.FromResult(foreign);
+            }
+            else
+            {
+                moved.Cursor!.Dispose();
+                moved.Cursor = Substitute.For<IQueueCacheCursor>();
+                moved.Cursor.MoveNextWithResult().Returns(_ => throw new InvalidOperationException("Read failed"));
+            }
+
+            await accessor.RunConsumerCursor(moved);
+            await accessor.Shutdown();
+
+            Assert.IsType<NotSupportedException>(consumer.Errors[0]);
+            Assert.Equal(renegotiate ? 1 : 0, consumer.DeliveredTokens.Count);
+            Assert.Null(moved.LastProcessedToken);
+            Assert.Null(moved.Cursor);
+            if (implicitSubscription)
+            {
+                Assert.False(moved.IsRegistered);
+            }
+
+            await pubSub.Received(implicitSubscription ? 0 : 1).FaultSubscription(stream, moved.SubscriptionId, Arg.Any<CancellationToken>());
         }
 
         [TestSuite("BVT")]
