@@ -73,7 +73,16 @@ jobs:
       if: matrix.os == 'ubuntu-latest'
       shell: pwsh
       run: ./.github/scripts/test-summarize-coverage.ps1
+    # Prepare the shared bundle before parallel AppHost builds can each trigger CLI setup.
+    - name: Set up Aspire CLI bundle
+      shell: pwsh
+      run: |
+        $version = (Select-Xml -Path Directory.Packages.props -XPath '//PackageVersion[@Include="Aspire.Hosting.AppHost"]').Node.Version
+        if (-not $version) { throw 'Could not determine the Aspire.Hosting.AppHost version.' }
+        dotnet dnx --yes "aspire.cli@$version" -- setup --install-path "$env:RUNNER_TEMP/aspire"
     - name: Build
+      env:
+        AspireCliBundlePath: ${{ runner.temp }}/aspire
       run: dotnet build -bl
     - name: Check CodeGen graph inventory
       shell: pwsh
