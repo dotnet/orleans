@@ -124,7 +124,7 @@ The most operationally significant <xref:Orleans.Configuration.ActivationReparti
 
 | Option | Default | Effect |
 | --- | ---: | --- |
-| <xref:Orleans.Configuration.ActivationRepartitionerOptions.MaxEdgeCount> | 10,000 | Bounds the probabilistic top communication edges retained for a round. |
+| <xref:Orleans.Configuration.ActivationRepartitionerOptions.MaxEdgeCount> | 10,000 | Bounds the number of frequent communication edges tracked. Each round frees space for new edges when both silos advertise their own endpoint's grain type and neither can host the other's. |
 | <xref:Orleans.Configuration.ActivationRepartitionerOptions.MaxUnprocessedEdges> | 100,000 | Bounds the pending edge buffer; the oldest entries are discarded when full. |
 | <xref:Orleans.Configuration.ActivationRepartitionerOptions.MinRoundPeriod> / <xref:Orleans.Configuration.ActivationRepartitionerOptions.MaxRoundPeriod> | 1 / 2 minutes | Defines the randomized interval between rounds. |
 | <xref:Orleans.Configuration.ActivationRepartitionerOptions.RecoveryPeriod> | 1 minute | Prevents a silo from immediately entering another round. |

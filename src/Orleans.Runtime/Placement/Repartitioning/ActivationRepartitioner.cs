@@ -75,7 +75,7 @@ internal sealed partial class ActivationRepartitioner : SystemTarget, IActivatio
     private readonly IInternalGrainFactory _grainFactory;
     private readonly IRepartitionerMessageFilter _messageFilter;
     private readonly IImbalanceToleranceRule _toleranceRule;
-    private readonly CachedVersionSelectorManager _versionSelector;
+    private readonly GrainVersionManifest _grainVersions;
     private readonly ActivationDirectory _activationDirectory;
     private readonly TimeProvider _timeProvider;
     private readonly ActivationRepartitionerOptions _options;
@@ -94,7 +94,7 @@ internal sealed partial class ActivationRepartitioner : SystemTarget, IActivatio
         IInternalGrainFactory internalGrainFactory,
         IRepartitionerMessageFilter messageFilter,
         IImbalanceToleranceRule toleranceRule,
-        CachedVersionSelectorManager versionSelector,
+        GrainVersionManifest grainVersions,
         ActivationDirectory activationDirectory,
         DeactivatedGrainQueue deactivatedGrainQueue,
         IOptions<ActivationRepartitionerOptions> options,
@@ -109,7 +109,7 @@ internal sealed partial class ActivationRepartitioner : SystemTarget, IActivatio
         _grainFactory = internalGrainFactory;
         _messageFilter = messageFilter;
         _toleranceRule = toleranceRule;
-        _versionSelector = versionSelector;
+        _grainVersions = grainVersions;
         _activationDirectory = activationDirectory;
         _timeProvider = timeProvider;
         _edgeWeights = new(options.Value.MaxEdgeCount);
@@ -303,7 +303,8 @@ internal sealed partial class ActivationRepartitioner : SystemTarget, IActivatio
             var acceptedGrains = ImmutableArray.CreateBuilder<GrainId>();
             var givingGrains = ImmutableArray.CreateBuilder<GrainId>();
             // The sender can have a different view of our manifest during a rolling upgrade.
-            var remoteSet = request.ExchangeSet.RemoveAll(candidate => !_versionSelector.IsSupported(candidate.Id.Type, Silo));
+            var versions = _grainVersions.Capture();
+            var remoteSet = request.ExchangeSet.RemoveAll(candidate => !versions.IsSupported(candidate.Id.Type, Silo));
             var migrationCandidates = GetMigrationCandidates();
             var localSet = GetCandidatesForSilo(migrationCandidates, request.SendingSilo);
             var anchoredSet = ComputeAnchoredGrains(migrationCandidates);
@@ -686,6 +687,7 @@ internal sealed partial class ActivationRepartitioner : SystemTarget, IActivatio
     {
         Debug.Assert(!otherSilo.Equals(Silo));
 
+        var versions = _grainVersions.Capture();
         List<CandidateVertex> result = [];
 
         // We skip types that cant be migrated. Instead the same edge will be recorded from the receiver, so its hosting silo will add it as a candidate to be migrated (over here).
@@ -712,7 +714,7 @@ internal sealed partial class ActivationRepartitioner : SystemTarget, IActivatio
             }
 
             // A move must improve locality and the peer must be able to host this grain type.
-            if (accLocalScore >= accRemoteScore || !_versionSelector.IsSupported(grainEdges.Key.Type, otherSilo))
+            if (accLocalScore >= accRemoteScore || !versions.IsSupported(grainEdges.Key.Type, otherSilo))
             {
                 continue;
             }
@@ -779,6 +781,8 @@ internal sealed partial class ActivationRepartitioner : SystemTarget, IActivatio
     /// <remarks>The <see cref="VertexEdge.SourceId"/> is guaranteed to belong to a grain that is local to this silo, while <see cref="VertexEdge.TargetId"/> might belong to a local or remote silo.</remarks>
     private IEnumerable<VertexEdge> CreateLocalVertexEdges()
     {
+        var versions = _grainVersions.Capture();
+        List<Edge>? incompatible = null;
         foreach (var (edge, count, error) in _edgeWeights.Elements)
         {
             if (count == 0)
@@ -803,6 +807,23 @@ internal sealed partial class ActivationRepartitioner : SystemTarget, IActivatio
                 // to take into account the edge not only from a source's perspective, but also the target's one, as it too will take part on the candidate set.
                 var flippedEdge = CreateVertexEdge(edge.Flip(), count);
                 yield return flippedEdge;
+            }
+            else if (!versions.IsSupported(vertexEdge.SourceId.Type, vertexEdge.PartnerSilo)
+                && !versions.IsSupported(vertexEdge.TargetId.Type, Silo)
+                && versions.IsSupported(vertexEdge.SourceId.Type, Silo)
+                && versions.IsSupported(vertexEdge.TargetId.Type, vertexEdge.PartnerSilo))
+            {
+                // Both hosts are known, but neither can take the other's grain. Keep this round's
+                // scores intact and free the counter for new edges once enumeration finishes.
+                (incompatible ??= []).Add(edge);
+            }
+        }
+
+        if (incompatible is not null)
+        {
+            foreach (var edge in incompatible)
+            {
+                _edgeWeights.Remove(edge);
             }
         }
 

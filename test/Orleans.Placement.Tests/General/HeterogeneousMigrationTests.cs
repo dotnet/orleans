@@ -27,7 +27,26 @@ public sealed class HeterogeneousMigrationTests(HeterogeneousMigrationTests.Fixt
     private InProcessSiloHandle Peer => fixture.HostedCluster.Silos.Single(s => s.Name == "Silo_2");
     private IGrainFactory SourceFactory => Source.ServiceProvider.GetRequiredService<IGrainFactory>();
     private GrainId NewUnsupportedOnPeer() => SourceFactory.GetGrain<IRepartitionerMigrationProbe>(Guid.NewGuid()).GetGrainId();
+    private GrainId NewPeerOnly() => Peer.ServiceProvider.GetRequiredService<IGrainFactory>()
+        .GetGrain<DefaultToleranceTests.IC>(Guid.NewGuid().ToString()).GetGrainId();
     private GrainId NewShared() => SourceFactory.GetGrain<IRebalancingTestGrain>(Guid.NewGuid()).GetGrainId();
+
+    private void RecordCalls(GrainId from, GrainId to, SiloAddress target, int count = 1)
+    {
+        var observe = Source.ServiceProvider.GetRequiredService<ActivationRepartitioner>().GetMessageObserver()!;
+        using var message = new Message
+        {
+            Direction = Message.Directions.Request,
+            SendingGrain = from,
+            SendingSilo = Source.SiloAddress,
+            TargetGrain = to,
+            TargetSilo = target,
+        };
+        for (var i = 0; i < count; i++)
+        {
+            observe(message);
+        }
+    }
 
     private sealed class EqualMemory : IEnvironmentStatisticsProvider
     {
@@ -217,24 +236,13 @@ public sealed class HeterogeneousMigrationTests(HeterogeneousMigrationTests.Fixt
     {
         var cancellationToken = TestContext.Current.CancellationToken;
         var receiver = IActivationRepartitionerSystemTarget.GetReference(fixture.GrainFactory, Source.SiloAddress);
-        var observe = Source.ServiceProvider.GetRequiredService<ActivationRepartitioner>().GetMessageObserver()!;
         var unsupported = await ActivateOnSource<IRepartitionerMigrationProbe>(g => g.GetAddress());
         var before = await unsupported.GetAddress();
         var shared = await ActivateOnSource<IRebalancingTestGrain>(g => g.Ping());
 
         await receiver.ResetCounters(cancellationToken);
-        foreach (var id in new[] { unsupported.GetGrainId(), shared.GetGrainId() })
-        {
-            using var message = new Message
-            {
-                Direction = Message.Directions.Request,
-                SendingGrain = id,
-                SendingSilo = Source.SiloAddress,
-                TargetGrain = NewShared(),
-                TargetSilo = Peer.SiloAddress,
-            };
-            observe(message);
-        }
+        RecordCalls(unsupported.GetGrainId(), NewShared(), Peer.SiloAddress);
+        RecordCalls(shared.GetGrainId(), NewShared(), Peer.SiloAddress);
 
         await receiver.FlushBuffers(cancellationToken);
         var response = await receiver.AcceptExchangeRequest(new(Peer.SiloAddress, [], 0), cancellationToken);
@@ -247,8 +255,88 @@ public sealed class HeterogeneousMigrationTests(HeterogeneousMigrationTests.Fixt
         Assert.Equal(Peer.SiloAddress, moved.Address.SiloAddress);
     }
 
+    [Fact]
+    public async Task IncompatibleEdges_FreeCapacityForLessFrequentCompatibleMoves()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var source = IActivationRepartitionerSystemTarget.GetReference(fixture.GrainFactory, Source.SiloAddress);
+        var unsupported = await ActivateOnSource<IRepartitionerMigrationProbe>(g => g.GetAddress());
+        var before = await unsupported.GetAddress();
+        var shared = await ActivateOnSource<IRebalancingTestGrain>(g => g.Ping());
+        await source.ResetCounters(ct);
+        for (var i = 0; i < Fixture.EdgeCapacity; i++)
+        {
+            RecordCalls(unsupported.GetGrainId(), NewPeerOnly(), Peer.SiloAddress, 10);
+        }
+
+        await source.FlushBuffers(ct);
+        Assert.Equal(Fixture.EdgeCapacity, (await source.GetGrainCallFrequencies(ct)).Length);
+        await source.TriggerExchangeRequest(ct);
+
+        RecordCalls(shared.GetGrainId(), NewPeerOnly(), Peer.SiloAddress, 9);
+        await source.FlushBuffers(ct);
+        var response = await source.AcceptExchangeRequest(new(Peer.SiloAddress, [], 0), ct);
+        Assert.Equal(shared.GetGrainId(), Assert.Single(response.GivenGrainIds));
+        Assert.Equal(before, await unsupported.GetAddress());
+        await shared.Ping();
+        Assert.True(fixture.HostedCluster.TryGetGrainContext(shared.GetGrainId(), out var moved));
+        Assert.Equal(Peer.SiloAddress, moved.Address.SiloAddress);
+    }
+
+    [Fact]
+    public async Task PruningOnePeer_PreservesLocalCostAndAnotherPeersBenefit()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var source = IActivationRepartitionerSystemTarget.GetReference(fixture.GrainFactory, Source.SiloAddress);
+        var compatible = fixture.HostedCluster.Silos.Single(s => s.Name == "Silo_1").SiloAddress;
+        var activation = await ActivateOnSource<IRepartitionerMigrationProbe>(g => g.GetAddress());
+        var before = await activation.GetAddress();
+        var grain = activation.GetGrainId();
+        var remote = NewShared();
+        var local = NewShared();
+        await source.ResetCounters(ct);
+        RecordCalls(grain, NewPeerOnly(), Peer.SiloAddress, 10);
+        RecordCalls(grain, local, Source.SiloAddress, 3);
+        RecordCalls(grain, remote, compatible, 2);
+        await source.FlushBuffers(ct);
+
+        await source.TriggerExchangeRequest(ct);
+        Assert.Equal(before, await activation.GetAddress());
+        var remaining = await source.GetGrainCallFrequencies(ct);
+        Assert.Equal(2, remaining.Length);
+        Assert.Contains(remaining, pair => pair.Item1.Target.Id == local && pair.Item2 == 3);
+        Assert.Contains(remaining, pair => pair.Item1.Target.Id == remote && pair.Item2 == 2);
+
+        RecordCalls(grain, remote, compatible, 2);
+        await source.FlushBuffers(ct);
+        var second = await source.AcceptExchangeRequest(new(compatible, [], 0), ct);
+        Assert.Equal(grain, Assert.Single(second.GivenGrainIds));
+        Assert.Equal(compatible, (await activation.GetAddress()).SiloAddress);
+    }
+
+    [Fact]
+    public async Task PruningPreservesReverseMovesAndUnknownPeers()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var source = IActivationRepartitionerSystemTarget.GetReference(fixture.GrainFactory, Source.SiloAddress);
+        var grain = NewUnsupportedOnPeer();
+        var shared = NewShared();
+        var unknown = NewPeerOnly();
+        await source.ResetCounters(ct);
+        RecordCalls(grain, NewPeerOnly(), Peer.SiloAddress);
+        RecordCalls(grain, shared, Peer.SiloAddress);
+        RecordCalls(grain, unknown, SiloAddress.Zero);
+        await source.FlushBuffers(ct);
+        await source.TriggerExchangeRequest(ct);
+        var remaining = await source.GetGrainCallFrequencies(ct);
+        Assert.Equal(2, remaining.Length);
+        Assert.Contains(remaining, pair => pair.Item1.Target.Id == shared);
+        Assert.Contains(remaining, pair => pair.Item1.Target.Id == unknown);
+    }
+
     public sealed class Fixture : BaseInProcessTestClusterFixture
     {
+        public const int EdgeCapacity = 3;
         public short SiloCount { get; init; } = 3;
         public FakeTimeProvider? Clock { get; init; }
 
@@ -272,6 +360,10 @@ public sealed class HeterogeneousMigrationTests(HeterogeneousMigrationTests.Fixt
                 {
                     silo.Services.PostConfigure<GrainTypeOptions>(o => o.Classes.Remove(typeof(RepartitionerMigrationProbe)));
                 }
+                else
+                {
+                    silo.Services.PostConfigure<GrainTypeOptions>(o => o.Classes.Remove(typeof(DefaultToleranceTests.C)));
+                }
 
                 silo.Configure<DeploymentLoadPublisherOptions>(o => o.DeploymentLoadPublisherRefreshTime = TimeSpan.Zero)
                     .Configure<ActivationRebalancerOptions>(o =>
@@ -282,10 +374,12 @@ public sealed class HeterogeneousMigrationTests(HeterogeneousMigrationTests.Fixt
                     .AddActivationRebalancer();
                 silo.Configure<ActivationRepartitionerOptions>(o =>
                 {
-                    o.RecoveryPeriod = TimeSpan.FromMilliseconds(1);
+                    o.MaxEdgeCount = EdgeCapacity;
+                    o.RecoveryPeriod = TimeSpan.Zero;
                     o.MinRoundPeriod = TimeSpan.FromMinutes(5);
                     o.MaxRoundPeriod = TimeSpan.FromMinutes(6);
                 }).AddActivationRepartitioner();
+                silo.Services.AddSingleton<IRepartitionerMessageFilter, TestMessageFilter>();
             });
         }
     }

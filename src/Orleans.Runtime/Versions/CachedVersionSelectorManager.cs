@@ -70,7 +70,7 @@ namespace Orleans.Runtime.Versions
 
         // Migration placement has no calling interface version. Use the same sorted type index as unversioned placement.
         public bool IsSupported(GrainType grainType, SiloAddress silo) =>
-            Array.BinarySearch(GetSupportedSilos(grainType), silo) >= 0;
+            this.grainInterfaceVersions.Capture().IsSupported(grainType, silo);
 
         public void ResetCache()
         {
