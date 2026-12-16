@@ -401,7 +401,7 @@ namespace Orleans.Streams
             => handshakeToken switch
             {
                 DeliveryToken deliveryToken => GetAcknowledgedProgress(partitionId, deliveryToken.Token),
-                StartToken or PartitionStart => null,
+                StartToken => null,
                 _ => currentProgress,
             };
 
@@ -468,7 +468,16 @@ namespace Orleans.Streams
 
                     if (handshakeRequestId != consumerData.HandshakeRequestId) return false;
 
-                    effectiveHandshakeToken = LocalizeHandshake(consumerData, requestedHandshakeToken, cacheToken ?? consumerData.PendingStartToken);
+                    var boundary = cacheToken ?? consumerData.PendingStartToken;
+                    if (boundary is null && consumerData.IsRegistered && consumerData.Cursor is not null
+                        && consumerData.LastToken is PartitionStart previous && previous.Echo.Equals(requestedHandshakeToken))
+                    {
+                        // A repeated acknowledgment supplies no new local position. Keep the cursor,
+                        // its recovery boundary and the generation of any in-flight local delivery.
+                        return true;
+                    }
+
+                    effectiveHandshakeToken = LocalizeHandshake(consumerData, requestedHandshakeToken, boundary);
                     if (effectiveHandshakeToken is null && ShouldApplyInitialSubscriptionStartPosition(consumerData))
                     {
                         effectiveHandshakeToken = consumerData.LastToken as StartPositionToken
@@ -480,6 +489,7 @@ namespace Orleans.Streams
                     {
                         consumerData.SafeDisposeCursor(logger);
                         consumerData.Cursor = GetPartitionStartCursor(consumerData.StreamId, localStart);
+                        consumerData.LastProcessedToken = null;
                     }
                     else if (effectiveHandshakeToken is StartPositionToken startPositionToken)
                     {
