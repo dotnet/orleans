@@ -4,6 +4,7 @@ using Azure;
 using Azure.Messaging.EventHubs;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
+using Newtonsoft.Json;
 using Orleans.Providers.Streams.Common;
 using Orleans.Runtime;
 using Orleans.Serialization;
@@ -750,13 +751,45 @@ public class EventHubCheckpointerTests
 
     [TestSuite("BVT")]
     [Fact]
+    public async Task PartitionMetadata_RoundTripsAndOlderTokensRemainPositionsOnly()
+    {
+        using var services = new ServiceCollection().AddSerializer().BuildServiceProvider();
+        var serializer = services.GetRequiredService<Serializer>();
+        var token = new EventHubSequenceToken("123", 10, 1) { PartitionId = LocalPartition };
+        var json = JsonConvert.SerializeObject(token);
+        var stored = Assert.IsType<EventHubSequenceToken>(JsonConvert.DeserializeObject<EventHubSequenceToken>(json));
+        Assert.Equal(LocalPartition, stored.PartitionId);
+
+        var oldReader = serializer.Deserialize<LegacyEventHubToken>(serializer.SerializeToArray(token));
+        Assert.NotNull(oldReader);
+        Assert.Equal(("123", 10L, 1), (oldReader.EventHubOffset, oldReader.SequenceNumber, oldReader.EventIndex));
+        var restored = serializer.Deserialize<EventHubSequenceToken>(serializer.SerializeToArray(oldReader));
+        Assert.NotNull(restored);
+        Assert.Equal(token, restored);
+        Assert.Equal("123", restored.EventHubOffset);
+        Assert.Null(restored.PartitionId);
+
+        var receiver = await CreateReceiver(new TestCheckpointer());
+        Assert.Null(await LegacyTokenRecoveryFixture.DeliverAndGetHandshakeProgress(new CustomBatch(() => restored), serializer, receiver));
+        await receiver.Shutdown(TimeSpan.FromSeconds(5));
+    }
+
+    // The shipped EventHubSequenceToken schema, before partition metadata.
+    [Orleans.GenerateSerializer]
+    internal sealed class LegacyEventHubToken : EventSequenceToken
+    {
+        [Orleans.Id(0)] public string EventHubOffset { get; set; } = null!;
+    }
+
+    [TestSuite("BVT")]
+    [Fact]
     public async Task UnqualifiedToken_OnlyContributesProgressWhenDeliveredLocally()
     {
         using var services = new ServiceCollection().AddSerializer().BuildServiceProvider();
         var serializer = services.GetRequiredService<Serializer>();
         var checkpointer = new TestCheckpointer();
         var receiver = await CreateReceiver(checkpointer);
-        var batch = new CustomBatch();
+        var batch = new CustomBatch(() => new CustomLocation());
 
         Assert.Null(await LegacyTokenRecoveryFixture.DeliverAndGetHandshakeProgress(batch, serializer, receiver));
         UpdateDeliveryProgress(receiver, batch.SequenceToken);
@@ -765,10 +798,10 @@ public class EventHubCheckpointerTests
         Assert.Equal("200", checkpointer.FlushedOffset);
     }
 
-    private sealed class CustomBatch : IBatchContainer
+    private sealed class CustomBatch(Func<StreamSequenceToken> createToken) : IBatchContainer
     {
         public StreamId StreamId => StreamId.Create("ns", "stream");
-        public StreamSequenceToken SequenceToken => new CustomLocation();
+        public StreamSequenceToken SequenceToken => createToken();
         public bool ImportRequestContext() => false;
 
         public IEnumerable<Tuple<T, StreamSequenceToken>> GetEvents<T>()

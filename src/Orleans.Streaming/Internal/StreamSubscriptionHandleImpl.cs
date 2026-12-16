@@ -161,7 +161,7 @@ namespace Orleans.Streams
             // we validate expectedToken only for ordered (rewindable) streams
             if (this.expectedToken != null)
             {
-                if (!this.expectedToken.Equals(handshakeToken))
+                if (!this.expectedToken.Matches(handshakeToken))
                     return this.expectedToken;
 
                 // Check if this even already has been delivered
@@ -169,7 +169,7 @@ namespace Orleans.Streams
                 {
                     if (this.expectedToken is DeliveryToken deliveryToken
                         && deliveryToken.Token is { } deliveredToken
-                        && EventSequenceTokenCompatibility.AreEqual(deliveredToken, batch.SequenceToken))
+                        && IsDuplicate(deliveredToken, batch.SequenceToken))
                         return this.expectedToken;
                 }
             }
@@ -214,11 +214,17 @@ namespace Orleans.Streams
             return null;
         }
 
+        // A known partition can only suppress a duplicate from that same partition.
+        // Legacy acknowledgments retain their sequence-based duplicate check.
+        private static bool IsDuplicate(StreamSequenceToken delivered, StreamSequenceToken incoming)
+            => IStreamPartition.OwnsPosition(delivered, incoming)
+                && EventSequenceTokenCompatibility.AreEqual(delivered, incoming);
+
         public async Task<StreamHandshakeToken?> DeliverItem(object item, StreamSequenceToken currentToken, StreamHandshakeToken? handshakeToken)
         {
             if (this.expectedToken != null)
             {
-                if (!this.expectedToken.Equals(handshakeToken))
+                if (!this.expectedToken.Matches(handshakeToken))
                     return this.expectedToken;
 
                 // Check if this even already has been delivered
@@ -226,7 +232,7 @@ namespace Orleans.Streams
                 {
                     if (this.expectedToken is DeliveryToken deliveryToken
                         && deliveryToken.Token is { } deliveredToken
-                        && EventSequenceTokenCompatibility.AreEqual(deliveredToken, currentToken))
+                        && IsDuplicate(deliveredToken, currentToken))
                         return this.expectedToken;
                 }
             }
@@ -262,7 +268,7 @@ namespace Orleans.Streams
             // check again, in case the expectedToken was changed indiretly via ResumeAsync()
             if (this.expectedToken != null)
             {
-                if (!this.expectedToken.Equals(handshakeToken))
+                if (!this.expectedToken.Matches(handshakeToken))
                     return this.expectedToken;
             }
             if (IsRewindable)

@@ -186,6 +186,20 @@ public sealed class LegacySequenceTokenRecoveryTests
 
 public static class LegacyTokenRecoveryFixture
 {
+    public static async Task VerifyPartitionTransition(StreamSequenceToken previous, StreamSequenceToken current)
+    {
+        var stream = StreamId.Create("ns", "stream");
+        var observer = new RecordingObserver();
+        var handshake = StreamHandshakeToken.CreateDeliveyToken(previous);
+        var handle = CreateHandle(stream, observer, handshake);
+        Assert.Same(handshake, await handle.DeliverBatch(new RecoveryBatch(stream, previous), handshake));
+        Assert.Empty(observer.Items);
+
+        Assert.Null(await handle.DeliverBatch(new RecoveryBatch(stream, current), handshake));
+        Assert.Same(current, Assert.Single(observer.Tokens));
+        Assert.Same(current, Assert.IsType<DeliveryToken>(handle.GetSequenceToken()).Token);
+    }
+
     public static async Task<StreamSequenceToken?> DeliverAndGetHandshakeProgress(
         IBatchContainer batch, Orleans.Serialization.Serializer serializer, IQueueCache receivingCache)
     {

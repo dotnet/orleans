@@ -53,6 +53,7 @@ namespace Orleans.Streaming.EventHubs
         // The partition qualifies the offset for checkpointing. Token ordering and equality
         // retain their sequence/index semantics, including for older tokens without a partition.
         [Id(1)]
+        [JsonProperty]
         internal string? PartitionId { get; set; }
 
         string? IStreamPartition.PartitionId => PartitionId;

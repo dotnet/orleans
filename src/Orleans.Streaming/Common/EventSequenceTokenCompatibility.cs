@@ -20,7 +20,7 @@ internal static class EventSequenceTokenCompatibility
     public static bool AreEqual(StreamSequenceToken left, StreamSequenceToken right)
     {
         Normalize(ref left, ref right);
-        return !IStreamPartition.AreDifferent(left, right) && left.Equals(right);
+        return left.Equals(right);
     }
 
     private static bool TryGetCompatibilityDomain(StreamSequenceToken token, out Type domain)

@@ -8,6 +8,10 @@ namespace Orleans.Streams
     {
         string? PartitionId { get; }
 
+        static bool OwnsPosition(object? owner, StreamSequenceToken? token)
+            => owner is not IStreamPartition { PartitionId: { } id }
+                || token is IStreamPartition partition && id == partition.PartitionId;
+
         static bool AreDifferent(object? left, StreamSequenceToken? right)
             => left is IStreamPartition { PartitionId: { } leftId }
                 && right is IStreamPartition { PartitionId: { } rightId }
