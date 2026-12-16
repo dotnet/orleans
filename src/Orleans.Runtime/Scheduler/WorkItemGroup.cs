@@ -80,7 +80,7 @@ internal sealed partial class WorkItemGroup : IThreadPoolWorkItem, IWorkItemSche
         var logger = Logger;
         if (logger.IsEnabled(LogLevel.Trace))
         {
-            LogTraceEnqueueWorkItem(logger, task.ToString()!, GrainContext, System.Threading.Tasks.TaskScheduler.Current);
+            LogTraceEnqueueWorkItem(logger, FormatTaskForLogging(task), GrainContext, System.Threading.Tasks.TaskScheduler.Current);
         }
 #endif
 
@@ -112,7 +112,7 @@ internal sealed partial class WorkItemGroup : IThreadPoolWorkItem, IWorkItemSche
             var runQueueLogger = Logger;
             if (runQueueLogger.IsEnabled(LogLevel.Trace))
             {
-                LogTraceAddToRunQueue(runQueueLogger, task.ToString()!, thisSequenceNumber, GrainContext);
+                LogTraceAddToRunQueue(runQueueLogger, FormatTaskForLogging(task), thisSequenceNumber, GrainContext);
             }
 #endif
             ScheduleExecution(this);
@@ -227,7 +227,7 @@ internal sealed partial class WorkItemGroup : IThreadPoolWorkItem, IWorkItemSche
         var logger = Logger;
         if (logger.IsEnabled(LogLevel.Trace))
         {
-            LogTraceAboutToExecuteTask(logger, task.ToString()!, GrainContext);
+            LogTraceAboutToExecuteTask(logger, FormatTaskForLogging(task), GrainContext);
         }
     }
 #endif
@@ -250,11 +250,24 @@ internal sealed partial class WorkItemGroup : IThreadPoolWorkItem, IWorkItemSche
         var taskDuration = TimeSpan.FromMilliseconds(taskDurationMs);
         LogWarningLongRunningTurn(
             logger,
-            (task.AsyncState ?? task).ToString()!,
+            FormatTaskForLogging(task.AsyncState ?? task),
             GrainContext?.ToString() ?? "Unknown",
             taskDuration.ToString("g"),
             _schedulingOptions.TurnWarningLengthThreshold,
             Environment.CurrentManagedThreadId.ToString());
+    }
+
+    private static string FormatTaskForLogging(object value)
+    {
+        // A task or its async state can override ToString. A formatting failure must not interrupt scheduling.
+        try
+        {
+            return value.ToString() ?? value.GetType().ToString();
+        }
+        catch (Exception exception)
+        {
+            return $"{value.GetType()} (ToString threw {exception.GetType().Name})";
+        }
     }
 
     public override string ToString() => $"{(GrainContext is SystemTarget ? "System*" : "")}WorkItemGroup:Name={GrainContext?.ToString() ?? "Unknown"},WorkGroupStatus={_state}";
