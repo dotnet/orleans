@@ -121,8 +121,7 @@ public sealed class HeterogeneousMigrationTests(HeterogeneousMigrationTests.Fixt
         using var events = RebalancerDiagnosticObserver.Create(groups.HostedCluster);
 
         await PublishCounts(groups.HostedCluster, host, 100_000, 20_000, 1000, 200);
-        await worker.ResumeRebalancing(cancellationToken);
-        await CheckCycle(2, false);
+        await CheckCycle(2, false, startSession: true);
         // A single move in the larger group is below the entropy quantum.
         await PublishCounts(groups.HostedCluster, host, 99_999, 20_001, 999, 201);
         await CheckCycle(2, false);
@@ -132,10 +131,18 @@ public sealed class HeterogeneousMigrationTests(HeterogeneousMigrationTests.Fixt
         await PublishCounts(groups.HostedCluster, host, 60_000, 60_000, 600, 600);
         await CheckCycle(0, true);
 
-        async Task CheckCycle(int requested, bool completed)
+        async Task CheckCycle(int requested, bool completed, bool startSession = false)
         {
             var cycle = events.WaitForCycleAsync();
-            clock.Advance(ActivationRebalancerOptions.DEFAULT_SESSION_CYCLE_PERIOD);
+            if (startSession)
+            {
+                await worker.ResumeRebalancing(cancellationToken);
+            }
+            else
+            {
+                clock.Advance(ActivationRebalancerOptions.DEFAULT_SESSION_CYCLE_PERIOD);
+            }
+
             var result = await cycle.WaitAsync(cancellationToken);
             await worker.GetReport(cancellationToken);
             Assert.Equal(requested, result.ActivationsMigrated);
@@ -257,7 +264,7 @@ public sealed class HeterogeneousMigrationTests(HeterogeneousMigrationTests.Fixt
             {
                 if (Clock is { } clock)
                 {
-                    silo.Services.AddKeyedSingleton(TimeProviderNames.Grains, clock);
+                    silo.Services.AddKeyedSingleton<TimeProvider>(TimeProviderNames.Grains, clock);
                 }
 
                 if (options.SiloName is "Silo_2" or "Silo_3" || (SiloCount == 2 && options.SiloName == "Silo_1"))
