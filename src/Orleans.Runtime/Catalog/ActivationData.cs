@@ -2426,9 +2426,9 @@ internal sealed partial class ActivationData :
 
     void IGrainRequestAdmission.TrackCurrentRequest() => _shared.TracksCurrentRequest = true;
 
-    // The message loop invokes requests only once the activation is valid, so its scheduler runs only activation code before.
+    // The message loop queues all requests, including local requests, throughout setup.
     bool IGrainRequestAdmission.IsCurrentCodeActivating() =>
-        RuntimeContext.Current == this && State is ActivationState.Creating or ActivationState.Activating;
+        RuntimeContext.Current == this && State.IsSettingUp();
 
     bool IGrainRequestAdmission.IsBlockedByCurrentRequest(ILocalRequest request, LocalRequestOptions options, bool holdsSuchRequest)
     {
@@ -2440,44 +2440,40 @@ internal sealed partial class ActivationData :
             return false;
         }
 
-        // The probe goes through the same factory and admission rules as the request which the activation would receive,
-        // and the incoming-only rules of MayInvokeRequest, which a local request doesn't meet, don't apply to it.
-        var incoming = _shared.InternalRuntime.RuntimeClient.CreateLocalRequest(this, request, options);
+        // The probe follows normal admission rules, but never enters the queue, so we own the message.
+        using var incoming = _shared.InternalRuntime.RuntimeClient.CreateLocalRequest(this, request, options);
         Debug.Assert(incoming.GetReentrancyId() == Guid.Empty, "A local request starts a new call chain.");
         if (incoming.IsAlwaysInterleave)
         {
             return false;
         }
 
-        var canInterleave = GetComponent<GrainCanInterleave>();
-        bool? incomingMayInterleave = null;
-
-        // The calling code holds a running request like the probe, such as a durable task's segment, until its wait ends.
-        if (holdsSuchRequest && !MayInterleaveWith(incoming, incoming, canInterleave, ref incomingMayInterleave))
-        {
-            return true;
-        }
-
+        GrainCanInterleave? canInterleave;
         lock (_lock)
         {
+            if (current is not null && !_runningRequests.ContainsKey(current))
+            {
+                current = null;
+            }
+
             // An exclusive section which the calling code holds stays open until that code closes it, and so does one whose
             // holder's call chain the calling code's running request belongs to, since the holder waits for that request.
             // A section which another flow holds closes when that flow does, so the wait for it can end.
             if (_exclusiveSectionOpen
                 && !IsAdmittedByOpenSection(incoming)
                 && ((section is not null && ReferenceEquals(section, _extras?.ExclusiveSectionHolder))
-                    || (current is not null && _runningRequests.ContainsKey(current) && IsOnOpenSectionCallChain(current))))
+                    || (current is not null && IsOnOpenSectionCallChain(current))))
             {
                 return true;
             }
 
-            if (current is null || !_runningRequests.ContainsKey(current))
-            {
-                return false;
-            }
+            canInterleave = GetGrainCanInterleave();
         }
 
-        return !MayInterleaveWith(current, incoming, canInterleave, ref incomingMayInterleave);
+        // A durable task can also hold a segment like the probe until its wait ends.
+        bool? incomingMayInterleave = null;
+        return (holdsSuchRequest && !MayInterleaveWith(incoming, incoming, canInterleave, ref incomingMayInterleave))
+            || (current is not null && !MayInterleaveWith(current, incoming, canInterleave, ref incomingMayInterleave));
     }
 
     /// <summary>

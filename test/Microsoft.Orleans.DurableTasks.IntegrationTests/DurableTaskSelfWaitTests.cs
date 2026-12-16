@@ -62,6 +62,18 @@ public abstract class DurableTaskSelfWaitTests(string journalFormatKey) : IAsync
     }
 
     [Fact]
+    public async Task AlreadyCanceledWaitForAnOwnTaskReferencePreservesCancellation()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var grain = _fixture.Client.GetGrain<ISelfWaitingGrain>(Guid.NewGuid());
+        var waiting = await grain.WaitForCancellationAsync().WithId("wait").ScheduleAsync(cancellationToken);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => grain.AwaitOwnTaskReferenceAsync("wait", cancelWait: true).WaitAsync(Timeout, cancellationToken));
+        Assert.Equal(DurableTaskStatus.Pending, await waiting.GetStatusAsync(cancellationToken: cancellationToken));
+    }
+
+    [Fact]
     public async Task InterleavingWaitForAnOwnTaskThroughATaskReferenceCompletes()
     {
         var cancellationToken = TestContext.Current.CancellationToken;
@@ -227,12 +239,14 @@ public abstract class DurableTaskSelfWaitTests(string journalFormatKey) : IAsync
         Assert.Contains("[AlwaysInterleave]", exception.Message, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public async Task WaitForAnOwnTaskFromOnActivateAsyncFailsAtOnce()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task WaitForAnOwnTaskDuringActivationFailsAtOnce(bool duringLifecycleStart)
     {
         var cancellationToken = TestContext.Current.CancellationToken;
         var key = Guid.NewGuid();
-        ActivationSelfWaitingGrain.WaitOnNextActivation(key);
+        ActivationSelfWaitingGrain.WaitOnNextActivation(key, duringLifecycleStart);
         var grain = _fixture.Client.GetGrain<IActivationSelfWaitingGrain>(key);
 
         // The grain runs the task's segments only once it has activated, so a wait from its activation code can't end.
@@ -513,7 +527,7 @@ public interface ISelfWaitingGrain : IGrainWithGuidKey
 
     Task<DurableTaskStatus> CancelAndAwaitThroughManagerAsync(string rootId);
 
-    Task<int> AwaitOwnTaskReferenceAsync(string rootId);
+    Task<int> AwaitOwnTaskReferenceAsync(string rootId, bool cancelWait = false);
 
     Task<int> AwaitSharedReferenceAsync();
 
@@ -665,8 +679,11 @@ public sealed class SelfWaitingGrain(IDurableTaskManager tasks) : DurableGrain, 
 
     public Task<DurableTaskStatus> CancelAndAwaitThroughManagerAsync(string rootId) => SelfWaiting.CancelAndAwaitAsync(tasks, rootId);
 
-    public async Task<int> AwaitOwnTaskReferenceAsync(string rootId) =>
-        await this.AsReference<ISelfWaitingGrain>().GetDurableTask<int>(rootId);
+    public async Task<int> AwaitOwnTaskReferenceAsync(string rootId, bool cancelWait = false)
+    {
+        var reference = this.AsReference<ISelfWaitingGrain>().GetDurableTask<int>(rootId);
+        return cancelWait ? await reference.WaitAsync(new CancellationToken(canceled: true)) : await reference;
+    }
 
     public async Task<int> AwaitSharedReferenceAsync() => await SharedReferences[this.GetPrimaryKey()];
 
@@ -876,14 +893,14 @@ public sealed class SelfWaitCallbackGrain : Grain, ISelfWaitCallbackGrain
 }
 
 [GrainType("durable-task-activation-self-waiting-test")]
-public sealed class ActivationSelfWaitingGrain(IDurableTaskManager tasks) : DurableGrain, IActivationSelfWaitingGrain
+public sealed class ActivationSelfWaitingGrain(IDurableTaskManager tasks) : DurableGrain, IActivationSelfWaitingGrain, ILifecycleParticipant<IGrainLifecycle>
 {
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, bool> WaitingActivations = new();
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, string> ReferenceWaitingActivations = new();
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, TaskId> TaskWaitingActivations = new();
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, TaskCompletionSource<TaskId>> ScheduledCalls = new();
 
-    public static void WaitOnNextActivation(Guid key) => WaitingActivations[key] = true;
+    public static void WaitOnNextActivation(Guid key, bool duringLifecycleStart) => WaitingActivations[key] = duringLifecycleStart;
 
     /// <summary>Makes the grain's next activation await a reference to its existing task <paramref name="rootId"/>.</summary>
     public static void WaitForReferenceOnNextActivation(Guid key, string rootId) => ReferenceWaitingActivations[key] = rootId;
@@ -917,13 +934,24 @@ public sealed class ActivationSelfWaitingGrain(IDurableTaskManager tasks) : Dura
         return Task.CompletedTask;
     }
 
+    void ILifecycleParticipant<IGrainLifecycle>.Participate(IGrainLifecycle lifecycle)
+    {
+        if (WaitingActivations.TryRemove(KeyValuePair.Create(this.GetPrimaryKey(), true)))
+        {
+            // Start after durable task recovery but before OnActivateAsync.
+            lifecycle.Subscribe(nameof(ActivationSelfWaitingGrain), GrainLifecycleStage.Activate + 2, _ => ScheduleAndAwaitOwnTaskAsync());
+        }
+    }
+
+    private Task ScheduleAndAwaitOwnTaskAsync() => SelfWaiting.ScheduleAndAwaitAsync(this.AsReference<IActivationSelfWaitingGrain>().TripleAsync(2));
+
     public override async Task OnActivateAsync(CancellationToken cancellationToken)
     {
         await base.OnActivateAsync(cancellationToken);
         var key = this.GetPrimaryKey();
-        if (WaitingActivations.TryRemove(key, out _))
+        if (WaitingActivations.TryRemove(KeyValuePair.Create(key, false)))
         {
-            await SelfWaiting.ScheduleAndAwaitAsync(this.AsReference<IActivationSelfWaitingGrain>().TripleAsync(2));
+            await ScheduleAndAwaitOwnTaskAsync();
         }
 
         if (ReferenceWaitingActivations.TryRemove(key, out var rootId))

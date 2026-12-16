@@ -290,8 +290,8 @@ public sealed class GrainTypeSharedContext
     /// <remarks>
     /// Components which wait for work that the activation runs as its own requests, such as durable task segments, set it
     /// as each activation is created, before it invokes requests. It only ever becomes <see langword="true"/>, so
-    /// activations of other types pay one branch per request, and activations of this type pay one
-    /// <see cref="AsyncLocal{T}"/> write per request.
+    /// activations of other types pay one branch per request. Activations of this type set and clear an
+    /// <see cref="AsyncLocal{T}"/> around each request invocation.
     /// </remarks>
     internal bool TracksCurrentRequest { get; set; }
 

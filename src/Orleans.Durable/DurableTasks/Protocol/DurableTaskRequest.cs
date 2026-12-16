@@ -531,9 +531,10 @@ internal sealed class GrainScheduledTaskHandle(
             return response;
         }
 
-        // Each poll is bounded, so the wait checks once, before it polls, what the calling code holds of its own grain's task.
+        // Only an unbounded wait needs to check admission, before its first poll.
         if (Server is DurableTaskGrainRuntime local)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             await local.EnsureWaitCanEndAsync(TaskId, cancellationToken);
         }
 

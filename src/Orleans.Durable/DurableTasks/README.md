@@ -333,26 +333,17 @@ synchronously on the activation which makes them, when the runtime stages them: 
   completions, parks the attempt and ends its segment; once the wait completes,
   a new segment resumes the waiting code. Other awaits, such as journal writes
   and calls to other grains, stay within the segment.
-- A request which waits for a task of its own grain, such as a grain method
-  which awaits `this.AsReference<T>().M()` or `IDurableTaskManager.GetTask(id)`'s
-  response, must let the task's segments run alongside it: mark its interface
-  method `[AlwaysInterleave]` or the grain class `[Reentrant]`, or await the task
-  from durable code, whose durable wait ends its segment. Code which holds the
-  grain's exclusive section, such as a transaction, holds the segments back
-  until it closes the section, even from an `[AlwaysInterleave]` method, so it
-  waits for its grain's tasks only outside the section. The grain runs no
-  segment until it has activated, so its activation code, such as
-  `OnActivateAsync`, schedules its tasks without waiting for them. A request
-  whose own admission rules would hold the segments behind it throws
-  `InvalidOperationException` at once, naming the remedies, instead of waiting
-  until the call times out, and so does a wait from code which holds the
-  section or from activation code. Once the grain has activated, a wait for an
-  invoked task or a local step runs that check, since the task's own code
-  completes it; inbox delivery completes the grain's other tasks, such as a
-  delay, alongside the waiting code. The check runs only before a wait which
-  can block, and a grain which hosts durable tasks records the request which
-  each request's code belongs to, and the exclusive section which code
-  requests, which costs one `AsyncLocal` write each.
+- Waiting for a task of the same grain throws `InvalidOperationException` if
+  the caller blocks the work needed to complete it. During lifecycle startup
+  and `OnActivateAsync`, schedule the task and wait for it after activation.
+  In a grain method, await the task from durable code so the wait releases the
+  segment, return the handle, or let segments interleave with the method using
+  `[AlwaysInterleave]` or `[Reentrant]`. Wait outside exclusive sections such as
+  transactions, even on reentrant grains.
+- A bounded status poll can return `Pending`. After activation, a wait can also
+  complete through inbox delivery (for example, a delay with a recorded due
+  time) or a journal commit of a staged result. If a segment is already
+  running, the runtime lets it finish and checks again if the task parks.
 - The runtime registers its wake-up delay with the inbox: while the grain holds a runnable
   execution, one whose segment runs or is about to run, Messaging keeps the
   grain's Durable Jobs wake-up, which a journal write ensures before it becomes

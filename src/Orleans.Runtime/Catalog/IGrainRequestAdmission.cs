@@ -29,9 +29,9 @@ internal interface IGrainRequestAdmission
     /// request it belongs to, and, for the code which requests an exclusive section, that section.
     /// </summary>
     /// <remarks>
-    /// Recording costs one <see cref="AsyncLocal{T}"/> write per request, and one per exclusive section, on activations of
-    /// this type. Call it before the activation invokes requests whose code may call <see cref="IsBlockedByCurrentRequest"/>,
-    /// such as while the activation activates.
+    /// Activations of this type set and clear an <see cref="AsyncLocal{T}"/> around each request invocation and set another
+    /// when requesting an exclusive section. Call this during setup, before invoking requests whose code may call
+    /// <see cref="IsBlockedByCurrentRequest"/>.
     /// </remarks>
     void TrackCurrentRequest();
 
