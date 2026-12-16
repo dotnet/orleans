@@ -44,6 +44,7 @@ namespace Orleans.Runtime.ReminderService
         private uint initialReadCallCount = 0;
         private Task? runTask;
         private List<ReminderRange> pendingRanges = [];
+        private List<ReminderRange> retryRanges = [];
         // The outer task serializes table reads. Callers also await the inner task for delivery quiescence.
         private Task<Task> rangeReadTask = Task.FromResult(Task.CompletedTask);
         private Task retryTask = Task.CompletedTask;
@@ -403,38 +404,57 @@ namespace Orleans.Runtime.ReminderService
 
             if (StoppedCancellationTokenSource.IsCancellationRequested) return Task.CompletedTask;
 
-            // A full refresh subsumes queued work, while the in-flight read finishes before it starts.
-            pendingRanges = GetRanges(RingRange);
-            // The refresh timer already backs off and retries full reads.
-            return ReconcilePendingRanges(retryAcquisitions: false);
+            // A full refresh subsumes queued work but respects the backoff for failed reads.
+            pendingRanges = ExceptRanges(GetRanges(RingRange), retryRanges);
+            return ReconcilePendingRanges();
         }
 
-        private Task ReconcilePendingRanges(bool retryAcquisitions = true)
+        private Task ReconcilePendingRanges()
         {
             CheckRuntimeContext();
             if (rangeReadTask.IsCompleted)
             {
-                rangeReadTask = ReadPendingRanges(retryAcquisitions);
+                rangeReadTask = ReadPendingRanges();
             }
 
             return rangeReadTask.Unwrap();
         }
 
-        private async Task<Task> ReadPendingRanges(bool retryAcquisitions)
+        private async Task<Task> ReadPendingRanges()
         {
             LogTraceRingRange(RingRange, RangeSerialNumber, localReminders.Count);
             var completionTasks = new List<Task>();
-            List<ReminderRange>? failedRanges = null;
+            List<ReminderRange>? failedInitialRanges = null;
+            PriorityQueue<ReminderRange, DateTime>? revisits = null;
+            var revisiting = false;
             while (pendingRanges.Count > 0 && !StoppedCancellationTokenSource.IsCancellationRequested)
             {
-                var range = pendingRanges[0];
-                pendingRanges.RemoveAt(0);
+                // Limit urgent revisits to one between ordinary reads so the scan always advances.
+                ReminderRange range;
+                if (!revisiting && revisits is not null && revisits.TryPeek(out _, out var due) && due <= _timeProvider.GetUtcNow().UtcDateTime)
+                {
+                    range = revisits.Dequeue();
+                    if (retryRanges.Count > 0 && retryRanges.Any(range.Intersects))
+                    {
+                        continue;
+                    }
+
+                    revisiting = true;
+                }
+                else
+                {
+                    range = pendingRanges[0];
+                    pendingRanges.RemoveAt(0);
+                    revisiting = false;
+                }
+
                 var rangeSerialNumber = RangeSerialNumber;
                 // Local mutations use the following odd value and win over this snapshot.
                 var sequence = localTableSequence += 2;
+                DateTime? revisitAt;
                 try
                 {
-                    await ReadAndReconcileRange(
+                    revisitAt = await ReadAndReconcileRange(
                         (ISingleRange)RangeFactory.CreateRange(range.Start, range.End),
                         rangeSerialNumber,
                         sequence,
@@ -442,18 +462,38 @@ namespace Orleans.Runtime.ReminderService
                 }
                 catch (Exception exception)
                 {
-                    // Defer retries until the rest of the queue has had a chance to load.
-                    (failedRanges ??= []).Add(range);
+                    if (Status == GrainServiceStatus.Booting)
+                    {
+                        // Startup owns its retry policy and must account for incomplete coverage.
+                        (failedInitialRanges ??= []).Add(range);
+                    }
+                    else if (Status == GrainServiceStatus.Started)
+                    {
+                        // Keep failed coverage separate so membership notifications cannot bypass backoff.
+                        var owned = GetRanges(RingRange).SelectMany(range.Intersections).ToList();
+                        retryRanges.AddRange(ExceptRanges(owned, retryRanges));
+                        pendingRanges = ExceptRanges(pendingRanges, owned);
+                    }
+
                     completionTasks.Add(Task.FromException(exception));
+                    if (rangeSerialNumber != RangeSerialNumber) revisits?.Clear();
                     continue;
                 }
 
                 if (rangeSerialNumber != RangeSerialNumber)
                 {
                     // The snapshot was discarded. Preserve coverage even across loss and reacquisition.
+                    revisits?.Clear();
                     RequeueOwnedRange(range);
+                    continue;
                 }
-                else if (Status == GrainServiceStatus.Booting)
+
+                if (revisitAt is { } deadline && pendingRanges.Count > 0)
+                {
+                    (revisits ??= new()).Enqueue(range, deadline);
+                }
+
+                if (Status == GrainServiceStatus.Booting)
                 {
                     // Full retries revisit healthy ranges. Only ownership loss invalidates their readiness.
                     loadedInitialRanges.AddRange(ExceptRanges([range], loadedInitialRanges.Where(range.Intersects)));
@@ -466,17 +506,17 @@ namespace Orleans.Runtime.ReminderService
                 }
             }
 
-            if (failedRanges is not null && !StoppedCancellationTokenSource.IsCancellationRequested)
+            if (failedInitialRanges is not null)
             {
-                foreach (var range in failedRanges)
+                foreach (var failed in failedInitialRanges)
                 {
-                    RequeueOwnedRange(range);
+                    RequeueOwnedRange(failed);
                 }
+            }
 
-                if (retryAcquisitions && Status == GrainServiceStatus.Started && pendingRanges.Count > 0 && retryTask.IsCompleted)
-                {
-                    retryTask = RetryPendingRanges();
-                }
+            if (retryRanges.Count > 0 && retryTask.IsCompleted && !StoppedCancellationTokenSource.IsCancellationRequested)
+            {
+                retryTask = RetryPendingRanges();
             }
 
             if (logger.IsEnabled(LogLevel.Trace))
@@ -490,14 +530,18 @@ namespace Orleans.Runtime.ReminderService
         private async Task RetryPendingRanges()
         {
             var cancellation = StoppedCancellationTokenSource.Token;
-            for (var attempt = 1; pendingRanges.Count > 0 && !cancellation.IsCancellationRequested; attempt++)
+            for (var attempt = 1; retryRanges.Count > 0 && !cancellation.IsCancellationRequested; attempt++)
             {
                 try
                 {
                     await Task.Delay(GetRetryDelay(attempt), _timeProvider, cancellation);
-                    if (pendingRanges.Count > 0 && !cancellation.IsCancellationRequested)
+                    if (retryRanges.Count > 0 && !cancellation.IsCancellationRequested)
                     {
-                        await TrackReconciliation(() => ReconcilePendingRanges());
+                        AddPendingRanges(retryRanges);
+                        retryRanges.Clear();
+                        // Callers observe the entire reconciliation. Only reads govern the next retry.
+                        TrackReconciliation(ReconcilePendingRanges).Ignore();
+                        await rangeReadTask;
                     }
                 }
                 catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
@@ -646,6 +690,7 @@ namespace Orleans.Runtime.ReminderService
                 // Only continuously owned coverage stays ready. Reacquired ranges must load again.
                 loadedInitialRanges = RetainOwnedRanges(loadedInitialRanges);
                 pendingRanges = RetainOwnedRanges(pendingRanges);
+                retryRanges = RetainOwnedRanges(retryRanges);
                 AddPendingRanges(acquired);
                 RemoveOutOfRangeReminders(tasks);
 
@@ -830,7 +875,7 @@ namespace Orleans.Runtime.ReminderService
             }
         }
 
-        private async Task ReadAndReconcileRange(ISingleRange range, int rangeSerialNumberCopy, long cachedSequence, List<Task> stopTasks)
+        private async Task<DateTime?> ReadAndReconcileRange(ISingleRange range, int rangeSerialNumberCopy, long cachedSequence, List<Task> stopTasks)
         {
             CheckRuntimeContext();
 
@@ -848,13 +893,13 @@ namespace Orleans.Runtime.ReminderService
                 if (rangeSerialNumberCopy < RangeSerialNumber)
                 {
                     LogDebugRangeChangedWhileFromTable(RangeSerialNumber, rangeSerialNumberCopy);
-                    return;
+                    return null;
                 }
 
-                if (StoppedCancellationTokenSource.IsCancellationRequested) return;
+                if (StoppedCancellationTokenSource.IsCancellationRequested) return null;
 
                 // Providers built against older Orleans versions can still return null.
-                if (table is null) return;
+                if (table is null) return null;
 
                 // Begin with every loaded reminder in this range, then remove identities as storage returns them.
                 // Anything left afterward has been deleted from storage and must also be removed locally.
@@ -870,11 +915,19 @@ namespace Orleans.Runtime.ReminderService
                 LogDebugReadRemindersFromTable(range, table.Reminders.Count, localTableSequence, cachedSequence);
                 // Use one timestamp for the entire snapshot so every row is evaluated against the same loading window.
                 var now = _timeProvider.GetUtcNow().UtcDateTime;
+                var windowEnd = now.AddClamped(reminderOptions.ReminderLoadingWindow);
+                DateTime? firstExcludedTick = null;
                 foreach (var entry in table.Reminders)
                 {
                     var key = new ReminderIdentity(entry.GrainId, entry.ReminderName);
                     remindersNotInTable.Remove(key);
-                    ReconcileTableEntry(entry, cachedSequence, now, stopTasks);
+                    var nextTick = CalculateNextTickTime(entry, now);
+                    if (nextTick > windowEnd && (firstExcludedTick is null || nextTick < firstExcludedTick))
+                    {
+                        firstExcludedTick = nextTick;
+                    }
+
+                    ReconcileTableEntry(entry, cachedSequence, nextTick, windowEnd, stopTasks);
                 }
 
                 int remindersCountBeforeRemove = localReminders.Count;
@@ -905,6 +958,9 @@ namespace Orleans.Runtime.ReminderService
                 }
 
                 LogDebugRemovedRemindersFromLocalTable(remindersCountBeforeRemove - localReminders.Count);
+                // A long scan can outlast the loading window. Revisit the range with half a window
+                // left for delivery, without rereading it for each row crossing the window boundary.
+                return firstExcludedTick - reminderOptions.ReminderLoadingWindow / 2;
             }
             catch (Exception exc)
             {
@@ -913,11 +969,10 @@ namespace Orleans.Runtime.ReminderService
             }
         }
 
-        private void ReconcileTableEntry(ReminderEntry entry, long tableSequence, DateTime now, List<Task> stopTasks)
+        private void ReconcileTableEntry(ReminderEntry entry, long tableSequence, DateTime nextTick, DateTime windowEnd, List<Task> stopTasks)
         {
             var key = new ReminderIdentity(entry.GrainId, entry.ReminderName);
-            var nextTick = CalculateNextTickTime(entry, now);
-            var isWithinLoadingWindow = nextTick <= now.AddClamped(reminderOptions.ReminderLoadingWindow);
+            var isWithinLoadingWindow = nextTick <= windowEnd;
             if (!localReminders.TryGetValue(key, out var localReminder))
             {
                 // Distant reminders remain exclusively in storage until a later refresh brings their next tick
