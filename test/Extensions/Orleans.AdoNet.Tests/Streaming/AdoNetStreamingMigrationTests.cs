@@ -150,6 +150,46 @@ public sealed class AdoNetStreamingMigrationTests
         Assert.Equal([lockedExpired.MessageId, expired.MessageId], (await ReadDeadLettersAsync(database, QueueId)).Select(m => m.MessageId));
     }
 
+    [Fact]
+    [TestProvider("MySql")]
+    public async Task MySql_FailedEviction_RollsBackAndLeavesSessionReusable()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var (database, queries) = await CreateMigratedDatabaseAsync(upgrade: true, cancellationToken);
+        var expired = await queries.QueueStreamMessageAsync(ServiceId, ProviderId, QueueId, [1], -2);
+
+        // Keep the physical session across calls, as happens when a pool reuses it without resetting it.
+        await using var connection = new MySqlConnection(database.CurrentConnectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            CREATE TRIGGER InterruptEviction BEFORE DELETE ON OrleansStreamMessage
+            FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Interrupted eviction'
+            """;
+        await command.ExecuteNonQueryAsync(cancellationToken);
+
+        const string evict = "CALL EvictStreamMessages(@service, @provider, @queue, 10, 5, 600)";
+        command.Parameters.AddWithValue("@service", ServiceId);
+        command.Parameters.AddWithValue("@provider", ProviderId);
+        command.Parameters.AddWithValue("@queue", QueueId);
+        command.CommandText = evict;
+        var error = await Assert.ThrowsAsync<MySqlException>(() => command.ExecuteNonQueryAsync(cancellationToken));
+        Assert.Equal(1644, error.Number);
+
+        // Inspect the same session before any DDL can implicitly commit a partially copied batch.
+        command.CommandText = "SELECT COUNT(*) FROM OrleansStreamDeadLetter";
+        Assert.Equal(0L, await command.ExecuteScalarAsync(cancellationToken));
+        command.CommandText = "DROP TRIGGER InterruptEviction";
+        await command.ExecuteNonQueryAsync(cancellationToken);
+        // Dequeue can inherit the failed eviction's session before the next scheduled eviction.
+        command.CommandText = "CALL GetStreamMessages(@service, @provider, @queue, 10, 5, 600, 600, 3600, 10)";
+        Assert.Null(await command.ExecuteScalarAsync(cancellationToken));
+        command.CommandText = evict;
+        await command.ExecuteNonQueryAsync(cancellationToken);
+        Assert.Equal(expired.MessageId, Assert.Single(await ReadDeadLettersAsync(database, QueueId)).MessageId);
+        Assert.Empty(await database.Storage.ReadAsync<AdoNetStreamMessage>("SELECT * FROM OrleansStreamMessage", cancellationToken));
+    }
+
     // src/AdoNet/Orleans.Streaming.AdoNet/MySQL-Streaming.sql from 845672b8d84813859aa54245efd0eebb8f0233e2,
     // frozen before MySQL 8.4 support. The hash normalizes checkout line endings.
     private static async Task<(RelationalStorageForTesting Database, RelationalOrleansQueries Queries)> CreateMigratedDatabaseAsync(bool upgrade, CancellationToken cancellationToken)

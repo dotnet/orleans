@@ -203,6 +203,11 @@ DECLARE _VisibleOn DATETIME(6) DEFAULT DATE_ADD(_Now, INTERVAL _VisibilityTimeou
 DECLARE _NextEvictOn TIMESTAMP(6) DEFAULT DATE_ADD(_Now, INTERVAL _EvictionInterval SECOND);
 DECLARE _EvictOn DATETIME(6);
 DECLARE _Count INT;
+DECLARE EXIT HANDLER FOR SQLEXCEPTION
+BEGIN
+    ROLLBACK;
+    RESIGNAL;
+END;
 
 -- get the next eviction schedule
 SET _EvictOn =
@@ -270,6 +275,10 @@ IF _EvictOn <= _Now THEN
 END IF;
 
 START TRANSACTION;
+
+-- Temporary tables survive rollback. Each batch starts clean even on a pooled session
+-- returned by an interrupted call which never reached its final DROP.
+DROP TEMPORARY TABLE IF EXISTS _Batch;
 
 /* elect the batch of messages to dequeue and lock them in order */
 CREATE TEMPORARY TABLE _Batch
@@ -375,11 +384,16 @@ DECLARE _Delimiter2 NVARCHAR(1) DEFAULT ':';
 DECLARE _Value LONGTEXT;
 DECLARE _MessageId BIGINT;
 DECLARE _Dequeued INT;
+DECLARE EXIT HANDLER FOR SQLEXCEPTION
+BEGIN
+    ROLLBACK;
+    RESIGNAL;
+END;
 
 SET _Items = CONCAT(_Items, _Delimiter1);
 
 /* parse the message identifiers to be deleted */
-DROP TEMPORARY TABLE IF EXISTS _ItemsTable;
+DROP TEMPORARY TABLE IF EXISTS _ItemsTable, _Batch;
 CREATE TEMPORARY TABLE _ItemsTable
 (
     ServiceId NVARCHAR(150) NOT NULL,
@@ -518,6 +532,11 @@ BEGIN
 
 DECLARE _Now DATETIME(6) DEFAULT UTC_TIMESTAMP(6);
 DECLARE _RemoveOn DATETIME(6) DEFAULT DATE_ADD(_Now, INTERVAL _RemovalTimeout SECOND);
+DECLARE EXIT HANDLER FOR SQLEXCEPTION
+BEGIN
+    ROLLBACK;
+    RESIGNAL;
+END;
 
 /* if the message can still be dequeued then attempt to mark it visible again */
 UPDATE OrleansStreamMessage
@@ -536,6 +555,7 @@ IF ROW_COUNT() = 0 THEN
     START TRANSACTION;
 
     /* otherwise attempt to move the message to dead letters */
+    DROP TEMPORARY TABLE IF EXISTS Deleted;
     CREATE TEMPORARY TABLE Deleted AS
     SELECT
         *
@@ -585,6 +605,8 @@ IF ROW_COUNT() = 0 THEN
     FROM
         Deleted;
 
+    DROP TEMPORARY TABLE Deleted;
+
     COMMIT;
 
 END IF;
@@ -622,10 +644,16 @@ BEGIN
 
 DECLARE _Now DATETIME(6) DEFAULT UTC_TIMESTAMP();
 DECLARE _RemoveOn DATETIME(6) DEFAULT DATE_ADD(_Now, INTERVAL _RemovalTimeout SECOND);
+DECLARE EXIT HANDLER FOR SQLEXCEPTION
+BEGIN
+    ROLLBACK;
+    RESIGNAL;
+END;
 
 START TRANSACTION;
 
 /* elect the batch of messages to move and lock them in order */
+DROP TEMPORARY TABLE IF EXISTS _Batch;
 CREATE TEMPORARY TABLE _Batch
 (
     ServiceId NVARCHAR(150) NOT NULL,
@@ -742,10 +770,16 @@ CREATE PROCEDURE EvictStreamDeadLetters
 BEGIN
 
 DECLARE _Now DATETIME(6) DEFAULT UTC_TIMESTAMP();
+DECLARE EXIT HANDLER FOR SQLEXCEPTION
+BEGIN
+    ROLLBACK;
+    RESIGNAL;
+END;
 
 START TRANSACTION;
 
 /* elect the batch of messages to remove */
+DROP TEMPORARY TABLE IF EXISTS _Batch;
 CREATE TEMPORARY TABLE _Batch
 (
     ServiceId NVARCHAR(150) NOT NULL,
