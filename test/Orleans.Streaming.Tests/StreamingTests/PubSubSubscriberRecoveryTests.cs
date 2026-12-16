@@ -23,6 +23,9 @@ public class PubSubSubscriberRecoveryTests
         const string provider = "Memory";
         var attempts = 0;
         var handshakes = 0;
+        var firstResumeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failFirstResume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failSecondResume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         string? recoveredFilter = null;
         var builder = new InProcessTestClusterBuilder(1);
         builder.ConfigureSilo((_, silo) => silo
@@ -49,7 +52,17 @@ public class PubSubSubscriberRecoveryTests
                         throw new ApplicationException("Producer notification failed");
                     }
 
-                    if (attempt is 2 or 4)
+                    if (attempt == 2)
+                    {
+                        firstResumeStarted.SetResult();
+                        await failFirstResume.Task;
+                    }
+                    else if (attempt == 3)
+                    {
+                        await failSecondResume.Task;
+                    }
+
+                    if (attempt is 2 or 3 or 5)
                     {
                         throw (OrleansMessageRejectionException)RuntimeHelpers.GetUninitializedObject(typeof(OrleansMessageRejectionException));
                     }
@@ -89,8 +102,17 @@ public class PubSubSubscriberRecoveryTests
         var rendezvous = cluster.Client.GetGrain<IPubSubRendezvousGrain>(id.ToString());
         var stored = Assert.Single(await rendezvous.GetAllSubscriptions(id, cancellationToken: timeout.Token), s => s.SubscriptionId != initial.HandleId);
         var handle = Assert.Single(await stream.GetAllSubscriptionHandles(), h => h.HandleId != initial.HandleId);
+        var otherHandle = Assert.Single(await stream.GetAllSubscriptionHandles(), h => h.HandleId != initial.HandleId);
         Assert.Equal(1, attempts);
-        await Assert.ThrowsAsync<OrleansMessageRejectionException>(() => handle.ResumeAsync(observer));
+        var first = handle.ResumeAsync(observer);
+        await firstResumeStarted.Task.WaitAsync(timeout.Token);
+        var second = otherHandle.ResumeAsync(observer);
+        failFirstResume.SetResult();
+        await Assert.ThrowsAsync<OrleansMessageRejectionException>(() => first);
+        failSecondResume.SetResult();
+        await Assert.ThrowsAsync<OrleansMessageRejectionException>(() => second);
+        var consumer = Assert.IsType<StreamConsumer<int>>(Assert.IsType<StreamImpl<int>>(stream).GetConsumerInterface());
+        Assert.Equal(1, await consumer.DiagGetConsumerObserversCount());
         Assert.Equal(1, await rendezvous.ProducerCount(id, timeout.Token));
 
         var received = Channel.CreateUnbounded<int>();
@@ -110,13 +132,13 @@ public class PubSubSubscriberRecoveryTests
         await cluster.Client.GetGrain<IManagementGrain>(0).DeactivateGrain(rendezvous.GetGrainId(), timeout.Token);
         var recovered = Assert.Single(await stream.GetAllSubscriptionHandles());
         var stale = Assert.Single(await stream.GetAllSubscriptionHandles());
-        Assert.Equal(3, attempts);
+        Assert.Equal(4, attempts);
         await Assert.ThrowsAsync<OrleansMessageRejectionException>(() => recovered.ResumeAsync(observer));
         await stream.OnNextAsync(43);
         Assert.Equal(43, await received.Reader.ReadAsync(timeout.Token));
 
         var replacement = await recovered.ResumeAsync(Receive);
-        Assert.Equal(5, attempts);
+        Assert.Equal(6, attempts);
         await stream.OnNextAsync(44);
         Assert.Equal(44, await received.Reader.ReadAsync(timeout.Token));
         Assert.Equal(2, handshakes);
