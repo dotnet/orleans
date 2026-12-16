@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -506,51 +505,52 @@ namespace Orleans.Streams
                 throw;
             }
 
-            int numProducers = State.Producers.Count;
-            if (numProducers <= 0)
+            await NotifyProducersOfSubscription(pubSubState, CancellationToken.None);
+        }
+
+        private async Task NotifyProducersOfSubscription(PubSubSubscriptionState subscription, CancellationToken cancellationToken)
+        {
+            var numProducers = State.Producers.Count;
+            if (numProducers == 0)
+            {
+                subscription.ProducersNotified = true;
                 return;
+            }
 
-            LogDebugNotifyProducersOfNewConsumer(numProducers, streamConsumer, new(State.Producers));
+            LogDebugNotifyProducersOfNewConsumer(numProducers, subscription.Consumer, new(State.Producers));
 
-            // Notify producers about a new streamConsumer.
-            var tasks = new List<Task>();
+            var tasks = new List<Task>(numProducers);
             var producers = State.Producers.ToList();
-            int initialProducerCount = producers.Count;
             try
             {
-                foreach (PubSubPublisherState producerState in producers)
+                foreach (var producer in producers)
                 {
-                    tasks.Add(ExecuteProducerTask(producerState, p => p.AddSubscriber(subscriptionId, streamId, streamConsumer, filterData, CancellationToken.None)));
+                    tasks.Add(ExecuteProducerTask(producer, p => p.AddSubscriber(
+                        subscription.SubscriptionId, subscription.Stream, subscription.Consumer, subscription.FilterData, cancellationToken)));
                 }
 
-                Exception? exception = null;
                 try
                 {
                     await Task.WhenAll(tasks);
                 }
-                catch (Exception exc)
+                finally
                 {
-                    exception = exc;
+                    // Persist defunct producer removal even when a different producer failed.
+                    if (State.Producers.Count != numProducers)
+                    {
+                        await ((IStorage)_storage).WriteStateAsync(CancellationToken.None);
+                        RecordRemovedProducers(producers);
+                    }
                 }
 
-                // if the number of producers has been changed, resave state.
-                if (State.Producers.Count != initialProducerCount)
-                {
-                    await ((IStorage)_storage).WriteStateAsync(CancellationToken.None);
-                    RecordRemovedProducers(producers);
-                }
-
-                if (exception is not null)
-                {
-                    ExceptionDispatchInfo.Capture(exception).Throw();
-                }
+                subscription.ProducersNotified = true;
             }
             catch (Exception exc)
             {
                 LogErrorRegisterConsumerFailed(
-                    streamId,
-                    subscriptionId,
-                    streamConsumer,
+                    subscription.Stream,
+                    subscription.SubscriptionId,
+                    subscription.Consumer,
                     exc);
 
                 // Corrupted state, deactivate grain.
@@ -713,30 +713,28 @@ namespace Orleans.Streams
             }
         }
 
-        public Task<List<StreamSubscription>> GetAllSubscriptions(QualifiedStreamId streamId, GrainId streamConsumer, CancellationToken cancellationToken)
+        public async Task<List<StreamSubscription>> GetAllSubscriptions(QualifiedStreamId streamId, GrainId streamConsumer, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (streamConsumer != default)
+            var subscriptions = new List<StreamSubscription>();
+            foreach (var consumer in State.Consumers)
             {
-                List<StreamSubscription> subscriptions =
-                    State.Consumers.Where(c => !c.IsFaulted && c.Consumer.Equals(streamConsumer))
-                        .Select(
-                            c =>
-                                new StreamSubscription(c.SubscriptionId.Guid, streamId.ProviderName, streamId,
-                                    streamConsumer)).ToList();
-                return Task.FromResult(subscriptions);
-            }
-            else
-            {
-                List<StreamSubscription> subscriptions =
-                    State.Consumers.Where(c => !c.IsFaulted)
-                        .Select(
-                            c =>
-                                new StreamSubscription(c.SubscriptionId.Guid, streamId.ProviderName, streamId,
-                                    c.Consumer)).ToList();
-                return Task.FromResult(subscriptions);
+                if (consumer.IsFaulted || (streamConsumer != default && consumer.Consumer != streamConsumer))
+                {
+                    continue;
+                }
+
+                // Registration persists before notifying producers. A consumer recovering its handles
+                // can therefore find a subscription which a live producer never received.
+                if (streamConsumer != default && !consumer.ProducersNotified)
+                {
+                    await NotifyProducersOfSubscription(consumer, cancellationToken);
+                }
+
+                subscriptions.Add(new(consumer.SubscriptionId.Guid, streamId.ProviderName, streamId, consumer.Consumer));
             }
 
+            return subscriptions;
         }
 
         public async Task FaultSubscription(GuidId subscriptionId, CancellationToken cancellationToken)

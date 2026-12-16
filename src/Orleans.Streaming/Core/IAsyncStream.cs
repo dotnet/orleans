@@ -20,7 +20,11 @@ namespace Orleans.Streams
         /// <summary>
         /// Retrieves a list of all active subscriptions created by the caller for this stream.
         /// </summary>
-        /// <returns></returns>
+        /// <remarks>
+        /// For explicit subscriptions, the rendezvous confirms outstanding producer notifications
+        /// before returning the handles. If notification fails, retry the lookup to recover the same subscriptions.
+        /// </remarks>
+        /// <returns>The caller's active subscription handles.</returns>
         Task<IList<StreamSubscriptionHandle<T>>> GetAllSubscriptionHandles();
     }
 

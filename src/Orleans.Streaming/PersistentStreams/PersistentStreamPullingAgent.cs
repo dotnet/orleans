@@ -331,6 +331,16 @@ namespace Orleans.Streams
         {
             cancellationToken.ThrowIfCancellationRequested();
             LogDebugAddSubscriber(streamId, streamConsumer);
+
+            // The rendezvous can replay an acknowledged registration after reloading its state.
+            // Preserve the cursor and delivery progress of an already attached subscriber.
+            if (pubSubCache.TryGetValue(streamId, out var stream)
+                && stream.TryGetConsumer(subscriptionId, out var consumer)
+                && consumer.IsRegistered && !consumer.HasUnresolvedHandshake)
+            {
+                return Task.CompletedTask;
+            }
+
             // cannot await here because explicit consumers trigger this call, so it could cause a deadlock.
             AddSubscriber_Impl(subscriptionId, streamId, streamConsumer, filterData, null)
                 .LogException(logger, ErrorCode.PersistentStreamPullingAgent_26,
