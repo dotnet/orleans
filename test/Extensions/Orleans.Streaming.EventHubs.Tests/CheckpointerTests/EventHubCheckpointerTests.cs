@@ -730,11 +730,9 @@ public class EventHubCheckpointerTests
         await previous.Shutdown(TimeSpan.FromSeconds(5));
         var progress = await LegacyTokenRecoveryFixture.DeliverAndGetHandshakeProgress(batch, serializer, receiver);
         Assert.Equal(sourcePartition == LocalPartition, progress is not null);
-        if (progress is not null)
-        {
-            UpdateDeliveryProgress(receiver, progress);
-        }
 
+        // Exercise the receiver's partition check even when the agent withheld the foreign token.
+        UpdateDeliveryProgress(receiver, progress ?? batch.SequenceToken);
         await receiver.Shutdown(TimeSpan.FromSeconds(5));
 
         string? restartOffset = null;
