@@ -954,6 +954,23 @@ public class IncrementalCachingTests
     }
 
     [Fact]
+    public async Task GenerateFieldIdsOption_PreservesEnumCodec()
+    {
+        var compilation = await CreateCompilation("[Orleans.GenerateSerializer] public enum Status { Ready }");
+        var (baseline, configured) = await RunTwice(
+            compilation,
+            compilation,
+            secondGlobalOptions: new Dictionary<string, string>
+            {
+                ["build_property.orleans_generatefieldids"] = "PublicProperties",
+            });
+
+        Assert.Empty(baseline.Diagnostics);
+        Assert.Empty(configured.Diagnostics);
+        AssertSourcesUnchanged(baseline, configured, static hint => hint.Contains(".orleans.ser.", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task CompatibilityInvokersOption_ChangesProxyOutputsWithoutChangingSerializerOutputs()
     {
         const string code = """

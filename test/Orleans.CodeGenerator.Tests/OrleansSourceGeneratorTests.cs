@@ -1870,6 +1870,66 @@ public class DemoClass
     }
 
     [Fact]
+    public async Task GenerateFieldIdsAttribute_EmitsEnumCodec()
+    {
+        var compilation = await CreateCompilation("""
+            [Orleans.GenerateSerializer(GenerateFieldIds = Orleans.GenerateFieldIds.PublicProperties)]
+            public enum Status { Ready }
+            """);
+
+        var result = RunSourceGenerator(compilation);
+
+        Assert.Empty(result.Diagnostics);
+        Assert.Equal(["Codec_Status"], GetGeneratedClassNames(result, ".orleans.ser.", "Codec_"));
+    }
+
+    [Fact]
+    public async Task GlobalGenerateFieldIdsOption_EmitsLocalAndReferencedEnumCodecsAlongsideClassProperties()
+    {
+        var library = await CreateCompilation("""
+            namespace External;
+            [Orleans.GenerateSerializer]
+            public enum ReferencedEnum : byte { Ready = 1 }
+            """, "LibraryProject");
+        using var stream = new MemoryStream();
+        var emitResult = library.Emit(stream, cancellationToken: TestContext.Current.CancellationToken);
+        Assert.True(emitResult.Success, string.Join(Environment.NewLine, emitResult.Diagnostics));
+
+        var compilation = await TestCompilationHelper.CreateCompilation("""
+            using Orleans;
+            [assembly: GenerateCodeForDeclaringAssembly(typeof(External.ReferencedEnum))]
+
+            [GenerateSerializer] public enum LocalEnum : short { One = 1 }
+            public class Outer<T> where T : class, new()
+            {
+                [GenerateSerializer] public enum NestedEnum : long { One = 1 }
+            }
+
+            [GenerateSerializer]
+            public sealed class Holder
+            {
+                public LocalEnum Local { get; set; }
+                public External.ReferencedEnum ExternalValue { get; set; }
+            }
+            """, "ConsumerProject", MetadataReference.CreateFromImage(stream.ToArray()));
+
+        var result = RunSourceGenerator(compilation, new Dictionary<string, string>
+        {
+            ["build_property.orleans_generatefieldids"] = "PublicProperties",
+        });
+
+        Assert.Empty(result.Diagnostics);
+        Assert.Equal(
+            ["Codec_Holder", "Codec_LocalEnum", "Codec_NestedEnum", "Codec_ReferencedEnum"],
+            GetGeneratedClassNames(result, ".orleans.ser.", "Codec_"));
+        var source = ConcatenateGeneratedSources(result);
+        Assert.Contains("instance.Local =", source, StringComparison.Ordinal);
+        Assert.Contains("instance.ExternalValue =", source, StringComparison.Ordinal);
+        var output = compilation.AddSyntaxTrees(result.GeneratedSources.Select(static source => source.SyntaxTree));
+        Assert.Empty(output.GetDiagnostics(TestContext.Current.CancellationToken).Where(static d => d.Severity == DiagnosticSeverity.Error));
+    }
+
+    [Fact]
     public async Task CompatibilityInvokersOption_GeneratesAdditionalInheritedInvokables()
     {
         var code = """
