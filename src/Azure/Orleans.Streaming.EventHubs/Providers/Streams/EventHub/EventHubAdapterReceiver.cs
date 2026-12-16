@@ -231,7 +231,7 @@ namespace Orleans.Streaming.EventHubs
             List<StreamPosition> messageStreamPositions = this.cache!.Add(messages, dequeueTimeUtc);
             foreach (var streamPosition in messageStreamPositions)
             {
-                batches.Add(new StreamActivityNotificationBatch(streamPosition));
+                batches.Add(new StreamActivityNotificationBatch(streamPosition, settings.Partition));
             }
             return batches;
         }
@@ -299,7 +299,7 @@ namespace Orleans.Streaming.EventHubs
             // Locally delivered custom tokens can lack a partition. The pulling agent verifies
             // consumer acknowledgments before combining them with local progress.
             if (earliestSubscriptionToken is IEventHubPartitionLocation location
-                && !IStreamPartition.AreDifferent(this, earliestSubscriptionToken)
+                && !IStreamPartition.AreDifferent(settings.Partition, earliestSubscriptionToken)
                 && long.TryParse(location.EventHubOffset, NumberStyles.Integer, CultureInfo.InvariantCulture, out _))
             {
                 this.checkpointer?.Update(location.EventHubOffset, utcNow, CancellationToken.None);
@@ -423,17 +423,21 @@ namespace Orleans.Streaming.EventHubs
         }
 
         [GenerateSerializer]
-        internal class StreamActivityNotificationBatch : IBatchContainer
+        internal class StreamActivityNotificationBatch : IBatchContainer, IStreamPartition
         {
             [Id(0)]
             public StreamPosition Position { get; }
 
+            [Id(1)]
+            public string PartitionId { get; }
+
             public StreamId StreamId => this.Position.StreamId;
             public StreamSequenceToken SequenceToken => this.Position.SequenceToken;
 
-            public StreamActivityNotificationBatch(StreamPosition position)
+            public StreamActivityNotificationBatch(StreamPosition position, string partitionId)
             {
                 this.Position = position;
+                PartitionId = partitionId;
             }
 
             public IEnumerable<Tuple<T, StreamSequenceToken>> GetEvents<T>() { throw new NotSupportedException(); }

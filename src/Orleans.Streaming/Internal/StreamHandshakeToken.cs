@@ -35,7 +35,7 @@ namespace Orleans.Streams
         // A legacy peer can echo the position without the partition. This compatibility
         // rule is deliberately separate from equality, which must be transitive.
         public bool Matches(StreamHandshakeToken? other)
-            => HasSamePosition(other) && !IStreamPartition.AreDifferent(Token, other?.Token);
+            => HasSamePosition(other) && !IStreamPartition.AreDifferent(PartitionId, other?.Token);
 
         private bool HasSamePosition(StreamHandshakeToken? other)
         {

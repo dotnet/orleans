@@ -10,15 +10,13 @@ namespace Orleans.Streams
 
         // An owner with a known partition requires positive evidence before it can
         // count an acknowledgment or suppress a delivery as a duplicate.
-        static bool OwnsPosition(object? owner, StreamSequenceToken? token)
-            => owner is not IStreamPartition { PartitionId: { } id }
-                || token is IStreamPartition partition && id == partition.PartitionId;
+        static bool OwnsPosition(string? ownerId, StreamSequenceToken? token)
+            => ownerId is null || token is IStreamPartition partition && ownerId == partition.PartitionId;
 
         // Legacy positioning and handshake echoes remain compatible unless both
         // partitions are known and different.
-        static bool AreDifferent(object? left, StreamSequenceToken? right)
-            => left is IStreamPartition { PartitionId: { } leftId }
-                && right is IStreamPartition { PartitionId: { } rightId }
+        static bool AreDifferent(string? leftId, StreamSequenceToken? right)
+            => leftId is not null && right is IStreamPartition { PartitionId: { } rightId }
                 && leftId != rightId;
     }
 

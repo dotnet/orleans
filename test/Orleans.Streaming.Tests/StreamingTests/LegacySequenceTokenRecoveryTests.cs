@@ -207,7 +207,7 @@ public static class LegacyTokenRecoveryFixture
         Assert.Null(await handle.DeliverBatch(batch, handshakeToken: null));
         var handshake = serializer.Deserialize<StreamHandshakeToken>(serializer.SerializeToArray(handle.GetSequenceToken()));
         Assert.IsType<DeliveryToken>(handshake);
-        return PersistentStreamPullingAgent.GetInitialDeliveryProgress(Assert.IsAssignableFrom<IStreamPartition>(receivingCache), handshake);
+        return PersistentStreamPullingAgent.GetInitialDeliveryProgress(Assert.IsAssignableFrom<IStreamPartition>(receivingCache).PartitionId, handshake);
     }
 
     public static StreamSequenceToken LoadLegacyToken(bool v2)

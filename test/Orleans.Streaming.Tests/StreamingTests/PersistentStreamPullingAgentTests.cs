@@ -532,6 +532,14 @@ namespace UnitTests.StreamingTests
             public string PartitionId => "B";
         }
 
+        private sealed class PartitionNotification(StreamId streamId, StreamSequenceToken token) : PartitionOwner, IBatchContainer
+        {
+            public StreamId StreamId => streamId;
+            public StreamSequenceToken SequenceToken => token;
+            public bool ImportRequestContext() => false;
+            public IEnumerable<Tuple<T, StreamSequenceToken>> GetEvents<T>() => throw new NotSupportedException();
+        }
+
         private sealed class PartitionToken(string? partition, long sequence) : EventSequenceTokenV2(sequence), IStreamPartition
         {
             public string? PartitionId => partition;
@@ -571,11 +579,17 @@ namespace UnitTests.StreamingTests
         {
             public string PartitionId => "B";
             public bool Evicted { get; set; }
+            public bool EarliestMiss { get; set; }
 
             QueueCacheCursorResult<IQueueCacheCursor> IQueueCache.TryGetCacheCursor(StreamId streamId, StreamSequenceToken? token)
                 => Evicted
                     ? QueueCacheCursorResult<IQueueCacheCursor>.FromCacheMiss(new("requested", "low", "high"))
                     : QueueCacheCursorResult<IQueueCacheCursor>.FromCursor(GetCacheCursor(streamId, token));
+
+            QueueCacheCursorResult<IQueueCacheCursor> IQueueCache.TryGetCacheCursorAtPosition(StreamId streamId, StreamSubscriptionStartPosition startPosition)
+                => EarliestMiss
+                    ? QueueCacheCursorResult<IQueueCacheCursor>.FromCacheMiss(new("earliest", "low", "high"))
+                    : QueueCacheCursorResult<IQueueCacheCursor>.NotSupported;
         }
 
         private sealed class RecordingQueueCache : IQueueCache
@@ -3938,6 +3952,42 @@ namespace UnitTests.StreamingTests
         [TestSuite("BVT")]
         [TestProvider("None")]
         [TestArea("Streaming")]
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task DecoratedReceiverAndCache_UsePartitionFromLocalNotification(bool qualified)
+        {
+            var stream = new QualifiedStreamId("provider", StreamId.Create("namespace", Guid.NewGuid()));
+            var cache = new RecordingSimpleQueueCache();
+            var receiver = Substitute.For<IQueueAdapterReceiver>();
+            var first = qualified ? new PartitionToken(null, 100) : new EventSequenceTokenV2(100);
+            var (accessor, _, data) = await CreateInitializedAgentWithStream(stream, first, cache, new(), receiver: receiver);
+            receiver.GetQueueMessagesAsync(Arg.Any<int>(), Arg.Any<CancellationToken>())
+                .Returns(Task.FromResult<IList<IBatchContainer>>([new PartitionNotification(stream.StreamId, first)]));
+            await accessor.ReadFromQueue(QueueId.GetQueueId("queue", 0u, 0u), receiver, 1);
+            var foreign = qualified ? new PartitionToken("A", 1000) : new EventSequenceTokenV2(100);
+            var consumer = new RecordingConsumer(StreamHandshakeToken.CreateDeliveyToken(foreign));
+            var moved = data.AddConsumer(GuidId.GetGuidId(Guid.NewGuid()), stream, consumer, null, DateTime.UtcNow);
+            moved.PendingStartToken = first;
+            try
+            {
+                await accessor.AddSubscriber(moved);
+                Assert.Null(moved.LastProcessedToken);
+                if (qualified)
+                {
+                    Assert.Same(first, Assert.Single(consumer.DeliveredTokens));
+                }
+            }
+            finally
+            {
+                consumer.ReleaseDelivery();
+                await accessor.Shutdown();
+            }
+        }
+
+        [TestSuite("BVT")]
+        [TestProvider("None")]
+        [TestArea("Streaming")]
         [Fact]
         public async Task ExplicitForeignStart_CacheMissPreservesRegistrationFallback()
         {
@@ -4007,11 +4057,13 @@ namespace UnitTests.StreamingTests
         [TestProvider("None")]
         [TestArea("Streaming")]
         [Theory]
-        [InlineData(false, false)]
-        [InlineData(true, false)]
-        [InlineData(false, true)]
-        [InlineData(true, true)]
-        public async Task ExpiredBoundaryWithoutEarliest_ReportsFailureAndStopsDelivery(bool implicitSubscription, bool renegotiate)
+        [InlineData(false, false, false)]
+        [InlineData(true, false, false)]
+        [InlineData(false, true, false)]
+        [InlineData(true, true, false)]
+        [InlineData(false, false, true)]
+        [InlineData(true, true, true)]
+        public async Task ExpiredBoundaryWithoutEarliest_ReportsFailureAndStopsDelivery(bool implicitSubscription, bool renegotiate, bool earliestMiss)
         {
             var stream = new QualifiedStreamId("provider", StreamId.Create("namespace", Guid.NewGuid()));
             var first = new PartitionToken("B", 100);
@@ -4027,6 +4079,7 @@ namespace UnitTests.StreamingTests
             moved.IsRegistered = true;
             Assert.True(await accessor.DoHandshakeWithConsumer(moved, first));
             cache.Evicted = true;
+            cache.EarliestMiss = earliestMiss;
             if (renegotiate)
             {
                 consumer.OnDelivery = _ => Task.FromResult(foreign);
@@ -4041,7 +4094,7 @@ namespace UnitTests.StreamingTests
             await accessor.RunConsumerCursor(moved);
             await accessor.Shutdown();
 
-            Assert.IsType<NotSupportedException>(consumer.Errors[0]);
+            Assert.IsType(earliestMiss ? typeof(QueueCacheMissException) : typeof(NotSupportedException), consumer.Errors[0]);
             Assert.Equal(renegotiate ? 1 : 0, consumer.DeliveredTokens.Count);
             Assert.Null(moved.LastProcessedToken);
             Assert.Null(moved.Cursor);

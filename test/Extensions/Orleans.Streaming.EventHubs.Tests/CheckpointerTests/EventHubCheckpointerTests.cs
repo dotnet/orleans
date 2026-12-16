@@ -139,10 +139,11 @@ public class EventHubCheckpointerTests
     private sealed class TestEventHubReceiver : IEventHubReceiver
     {
         public int CloseCount { get; private set; }
+        public IEnumerable<EventData> Messages { get; init; } = [];
 
         public Task<IEnumerable<EventData>> ReceiveAsync(int maxCount, TimeSpan waitTime)
         {
-            return Task.FromResult<IEnumerable<EventData>>([]);
+            return Task.FromResult(Messages);
         }
 
         public Task CloseAsync()
@@ -714,15 +715,18 @@ public class EventHubCheckpointerTests
             new OrleansInstruments(services.GetRequiredService<System.Diagnostics.Metrics.IMeterFactory>()));
         var checkpointer = new TestCheckpointer();
         var source = factory.CreateCache(sourcePartition, NoOpCheckpointer.Instance, NullLoggerFactory.Instance);
-        var previous = await CreateReceiver(new TestCheckpointer(), source, partition: sourcePartition);
+        var previous = await CreateReceiver(
+            new TestCheckpointer(), source, new TestEventHubReceiver { Messages = [Message(2, sourceOffset)] }, partition: sourcePartition);
         var local = factory.CreateCache(LocalPartition, checkpointer, NullLoggerFactory.Instance);
         var receiver = await CreateReceiver(checkpointer, local);
         var positions = local.Add([Message(1, "100"), Message(2, "200"), Message(3, "300")], DateTime.UtcNow);
-        var prior = Assert.Single(source.Add([Message(2, sourceOffset)], DateTime.UtcNow));
+        var prior = Assert.IsType<EventHubAdapterReceiver.StreamActivityNotificationBatch>(
+            Assert.Single(await previous.GetQueueMessagesAsync(1, TestContext.Current.CancellationToken)));
+        Assert.Equal(sourcePartition, prior.PartitionId);
 
         var localEvent = Assert.Single(ReadBatch(receiver, positions[0]).GetEvents<int>());
         UpdateDeliveryProgress(receiver, localEvent.Item2);
-        var batch = ReadBatch(previous, prior);
+        var batch = ReadBatch(previous, prior.Position);
         await previous.Shutdown(TimeSpan.FromSeconds(5));
         var progress = await LegacyTokenRecoveryFixture.DeliverAndGetHandshakeProgress(batch, serializer, receiver);
         Assert.Equal(sourcePartition == LocalPartition, progress is not null);

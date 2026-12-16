@@ -217,7 +217,7 @@ namespace Orleans.Streams
         // A known partition can only suppress a duplicate from that same partition.
         // Legacy acknowledgments retain their sequence-based duplicate check.
         private static bool IsDuplicate(StreamSequenceToken delivered, StreamSequenceToken incoming)
-            => IStreamPartition.OwnsPosition(delivered, incoming)
+            => IStreamPartition.OwnsPosition((delivered as IStreamPartition)?.PartitionId, incoming)
                 && EventSequenceTokenCompatibility.AreEqual(delivered, incoming);
 
         public async Task<StreamHandshakeToken?> DeliverItem(object item, StreamSequenceToken currentToken, StreamHandshakeToken? handshakeToken)
