@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -175,33 +176,38 @@ namespace Orleans.Streams
 
             LogDebugResumeRendezvous(pubSub, myGrainReference, token);
 
-            using var recovery = oldHandleImpl.RequiresRecovery ? await myExtension!.BeginRecovery(oldHandleImpl.SubscriptionId) : null;
-            if (recovery is not null)
+            // Detached handles, including handles from earlier versions, carry no proof of producer notification.
+            if (!oldHandleImpl.HasObserver && !SubscriptionMarker.IsImplicitSubscription(oldHandleImpl.HandleId))
             {
+                if (pubSub is not IExplicitSubscriptionRecovery explicitPubSub)
+                {
+                    throw new NotSupportedException($"Stream provider '{streamProviderName}' does not support explicit subscription recovery.");
+                }
+
+                using var recovery = await myExtension!.BeginRecovery(oldHandleImpl.SubscriptionId);
                 CheckHandleValidity(handle);
+                await explicitPubSub.ResumeConsumer(
+                    oldHandleImpl.SubscriptionId, stream.InternalStreamId, myGrainReference!.GetGrainId(), hasResumeToken: token is not null);
+                CheckHandleValidity(handle);
+                return InstallObserver();
             }
 
-            var newHandle = myExtension!.SetObserver(
-                oldHandleImpl.SubscriptionId,
-                stream,
-                observer,
-                batchObserver,
-                token,
-                startPosition: null,
-                oldHandleImpl.FilterData,
-                handshakeState: token is null ? oldHandleImpl.SharedHandshake : null,
-                recovery);
+            return InstallObserver();
 
-            // A missing producer can request the sequence token as soon as it receives AddSubscriber.
-            if (recovery is not null)
+            StreamSubscriptionHandle<T> InstallObserver()
             {
-                var rendezvous = providerRuntime.GrainFactory.GetGrain<IPubSubSubscriptionRecovery>(stream.InternalStreamId.ToString());
-                await rendezvous.ResumeConsumer(oldHandleImpl.SubscriptionId, myGrainReference!.GetGrainId(), hasResumeToken: token is not null);
-                recovery.Commit();
+                var newHandle = myExtension!.SetObserver(
+                    oldHandleImpl.SubscriptionId,
+                    stream,
+                    observer,
+                    batchObserver,
+                    token,
+                    startPosition: null,
+                    oldHandleImpl.FilterData,
+                    handshakeState: token is null ? oldHandleImpl.SharedHandshake : null);
+                oldHandleImpl.Invalidate();
+                return newHandle;
             }
-
-            oldHandleImpl.Invalidate();
-            return newHandle;
         }
 
         public async Task UnsubscribeAsync(StreamSubscriptionHandle<T> handle)
@@ -231,9 +237,8 @@ namespace Orleans.Streams
             await BindExtensionLazy();
 
             List<StreamSubscription> subscriptions = await pubSub.GetAllSubscriptions(stream.InternalStreamId, myGrainReference!.GetGrainId());
-            return subscriptions.ConvertAll<StreamSubscriptionHandle<T>>(sub => new StreamSubscriptionHandleImpl<T>(
-                GuidId.GetGuidId(sub.SubscriptionId), stream)
-            { RequiresRecovery = sub.RequiresRecovery });
+            return subscriptions.Select(sub => new StreamSubscriptionHandleImpl<T>(GuidId.GetGuidId(sub.SubscriptionId), stream))
+                                  .ToList<StreamSubscriptionHandle<T>>();
         }
 
         public async Task Cleanup()

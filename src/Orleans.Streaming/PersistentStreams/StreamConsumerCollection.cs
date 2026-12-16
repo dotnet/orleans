@@ -23,6 +23,9 @@ namespace Orleans.Streams
         [NonSerialized]
         public Task? RegistrationTask;
 
+        [NonSerialized]
+        public Dictionary<GuidId, PubSubSubscriptionState?>? PendingRecoveries;
+
         public StreamConsumerCollection(DateTime now)
         {
             queueData = new Dictionary<GuidId, StreamConsumerData>();

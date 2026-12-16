@@ -737,23 +737,27 @@ namespace Orleans.Streams
         public Task<List<StreamSubscription>> GetAllSubscriptions(QualifiedStreamId streamId, GrainId streamConsumer, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var subscriptions = new List<StreamSubscription>();
-            foreach (var consumer in State.Consumers)
+            if (streamConsumer != default)
             {
-                if (consumer.IsFaulted || (streamConsumer != default && consumer.Consumer != streamConsumer))
-                {
-                    continue;
-                }
-
-                // Registration persists before producer notification. Defer any outstanding notification
-                // until the consumer has installed its observer and requested sequence token.
-                subscriptions.Add(new(consumer.SubscriptionId.Guid, streamId.ProviderName, streamId, consumer.Consumer)
-                {
-                    RequiresRecovery = streamConsumer != default && !consumer.ProducersNotified
-                });
+                List<StreamSubscription> subscriptions =
+                    State.Consumers.Where(c => !c.IsFaulted && c.Consumer.Equals(streamConsumer))
+                        .Select(
+                            c =>
+                                new StreamSubscription(c.SubscriptionId.Guid, streamId.ProviderName, streamId,
+                                    streamConsumer)).ToList();
+                return Task.FromResult(subscriptions);
+            }
+            else
+            {
+                List<StreamSubscription> subscriptions =
+                    State.Consumers.Where(c => !c.IsFaulted)
+                        .Select(
+                            c =>
+                                new StreamSubscription(c.SubscriptionId.Guid, streamId.ProviderName, streamId,
+                                    c.Consumer)).ToList();
+                return Task.FromResult(subscriptions);
             }
 
-            return Task.FromResult(subscriptions);
         }
 
         public async Task FaultSubscription(GuidId subscriptionId, CancellationToken cancellationToken)

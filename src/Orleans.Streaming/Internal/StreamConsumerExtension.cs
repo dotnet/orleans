@@ -46,7 +46,7 @@ namespace Orleans.Streams
         [NonSerialized]
         private readonly SiloAddress? _siloAddress;
         [NonSerialized]
-        private Dictionary<GuidId, TaskCompletionSource>? _recoveries;
+        private volatile Dictionary<GuidId, TaskCompletionSource>? _recoveries;
 
         private IStreamSubscriptionObserver? StreamSubscriptionObserver =>
             _grainContext?.GrainInstance as IStreamSubscriptionObserver;
@@ -62,8 +62,8 @@ namespace Orleans.Streams
             _siloAddress = providerRt.ServiceProvider.GetService<ILocalSiloDetails>()?.SiloAddress;
         }
 
-        // Serialize recovery only for the same subscription. A provisional observer must never
-        // become another attempt's rollback target, even across independently deserialized handles.
+        // A producer acknowledges admission without awaiting its handshake. That lets callbacks
+        // wait for the confirmed observer without forming a cycle with ResumeConsumer.
         internal async ValueTask<ObserverRecovery> BeginRecovery(GuidId subscriptionId)
         {
             var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -85,44 +85,50 @@ namespace Orleans.Streams
 
         internal sealed class ObserverRecovery(StreamConsumerExtension owner, GuidId subscriptionId, TaskCompletionSource completion) : IDisposable
         {
-            private IStreamSubscriptionHandle? _previous;
-            private IStreamSubscriptionHandle? _provisional;
-
-            internal void Capture(IStreamSubscriptionHandle handle)
-            {
-                owner.allStreamObservers.TryGetValue(subscriptionId, out _previous);
-                _provisional = handle;
-            }
-
-            internal void Commit() => _provisional = null;
-
             public void Dispose()
             {
-                var observers = owner.allStreamObservers;
-                lock (observers)
+                lock (owner.allStreamObservers)
                 {
-                    // Handles compare equal by subscription id. Restore only if this attempt still owns the slot.
-                    if (_provisional is not null && observers.TryGetValue(subscriptionId, out var current)
-                        && ReferenceEquals(current, _provisional))
-                    {
-                        if (_previous is null)
-                        {
-                            observers.TryRemove(subscriptionId, out _);
-                        }
-                        else
-                        {
-                            observers[subscriptionId] = _previous;
-                        }
-                    }
-
                     if (owner._recoveries![subscriptionId] == completion)
                     {
                         owner._recoveries.Remove(subscriptionId);
+                        if (owner._recoveries.Count == 0)
+                        {
+                            owner._recoveries = null;
+                        }
                     }
                 }
 
                 completion.SetResult();
             }
+        }
+
+        private ValueTask<IStreamSubscriptionHandle?> GetObserver(GuidId subscriptionId)
+        {
+            if (_recoveries is not null)
+            {
+                lock (allStreamObservers)
+                {
+                    if (_recoveries is not null && _recoveries.TryGetValue(subscriptionId, out var pending))
+                    {
+                        return WaitForObserver(subscriptionId, pending.Task);
+                    }
+                }
+            }
+
+            allStreamObservers.TryGetValue(subscriptionId, out var observer);
+            return new(observer);
+        }
+
+        private async ValueTask<IStreamSubscriptionHandle?> WaitForObserver(GuidId subscriptionId, Task pending)
+        {
+            await pending;
+            if (allStreamObservers.TryGetValue(subscriptionId, out var observer))
+            {
+                return observer;
+            }
+
+            throw new OrleansException($"Stream subscription {subscriptionId} failed to resume.");
         }
 
         internal StreamSubscriptionHandleImpl<T> SetObserver<T>(
@@ -133,8 +139,7 @@ namespace Orleans.Streams
             StreamSequenceToken? token,
             StreamSubscriptionStartPosition? startPosition,
             string? filterData,
-            StreamSubscriptionHandleImpl<T>.SharedHandshakeState? handshakeState = null,
-            ObserverRecovery? recovery = null)
+            StreamSubscriptionHandleImpl<T>.SharedHandshakeState? handshakeState = null)
         {
             if (null == stream) throw new ArgumentNullException(nameof(stream));
             startPosition?.Validate();
@@ -168,12 +173,7 @@ namespace Orleans.Streams
                     handshakeState: handshakeState,
                     siloAddress: _siloAddress,
                     clusterId: clusterId);
-                lock (allStreamObservers)
-                {
-                    recovery?.Capture(handle);
-                    allStreamObservers[subscriptionId] = handle;
-                }
-
+                allStreamObservers[subscriptionId] = handle;
                 return handle;
             }
             catch (Exception exc)
@@ -185,10 +185,7 @@ namespace Orleans.Streams
 
         public bool RemoveObserver(GuidId subscriptionId)
         {
-            lock (allStreamObservers)
-            {
-                return allStreamObservers.TryRemove(subscriptionId, out _);
-            }
+            return allStreamObservers.TryRemove(subscriptionId, out _);
         }
 
         public Task<StreamHandshakeToken?> DeliverImmutable(GuidId subscriptionId, QualifiedStreamId streamId, object item, StreamSequenceToken currentToken, StreamHandshakeToken? handshakeToken, CancellationToken cancellationToken)
@@ -200,7 +197,7 @@ namespace Orleans.Streams
         {
             cancellationToken.ThrowIfCancellationRequested();
             LogTraceDeliverItem(new(item), subscriptionId);
-            if (allStreamObservers.TryGetValue(subscriptionId, out var observer))
+            if (await GetObserver(subscriptionId) is { } observer)
             {
                 return await observer.DeliverItem(item, currentToken, handshakeToken);
             }
@@ -212,9 +209,9 @@ namespace Orleans.Streams
                     var subscriptionHandlerFactory = new StreamSubscriptionHandlerFactory(streamProvider, streamId, streamId.ProviderName, subscriptionId);
                     await streamSubscriptionObserver.OnSubscribed(subscriptionHandlerFactory);
                     //check if an observer were attached after handling the new subscription, deliver on it if attached
-                    if (allStreamObservers.TryGetValue(subscriptionId, out observer))
+                    if (await GetObserver(subscriptionId) is { } subscribed)
                     {
-                        return await observer.DeliverItem(item, currentToken, handshakeToken);
+                        return await subscribed.DeliverItem(item, currentToken, handshakeToken);
                     }
                 }
             }
@@ -233,7 +230,7 @@ namespace Orleans.Streams
             cancellationToken.ThrowIfCancellationRequested();
             LogTraceDeliverBatch(batch, subscriptionId);
 
-            if (allStreamObservers.TryGetValue(subscriptionId, out var observer))
+            if (await GetObserver(subscriptionId) is { } observer)
             {
                 return await observer.DeliverBatch(batch, handshakeToken);
             }
@@ -245,9 +242,9 @@ namespace Orleans.Streams
                     var subscriptionHandlerFactory = new StreamSubscriptionHandlerFactory(streamProvider, streamId, streamId.ProviderName, subscriptionId);
                     await streamSubscriptionObserver.OnSubscribed(subscriptionHandlerFactory);
                     // check if an observer were attached after handling the new subscription, deliver on it if attached
-                    if (allStreamObservers.TryGetValue(subscriptionId, out observer))
+                    if (await GetObserver(subscriptionId) is { } subscribed)
                     {
-                        return await observer.DeliverBatch(batch, handshakeToken);
+                        return await subscribed.DeliverBatch(batch, handshakeToken);
                     }
                 }
             }
@@ -296,10 +293,10 @@ namespace Orleans.Streams
             return Task.CompletedTask;
         }
 
-        public Task<StreamHandshakeToken?> GetSequenceToken(GuidId subscriptionId, CancellationToken cancellationToken)
+        public async Task<StreamHandshakeToken?> GetSequenceToken(GuidId subscriptionId, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            return Task.FromResult(allStreamObservers.TryGetValue(subscriptionId, out var observer) ? observer.GetSequenceToken() : null);
+            return (await GetObserver(subscriptionId))?.GetSequenceToken();
         }
 
         internal int DiagCountStreamObservers<T>(QualifiedStreamId streamId)

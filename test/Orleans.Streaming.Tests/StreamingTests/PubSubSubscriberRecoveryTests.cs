@@ -17,6 +17,60 @@ namespace UnitTests.StreamingTests;
 [TestArea("Streaming")]
 public class PubSubSubscriberRecoveryTests
 {
+    [Fact]
+    public async Task ResumeBeforeProducerRegistrationReplyDeliversPinnedFirstItem()
+    {
+        const string provider = "Memory";
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var recorded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handshakes = 0;
+        var builder = new InProcessTestClusterBuilder(1);
+        builder.ConfigureSilo((_, silo) => silo
+            .AddMemoryGrainStorage("PubSubStore")
+            .AddMemoryStreams<DefaultMemoryMessageBodySerializer>(provider)
+            .AddOutgoingGrainCallFilter(async context =>
+            {
+                var method = context.Request.GetMethodName();
+                if (method == nameof(IStreamConsumerExtension.GetSequenceToken))
+                {
+                    Interlocked.Increment(ref handshakes);
+                }
+
+                await context.Invoke();
+                if (method == nameof(IPubSubRendezvousGrain.RegisterProducer))
+                {
+                    recorded.TrySetResult();
+                    await release.Task.WaitAsync(timeout.Token);
+                }
+            }));
+        builder.ConfigureClient(client => client.AddMemoryStreams<DefaultMemoryMessageBodySerializer>(provider));
+        await using var cluster = builder.Build();
+        await cluster.DeployAsync(timeout.Token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(15));
+        var streamId = StreamId.Create("Recovery", Guid.NewGuid());
+        var stream = cluster.Client.GetStreamProvider(provider).GetStream<int>(streamId);
+        await stream.SubscribeAsync((_, _) => Task.CompletedTask);
+        var id = new QualifiedStreamId(provider, streamId);
+        var rendezvous = cluster.Client.GetGrain<IPubSubRendezvousGrain>(id.ToString());
+        await cluster.Client.GetGrain<IManagementGrain>(0).DeactivateGrain(rendezvous.GetGrainId(), timeout.Token);
+        var handle = Assert.Single(await stream.GetAllSubscriptionHandles());
+        var received = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await stream.OnNextAsync(42);
+        await recorded.Task.WaitAsync(timeout.Token);
+        var resumed = await handle.ResumeAsync((item, _) =>
+        {
+            received.TrySetResult(item);
+            return Task.CompletedTask;
+        }).WaitAsync(timeout.Token);
+        Assert.Equal(0, handshakes);
+        release.SetResult();
+        Assert.Equal(42, await received.Task.WaitAsync(timeout.Token));
+        Assert.Equal(1, handshakes);
+        await resumed.UnsubscribeAsync();
+    }
+
     [Theory]
     [InlineData(false, "even")]
     [InlineData(false, "")]
@@ -32,6 +86,9 @@ public class PubSubSubscriberRecoveryTests
         var firstResumeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var failFirstResume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var failSecondResume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var replacementStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var rejectReplacement = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var deliveryStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         string? recoveredFilter = null;
         var builder = new InProcessTestClusterBuilder(1);
         builder.ConfigureSilo((_, silo) => silo
@@ -43,6 +100,14 @@ public class PubSubSubscriberRecoveryTests
                 if (method == nameof(IStreamConsumerExtension.GetSequenceToken))
                 {
                     Interlocked.Increment(ref handshakes);
+                }
+
+                if (method == nameof(IStreamConsumerExtension.DeliverBatch) && replacementStarted.Task.IsCompleted)
+                {
+                    var delivery = context.Invoke();
+                    deliveryStarted.TrySetResult();
+                    await delivery;
+                    return;
                 }
 
                 if (method == nameof(IStreamProducerExtension.RemoveSubscriber) && rejectRemoval)
@@ -76,6 +141,11 @@ public class PubSubSubscriberRecoveryTests
                     else if (attempt == 3)
                     {
                         await failSecondResume.Task.WaitAsync(timeout.Token);
+                    }
+                    else if (attempt == 5)
+                    {
+                        replacementStarted.SetResult();
+                        await rejectReplacement.Task.WaitAsync(timeout.Token);
                     }
 
                     if (attempt is 2 or 3 or 5)
@@ -163,8 +233,12 @@ public class PubSubSubscriberRecoveryTests
         var recovered = Assert.Single(await stream.GetAllSubscriptionHandles());
         var stale = Assert.Single(await stream.GetAllSubscriptionHandles());
         Assert.Equal(4, attempts);
-        await Assert.ThrowsAsync<OrleansMessageRejectionException>(() => recovered.ResumeAsync(observer));
+        var replacing = recovered.ResumeAsync(observer);
+        await replacementStarted.Task.WaitAsync(timeout.Token);
         await stream.OnNextAsync(43);
+        await deliveryStarted.Task.WaitAsync(timeout.Token);
+        rejectReplacement.SetResult();
+        await Assert.ThrowsAsync<OrleansMessageRejectionException>(() => replacing);
         Assert.Equal(43, await received.Reader.ReadAsync(timeout.Token));
 
         var replacement = await recovered.ResumeAsync(Receive);

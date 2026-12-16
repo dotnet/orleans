@@ -17,6 +17,36 @@ namespace UnitTests.StreamingTests;
 public class StreamConsumerLifecycleTests
 {
     [Fact]
+    public async Task FailedRecoveryDoesNotAcknowledgeDeliveryWithoutAnObserver()
+    {
+        using var fixture = new ConsumerFixture();
+        var id = CreateSubscriptionId();
+        var token = new EventSequenceTokenV2(7);
+        Task<StreamHandshakeToken?> Deliver() => fixture.Extension.DeliverMutable(
+            id, fixture.Stream.InternalStreamId, 42, token, null, TestContext.Current.CancellationToken);
+
+        Task<StreamHandshakeToken?> delivery;
+        using (await fixture.Extension.BeginRecovery(id))
+        {
+            delivery = Deliver();
+            Assert.False(delivery.IsCompleted);
+        }
+
+        await Assert.ThrowsAsync<OrleansException>(() => delivery);
+        var observer = new RecordingObserver();
+        using (await fixture.Extension.BeginRecovery(id))
+        {
+            delivery = Deliver();
+            Assert.False(delivery.IsCompleted);
+            fixture.Register(id, observer);
+        }
+
+        Assert.Null(await delivery);
+        Assert.Equal([42], observer.Items);
+        Assert.Same(token, Assert.Single(observer.Tokens));
+    }
+
+    [Fact]
     public async Task ResumeAsync_SuccessReplacesRegistrationPreservesIdentityAndInvalidatesOldHandle()
     {
         using var fixture = new ConsumerFixture();
