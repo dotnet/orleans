@@ -560,12 +560,13 @@ namespace UnitTests.StreamingTests
             Assert.False(first.Matches(second));
         }
 
-        private sealed class LegacyPartitionCache : RecordingQueueCache, IStreamPartition
+        private sealed class LegacyPartitionCache(IReadOnlyList<IBatchContainer>? batches = null)
+            : RecoverableCacheMissQueueCache(new QueueCacheMissException("evicted"), batches), IStreamPartition
         {
             public string PartitionId => "B";
         }
 
-        private class RecordingQueueCache : IQueueCache
+        private sealed class RecordingQueueCache : IQueueCache
         {
             public int DeliveryProgressCallCount { get; private set; }
             public List<StreamSequenceToken?> DeliveryProgressTokens { get; } = new();
@@ -3923,6 +3924,52 @@ namespace UnitTests.StreamingTests
         [TestProvider("None")]
         [TestArea("Streaming")]
         [Fact]
+        public async Task ExplicitForeignStart_CacheMissPreservesRegistrationFallback()
+        {
+            var cache = new PartitionCache("B");
+            var stream = new QualifiedStreamId("provider", StreamId.Create("namespace", Guid.NewGuid()));
+            var first = new PartitionToken("B", 100);
+            cache.AddToCache([new GeneratedBatchContainer(stream.StreamId, 1, first)]);
+            var (accessor, _, data) = await CreateInitializedAgentWithStream(stream, first, cache, new());
+            var consumer = new RecordingConsumer(StreamHandshakeToken.CreateStartToken(new PartitionToken("A", 1)));
+            var moved = data.AddConsumer(GuidId.GetGuidId(SubscriptionMarker.MarkAsExplicitSubscriptionId(Guid.NewGuid())), stream, consumer, null, DateTime.UtcNow);
+            moved.PendingStartToken = first;
+            consumer.ReleaseDelivery();
+
+            await accessor.AddSubscriber(moved);
+            await accessor.Shutdown();
+
+            Assert.IsType<QueueCacheMissException>(Assert.Single(consumer.Errors));
+            Assert.Same(first, Assert.Single(consumer.DeliveredTokens));
+        }
+
+        [TestSuite("BVT")]
+        [TestProvider("None")]
+        [TestArea("Streaming")]
+        [Fact]
+        public async Task ForeignAcknowledgment_EvictedBoundaryStartsAtFirstRetainedBatch()
+        {
+            var cache = new PartitionCache("B");
+            var stream = new QualifiedStreamId("provider", StreamId.Create("namespace", Guid.NewGuid()));
+            var first = new PartitionToken("B", 100);
+            cache.AddToCache([new GeneratedBatchContainer(stream.StreamId, 1, first)]);
+            var (accessor, _, data) = await CreateInitializedAgentWithStream(stream, first, cache, new());
+            var consumer = new RecordingConsumer(StreamHandshakeToken.CreateDeliveyToken(new PartitionToken("A", 1000)));
+            var moved = data.AddConsumer(GuidId.GetGuidId(Guid.NewGuid()), stream, consumer, null, DateTime.UtcNow);
+            moved.PendingStartToken = new PartitionToken("B", 1);
+            consumer.ReleaseDelivery();
+
+            await accessor.AddSubscriber(moved);
+            await accessor.Shutdown();
+
+            Assert.Same(first, Assert.Single(consumer.DeliveredTokens));
+            Assert.Same(first, Assert.Single(cache.DeliveryProgressTokens));
+        }
+
+        [TestSuite("BVT")]
+        [TestProvider("None")]
+        [TestArea("Streaming")]
+        [Fact]
         public async Task ForeignHandshake_ReportsUnsupportedEarliestInsteadOfSeekingToLatest()
         {
             var stream = new QualifiedStreamId("provider", StreamId.Create("namespace", Guid.NewGuid()));
@@ -3941,27 +3988,31 @@ namespace UnitTests.StreamingTests
         [TestProvider("None")]
         [TestArea("Streaming")]
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task ForeignHandshake_CursorReadFailureRecoversFirstLocalBatch(bool implicitRecovery)
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        [InlineData(true, true)]
+        public async Task ForeignHandshake_CursorReadFailureRecoversFirstLocalBatch(bool implicitRecovery, bool legacyCache)
         {
-            var cache = new PartitionCache("B");
             var stream = new QualifiedStreamId("provider", StreamId.Create("namespace", Guid.NewGuid()));
             var first = new PartitionToken("B", 100);
             var next = new PartitionToken("B", 101);
-            cache.AddToCache([new GeneratedBatchContainer(stream.StreamId, 1, first), new GeneratedBatchContainer(stream.StreamId, 2, next)]);
+            IBatchContainer[] batches = [new GeneratedBatchContainer(stream.StreamId, 1, first), new GeneratedBatchContainer(stream.StreamId, 2, next)];
+            IQueueCache cache = legacyCache ? new LegacyPartitionCache(batches) : new PartitionCache("B");
+            cache.AddToCache(batches);
             var (accessor, _, data) = await CreateInitializedAgentWithStream(stream, first, cache, new());
             var foreign = new PartitionToken("A", 1000);
             var id = implicitRecovery
                 ? SubscriptionMarker.MarkAsImplictSubscriptionId(Guid.NewGuid())
                 : SubscriptionMarker.MarkAsExplicitSubscriptionId(Guid.NewGuid());
-            var consumer = new RecordingConsumer();
+            var consumer = new RecordingConsumer(implicitRecovery
+                ? StreamHandshakeToken.CreateStartToken(foreign)
+                : StreamHandshakeToken.CreateDeliveyToken(foreign));
             consumer.ReleaseDelivery();
             var moved = data.AddConsumer(GuidId.GetGuidId(id), stream, consumer, null, DateTime.UtcNow);
             moved.IsRegistered = true;
-            moved.LastToken = implicitRecovery
-                ? StreamHandshakeToken.CreateStartToken(foreign)
-                : StreamHandshakeToken.CreateDeliveyToken(foreign);
+            Assert.True(await accessor.DoHandshakeWithConsumer(moved, legacyCache ? first : null));
+            moved.Cursor!.Dispose();
             moved.Cursor = Substitute.For<IQueueCacheCursor>();
             var error = new InvalidOperationException("Read failed");
             moved.Cursor.MoveNextWithResult().Returns(_ => throw error);

@@ -399,7 +399,7 @@ namespace Orleans.Streams
             => handshakeToken switch
             {
                 DeliveryToken deliveryToken => GetAcknowledgedProgress(cache, deliveryToken.Token),
-                StartToken => null,
+                StartToken or PartitionStart => null,
                 _ => currentProgress,
             };
 
@@ -407,6 +407,23 @@ namespace Orleans.Streams
         // from a consumer, and this must hold for every subscription before taking the minimum.
         private static StreamSequenceToken? GetAcknowledgedProgress(IQueueCache? cache, StreamSequenceToken? token)
             => IStreamPartition.OwnsPosition(cache, token) ? token : null;
+
+        // Agent-local only. The consumer still expects its original handshake, but the
+        // only position we can use for delivery and recovery is the inclusive local boundary.
+        private sealed class PartitionStart(StreamHandshakeToken echo, StreamSequenceToken? boundary) : StreamHandshakeToken
+        {
+            public StreamHandshakeToken Echo => echo;
+            public StreamSequenceToken? Boundary => boundary;
+        }
+
+        [return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull(nameof(handshake))]
+        private StreamHandshakeToken? LocalizeHandshake(
+            StreamConsumerData consumer, StreamHandshakeToken? handshake, StreamSequenceToken? boundary)
+            => IStreamPartition.AreDifferent(queueCache, handshake?.Token)
+                && (handshake is DeliveryToken
+                    || handshake is StartToken && SubscriptionMarker.IsImplicitSubscription(consumer.SubscriptionId.Guid))
+                    ? new PartitionStart(handshake, boundary)
+                    : handshake;
 
         private async Task<bool> DoHandshakeWithConsumer(
             StreamConsumerData consumerData,
@@ -437,7 +454,7 @@ namespace Orleans.Streams
 
                     if (handshakeRequestId != consumerData.HandshakeRequestId) return false;
 
-                    effectiveHandshakeToken = requestedHandshakeToken;
+                    effectiveHandshakeToken = LocalizeHandshake(consumerData, requestedHandshakeToken, cacheToken ?? consumerData.PendingStartToken);
                     if (effectiveHandshakeToken is null && ShouldApplyInitialSubscriptionStartPosition(consumerData))
                     {
                         effectiveHandshakeToken = consumerData.LastToken as StartPositionToken
@@ -445,7 +462,12 @@ namespace Orleans.Streams
                         providerDefaultRequest = true;
                     }
 
-                    if (effectiveHandshakeToken is StartPositionToken startPositionToken)
+                    if (effectiveHandshakeToken is PartitionStart localStart)
+                    {
+                        consumerData.SafeDisposeCursor(logger);
+                        consumerData.Cursor = GetPartitionStartCursor(consumerData.StreamId, localStart);
+                    }
+                    else if (effectiveHandshakeToken is StartPositionToken startPositionToken)
                     {
                         var preservesCurrentPosition = consumerData.IsRegistered
                             && consumerData.Cursor is not null
@@ -469,7 +491,7 @@ namespace Orleans.Streams
                         {
                             // Delivery tokens and implicit recovery tokens identify already processed events.
                             consumerData.Cursor = GetAdvancedCursorOrFallback(
-                                consumerData,
+                                consumerData.StreamId,
                                 requestedToken,
                                 cacheToken,
                                 out consumerData.PendingBatch);
@@ -518,7 +540,7 @@ namespace Orleans.Streams
                         effectiveHandshakeToken?.Token,
                         handshakeRequestId,
                         forceFaultSubscription
-                            || effectiveHandshakeToken is StartPositionToken
+                            || effectiveHandshakeToken is StartPositionToken or PartitionStart
                                 && exceptionOccured is NotSupportedException);
                     if (handshakeRequestId != consumerData.HandshakeRequestId) return false;
 
@@ -526,7 +548,7 @@ namespace Orleans.Streams
                         && SubscriptionMarker.IsImplicitSubscription(consumerData.SubscriptionId.Guid)
                         && exceptionOccured is NotSupportedException;
                     if (faultedSubscription
-                        || IStreamPartition.AreDifferent(queueCache, effectiveHandshakeToken?.Token)
+                        || effectiveHandshakeToken is PartitionStart
                         || effectiveHandshakeToken is StartPositionToken && !providerFallbackAllowed)
                     {
                         return false;
@@ -623,6 +645,25 @@ namespace Orleans.Streams
             };
         }
 
+        private IQueueCacheCursor GetPartitionStartCursor(QualifiedStreamId streamId, PartitionStart start)
+        {
+            if (start.Boundary is { } boundary)
+            {
+                var result = queueCache!.TryGetCacheCursor(streamId, boundary);
+                if (result.Kind == QueueCacheCursorResultKind.Success)
+                {
+                    return result.Cursor!;
+                }
+
+                if (result.Kind != QueueCacheCursorResultKind.CacheMiss)
+                {
+                    throw new InvalidOperationException($"Unexpected cursor result: {result.Kind}.");
+                }
+            }
+
+            return GetCacheCursorAtStartPosition(streamId, StreamSubscriptionStartPosition.EarliestAvailable);
+        }
+
         private IQueueCacheCursor GetRecoveryCursor(StreamConsumerData consumerData)
         {
             if (consumerData.LastProcessedToken is { } lastProcessedToken)
@@ -647,6 +688,11 @@ namespace Orleans.Streams
                 return cursor;
             }
 
+            if (consumerData.LastToken is PartitionStart localStart)
+            {
+                return GetPartitionStartCursor(consumerData.StreamId, localStart);
+            }
+
             if (consumerData.LastToken is StartPositionToken startPositionToken)
             {
                 return GetCacheCursorAtStartPosition(consumerData.StreamId, startPositionToken.StartPosition);
@@ -655,13 +701,6 @@ namespace Orleans.Streams
             if (consumerData.LastToken is StartToken or DeliveryToken
                 && consumerData.LastToken.Token is { } handshakeSequenceToken)
             {
-                var acknowledged = consumerData.LastToken is DeliveryToken
-                    || SubscriptionMarker.IsImplicitSubscription(consumerData.SubscriptionId.Guid);
-                if (acknowledged && IStreamPartition.AreDifferent(queueCache, handshakeSequenceToken))
-                {
-                    return GetCacheCursorAtStartPosition(consumerData.StreamId, StreamSubscriptionStartPosition.EarliestAvailable);
-                }
-
                 var result = queueCache!.TryGetCacheCursor(consumerData.StreamId, handshakeSequenceToken);
                 if (result.Kind == QueueCacheCursorResultKind.CacheMiss)
                 {
@@ -674,7 +713,8 @@ namespace Orleans.Streams
                 }
 
                 var cursor = result.Cursor!;
-                if (acknowledged)
+                if (consumerData.LastToken is DeliveryToken
+                    || SubscriptionMarker.IsImplicitSubscription(consumerData.SubscriptionId.Guid))
                 {
                     if (!TryAdvanceRecoveryCursor(cursor, handshakeSequenceToken, out consumerData.PendingBatch))
                     {
@@ -700,21 +740,12 @@ namespace Orleans.Streams
         }
 
         private IQueueCacheCursor GetAdvancedCursorOrFallback(
-            StreamConsumerData consumerData,
+            StreamId streamId,
             StreamSequenceToken token,
             StreamSequenceToken? fallbackToken,
             out IBatchContainer? pendingBatch)
         {
             pendingBatch = null;
-            var streamId = consumerData.StreamId;
-            if (IStreamPartition.AreDifferent(queueCache, token))
-            {
-                // Echo the original handshake to the consumer, but start at the first local batch.
-                return (fallbackToken ?? consumerData.PendingStartToken) is { } firstLocal
-                    ? GetCacheCursorOrThrow(streamId, firstLocal)
-                    : GetCacheCursorAtStartPosition(streamId, StreamSubscriptionStartPosition.EarliestAvailable);
-            }
-
             var acquisitionResult = queueCache!.TryGetCacheCursor(streamId, token);
             if (acquisitionResult.Kind == QueueCacheCursorResultKind.CacheMiss)
             {
@@ -1358,6 +1389,10 @@ namespace Orleans.Streams
                         {
                             var batch = nextBatch.Batch;
                             var handshakeToken = consumerData.StartPositionIsProviderDefault ? null : consumerData.LastToken;
+                            if (handshakeToken is PartitionStart start)
+                            {
+                                handshakeToken = start.Echo;
+                            }
                             StreamHandshakeToken? newToken = await AsyncExecutorWithRetries.ExecuteWithRetries(
                                 i => DeliverBatchToConsumer(consumerData, batch, handshakeToken, cancellationToken),
                                 AsyncExecutorWithRetries.INFINITE_RETRIES,
@@ -1378,10 +1413,16 @@ namespace Orleans.Streams
                             consumerData.StartPositionIsProviderDefault = false;
                             if (newToken is not null)
                             {
+                                newToken = LocalizeHandshake(consumerData, newToken, batch.SequenceToken);
                                 consumerData.LastToken = newToken;
                                 IQueueCacheCursor newCursor;
                                 IBatchContainer? pendingBatch = null;
-                                if (newToken is StartPositionToken startPositionToken)
+                                if (newToken is PartitionStart localStart)
+                                {
+                                    consumerData.LastProcessedToken = null;
+                                    newCursor = GetPartitionStartCursor(consumerData.StreamId, localStart);
+                                }
+                                else if (newToken is StartPositionToken startPositionToken)
                                 {
                                     consumerData.LastProcessedToken = null;
                                     try
@@ -1407,7 +1448,7 @@ namespace Orleans.Streams
                                         // An implicit recovery token identifies the last event processed by the prior activation.
                                         // The current batch is the receiver's first available message if that token was evicted.
                                         newCursor = GetAdvancedCursorOrFallback(
-                                            consumerData,
+                                            consumerData.StreamId,
                                             sequenceToken,
                                             batch.SequenceToken,
                                             out pendingBatch);
@@ -1426,7 +1467,7 @@ namespace Orleans.Streams
                                     // The handshake token points to an already processed event, so advance past it.
                                     // The current batch is the receiver's first available message if that token was evicted.
                                     newCursor = GetAdvancedCursorOrFallback(
-                                        consumerData,
+                                        consumerData.StreamId,
                                         sequenceToken,
                                         batch.SequenceToken,
                                         out pendingBatch);

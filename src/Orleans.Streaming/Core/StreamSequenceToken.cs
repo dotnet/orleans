@@ -2,16 +2,20 @@ using System;
 
 namespace Orleans.Streams
 {
-    // Partitioned caches and their tokens identify the physical sequence-number space
-    // independently of the logical stream, which may move between partitions.
+    // A logical stream can move between physical sequence-number spaces. A null
+    // partition means that the token predates partition tracking or has no provenance.
     internal interface IStreamPartition
     {
         string? PartitionId { get; }
 
+        // An owner with a known partition requires positive evidence before it can
+        // count an acknowledgment or suppress a delivery as a duplicate.
         static bool OwnsPosition(object? owner, StreamSequenceToken? token)
             => owner is not IStreamPartition { PartitionId: { } id }
                 || token is IStreamPartition partition && id == partition.PartitionId;
 
+        // Legacy positioning and handshake echoes remain compatible unless both
+        // partitions are known and different.
         static bool AreDifferent(object? left, StreamSequenceToken? right)
             => left is IStreamPartition { PartitionId: { } leftId }
                 && right is IStreamPartition { PartitionId: { } rightId }
