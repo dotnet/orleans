@@ -1,7 +1,8 @@
 -- Creates or upgrades MySQL/MariaDB clustering tables, procedures, and queries. Run MySQL-Main.sql first.
--- Stop all silos using this membership database before running the complete script, then restart them.
--- Procedure replacement commits through separate DDL statements. If interrupted, rerun the complete script
--- before restarting silos. Existing membership rows and versions are preserved.
+-- Stop all silos using this membership database and save procedure-specific grants before running the script.
+-- Procedure replacement commits through separate DDL statements. If interrupted, rerun the complete script.
+-- After all required scripts succeed, restore and verify the saved grants before restarting silos.
+-- Existing membership rows and versions are preserved.
 
 -- For each deployment, there will be only one (active) membership version table version column which will be updated periodically.
 CREATE TABLE IF NOT EXISTS OrleansMembershipVersionTable

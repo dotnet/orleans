@@ -1,7 +1,8 @@
 -- Creates or upgrades MySQL/MariaDB streaming tables, procedures, and queries. Run MySQL-Main.sql first.
 -- Pause client-side stream publishers, drain in-flight publishes, then stop all silos using this database.
+-- Save procedure-specific grants before running the script. Dropping a procedure can remove its grants.
 -- Procedure replacement commits through separate DDL statements. If interrupted, rerun the complete script.
--- Restart silos and resume publishing only after every required script succeeds.
+-- After all required scripts succeed, restore and verify the grants before restarting silos and publishers.
 -- Existing queued messages, sequence numbers, eviction schedules, and dead letters are preserved.
 
 CREATE TABLE IF NOT EXISTS OrleansStreamMessageSequence

@@ -49,9 +49,11 @@ The Orleans 11 ADO.NET scripts support MySQL 8.4 and MariaDB. Membership inserti
 Use the same scripts for new and existing databases. The scripts create missing tables and refresh procedures and query catalog entries while preserving membership rows and versions, queued messages, sequence numbers, eviction schedules, and dead letters.
 
 1. Schedule a maintenance window and back up the affected databases. Pause client-side stream publishers and let in-flight publishes finish, then stop all silos using those databases. Clients can call `QueueStreamMessage` directly while silos are stopped.
+1. Before running the scripts, save the procedure-specific grants for each affected account and role, including `EXECUTE` grants for silos and publishers. Use `SHOW GRANTS` for each grantee. Dropping a procedure can remove its grants, so keep this record through any retries.
 1. Use a MySQL-compatible client that supports `DELIMITER`. Run `src/AdoNet/Shared/MySQL-Main.sql` first, then `src/AdoNet/Orleans.Clustering.AdoNet/MySQL-Clustering.sql` for clustering and `src/AdoNet/Orleans.Streaming.AdoNet/MySQL-Streaming.sql` for streaming, as applicable. Use scripts from the same release.
 1. If a script fails or is interrupted, correct the problem and rerun the complete script while traffic remains paused. The database commits `DROP PROCEDURE` and `CREATE PROCEDURE` separately.
-1. After every required script succeeds, restart the silos, verify cluster membership and stream delivery, then resume client publishers.
+1. After every required script succeeds, restore the recorded grants on the recreated procedures. Verify that the silo and publisher identities have `EXECUTE` access to the procedures they use.
+1. Restart the silos, verify cluster membership and stream delivery, then resume client publishers.
 
 ## Rollback prerequisites
 
