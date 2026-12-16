@@ -134,7 +134,7 @@
   <ItemGroup Condition="'$(MSBuildProjectName)' == 'Orleans.Clustering.TestKit'">
     <PackageVersion Update="System.Collections.Immutable" Version="10.0.0" />
     <PackageVersion Update="System.IO.Pipelines" Version="10.0.5" />
-    <PackageVersion Update="System.Text.Json" Version="10.0.5" />
+    <PackageVersion Update="System.Text.Json" Version="10.0.16" />
   </ItemGroup>
   <!-- Updates for later TFMs -->
   <ItemGroup Condition=" '$(TargetFramework)' == 'net10.0' ">
@@ -187,6 +187,6 @@
     <PackageVersion Update="System.IO.Pipelines" Version="10.0.5" />
     <PackageVersion Update="System.Memory.Data" Version="10.0.3" />
     <PackageVersion Update="System.Security.Cryptography.Pkcs" Version="10.0.13" />
-    <PackageVersion Update="System.Text.Json" Version="10.0.5" />
+    <PackageVersion Update="System.Text.Json" Version="10.0.16" />
   </ItemGroup>
 </Project>
