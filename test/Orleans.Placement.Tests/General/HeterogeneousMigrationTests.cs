@@ -74,9 +74,10 @@ public sealed class HeterogeneousMigrationTests(HeterogeneousMigrationTests.Fixt
     }
 
     [Theory]
-    [InlineData(5)]
-    [InlineData(100_000)]
-    public async Task Rebalancer_MovesToCompatibleSiloRegardlessOfSingletonLoad(int singletonCount)
+    [InlineData(100, 5)]
+    [InlineData(100, 100_000)]
+    [InlineData(10_000_000, 5)] // Initial normalized entropy is below the default quantum.
+    public async Task Rebalancer_MovesToCompatibleSiloRegardlessOfSingletonLoad(int sourceCount, int singletonCount)
     {
         var cancellationToken = TestContext.Current.CancellationToken;
         var cluster = fixture.HostedCluster;
@@ -85,8 +86,8 @@ public sealed class HeterogeneousMigrationTests(HeterogeneousMigrationTests.Fixt
         var before = await worker.GetReport(cancellationToken);
         var grain = await ActivateOnSource<IRepartitionerMigrationProbe>(g => g.GetAddress());
 
-        // Drive a real migration without creating 100,000 activations to represent the unrelated role.
-        await PublishCounts(cluster, before.Host, 100, 20, singletonCount);
+        // Drive a real migration without creating the entire reported population.
+        await PublishCounts(cluster, before.Host, sourceCount, 20, singletonCount);
 
         using var events = RebalancerDiagnosticObserver.Create(cluster);
         var cycle = events.WaitForCycleAsync();

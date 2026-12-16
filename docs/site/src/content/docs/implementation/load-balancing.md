@@ -91,7 +91,7 @@ Valid activations continue running on their current silos across membership chan
 
 The protocol optimizes distribution of activation count and memory use. The activation repartitioner complements it by optimizing the communication graph and cross-silo hot paths.
 
-The worker reports cluster-wide imbalance. It calculates migration budgets and tracks progress within groups of silos with matching grain manifests. A silo with a unique manifest stays out of migration pairs even if it shares some grain types with other silos. The source requests up to the specified number of migrations for eligible activations whose types the destination supports.
+The worker reports cluster-wide imbalance. It calculates migration budgets and tracks progress within groups of silos with identical grain manifests, including interface versions and grain properties. During a rolling upgrade, a silo with a new manifest becomes eligible for rebalancing when another silo advertises the same manifest, even if both versions host the same grain types. The source requests up to the specified number of migrations for eligible activations whose types the destination supports.
 
 The most operationally significant <xref:Orleans.Configuration.ActivationRebalancerOptions> are:
 

@@ -291,6 +291,7 @@ internal sealed partial class ActivationRebalancerWorker(
         var manifests = clusterManifestProvider.Current.Silos;
         var groupEntropies = new Dictionary<GrainManifest, double>();
         var unbalancedGroups = new List<GroupLoad>();
+        var hasNewUnbalancedGroup = false;
         var largestChange = 0d;
         foreach (var group in snapshot.GroupBy(entry => manifests.GetValueOrDefault(entry.Key)))
         {
@@ -310,8 +311,15 @@ internal sealed partial class ActivationRebalancerWorker(
             }
 
             unbalancedGroups.Add(load);
-            var change = Math.Abs(normalizedEntropy - _previousGroupEntropies.GetValueOrDefault(manifest));
-            largestChange = Math.Max(largestChange, change);
+            if (_previousGroupEntropies.TryGetValue(manifest, out var previous))
+            {
+                largestChange = Math.Max(largestChange, Math.Abs(normalizedEntropy - previous));
+            }
+            else
+            {
+                // Stagnation requires two observations, even when the initial entropy is near zero.
+                hasNewUnbalancedGroup = true;
+            }
         }
 
         _previousGroupEntropies = groupEntropies;
@@ -323,7 +331,7 @@ internal sealed partial class ActivationRebalancerWorker(
             return;
         }
 
-        if (largestChange < _options.EntropyQuantum)
+        if (!hasNewUnbalancedGroup && largestChange < _options.EntropyQuantum)
         {
             LogInsufficientEntropyQuantum(largestChange, _options.EntropyQuantum);
 
