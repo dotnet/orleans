@@ -177,7 +177,26 @@ namespace Orleans.Transactions
                 var exception = (e as OrleansTransactionAbortedException)
                     ?? new OrleansTransactionAbortedException(TransactionId.ToString(), e);
 
-                OriginalException = sm.SerializeToArray(exception);
+                try
+                {
+                    OriginalException = sm.SerializeToArray(exception);
+                }
+                catch (Exception)
+                {
+                    // A custom Message getter can also throw while recording the abort.
+                    string message;
+                    try
+                    {
+                        message = e.Message;
+                    }
+                    catch (Exception)
+                    {
+                        message = "<message unavailable>";
+                    }
+
+                    OriginalException = sm.SerializeToArray(
+                        new OrleansTransactionAbortedException(TransactionId.ToString(), $"{e.GetType()}: {message}"));
+                }
             }
         }
 
