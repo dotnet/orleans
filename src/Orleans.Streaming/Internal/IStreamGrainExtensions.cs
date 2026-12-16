@@ -26,6 +26,8 @@ namespace Orleans.Streams
     // This is the extension interface for stream producers
     internal interface IStreamProducerExtension : IGrainExtension
     {
+        // Both AddSubscriber and ResumeSubscriber acknowledge admission before awaiting consumer
+        // callbacks. The consumer waits for admission before releasing its handshake and delivery gate.
         [AlwaysInterleave]
         [Alias("1341E3D4")]
         Task AddSubscriber(GuidId subscriptionId, QualifiedStreamId streamId, GrainId streamConsumer, string? filterData, CancellationToken cancellationToken = default);

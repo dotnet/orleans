@@ -522,9 +522,8 @@ namespace Orleans.Streams
                 throw new FaultedSubscriptionException(subscriptionId, subscription.Stream);
             }
 
-            return subscription.ProducersNotified && !hasResumeToken
-                ? Task.CompletedTask
-                : NotifyProducersOfSubscription(subscription, recovering: true, hasResumeToken, cancellationToken);
+            // Only the producer knows whether its asynchronous handshake completed.
+            return NotifyProducersOfSubscription(subscription, recovering: true, hasResumeToken, cancellationToken);
         }
 
         private async Task NotifyProducersOfSubscription(
@@ -533,13 +532,11 @@ namespace Orleans.Streams
             var numProducers = State.Producers.Count;
             if (numProducers == 0)
             {
-                subscription.ProducersNotified = true;
                 return;
             }
 
             LogDebugNotifyProducersOfNewConsumer(numProducers, subscription.Consumer, new(State.Producers));
 
-            subscription.ProducersNotified = false;
             var tasks = new List<Task>(numProducers);
             var producers = State.Producers.ToList();
             foreach (var producer in producers)
@@ -576,8 +573,6 @@ namespace Orleans.Streams
                     RecordRemovedProducers(producers);
                 }
             }
-
-            subscription.ProducersNotified = true;
         }
 
         private void RemoveProducer(PubSubPublisherState producer)

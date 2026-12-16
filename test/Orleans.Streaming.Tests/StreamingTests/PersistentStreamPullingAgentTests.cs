@@ -3528,6 +3528,23 @@ namespace UnitTests.StreamingTests
         [TestSuite("BVT")]
         [TestProvider("None")]
         [TestArea("Streaming")]
+        [Fact]
+        public void RecoveryFilterOvertakingProducerRegistrationWinsOverSnapshot()
+        {
+            var stream = new StreamConsumerCollection(DateTime.UtcNow);
+            var id = new QualifiedStreamId("provider", StreamId.Create("recovery", Guid.NewGuid()));
+            var subscription = GuidId.GetGuidId(Guid.NewGuid());
+            var consumer = GrainId.Create("consumer", "recovery");
+            var snapshot = new HashSet<PubSubSubscriptionState> { new(subscription, id, consumer) { FilterData = "old" } };
+
+            stream.QueueRecovery(new(subscription, id, consumer) { FilterData = "new" });
+
+            Assert.Equal("new", Assert.Single(stream.CompleteRegistration(snapshot)).FilterData);
+        }
+
+        [TestSuite("BVT")]
+        [TestProvider("None")]
+        [TestArea("Streaming")]
         [Theory]
         [InlineData(false)]
         [InlineData(true)]

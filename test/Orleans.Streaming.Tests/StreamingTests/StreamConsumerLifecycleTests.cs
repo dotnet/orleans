@@ -33,6 +33,8 @@ public class StreamConsumerLifecycleTests
         }
 
         await Assert.ThrowsAsync<OrleansException>(() => delivery);
+        await Assert.ThrowsAsync<OrleansException>(Deliver);
+        await Assert.ThrowsAsync<OrleansException>(() => fixture.Extension.GetSequenceToken(id, TestContext.Current.CancellationToken));
         var observer = new RecordingObserver();
         using (await fixture.Extension.BeginRecovery(id))
         {

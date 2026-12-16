@@ -341,8 +341,7 @@ namespace Orleans.Streams
             {
                 // The rendezvous can notify us before its RegisterProducer reply arrives. Attach
                 // these consumers as part of that reply so the registration pin covers them too.
-                stream.PendingRecoveries ??= [];
-                stream.PendingRecoveries[subscriptionId] = new(subscriptionId, streamId, streamConsumer) { FilterData = filterData };
+                stream.QueueRecovery(new(subscriptionId, streamId, streamConsumer) { FilterData = filterData });
                 return Task.CompletedTask;
             }
 
@@ -841,13 +840,6 @@ namespace Orleans.Streams
 
             if (!pubSubCache.TryGetValue(streamId, out var streamData)) return;
 
-            // remove consumer
-            if (streamData.PendingRecoveries is { } pending)
-            {
-                // The outstanding registration snapshot can still contain this subscription.
-                pending[subscriptionId] = null;
-            }
-
             bool removed = streamData.RemoveConsumer(subscriptionId, logger);
             if (removed)
             {
@@ -1186,18 +1178,7 @@ namespace Orleans.Streams
 
                     // Producer registration succeeded; the stream entry is now established.
                     // Subscriber-handshake failures must not tear down the entry from here on.
-                    streamData.StreamRegistered = true;
-                    if (streamData.PendingRecoveries is { } pending)
-                    {
-                        foreach (var subscription in subscribers)
-                        {
-                            pending.TryAdd(subscription.SubscriptionId, subscription);
-                        }
-
-                        subscribers = pending.Values.OfType<PubSubSubscriptionState>().ToHashSet();
-                        streamData.PendingRecoveries = null;
-                    }
-
+                    subscribers = streamData.CompleteRegistration(subscribers);
                     StreamingEvents.EmitPullingAgentStreamRegistered(streamProviderName, Silo, QueueId, streamId.StreamId, GrainId, subscribers.Count);
 
                     LogDebugGotBackSubscribers(subscribers.Count, streamId);

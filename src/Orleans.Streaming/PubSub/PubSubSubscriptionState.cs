@@ -77,10 +77,6 @@ namespace Orleans.Streams
         [Id(4)]
         public SubscriptionStates state;
 
-        // The durable registration precedes producer notification, so a reload must reconfirm it.
-        [NonSerialized]
-        internal bool ProducersNotified;
-
         /// <summary>
         /// Gets a value indicating whether the subscription is faulted.
         /// </summary>

@@ -177,7 +177,7 @@ namespace Orleans.Streams
             LogDebugResumeRendezvous(pubSub, myGrainReference, token);
 
             // Detached handles, including handles from earlier versions, carry no proof of producer notification.
-            if (!oldHandleImpl.HasObserver && !SubscriptionMarker.IsImplicitSubscription(oldHandleImpl.HandleId))
+            if (!oldHandleImpl.HasObserver && !oldHandleImpl.IsDeliveryHandle && !SubscriptionMarker.IsImplicitSubscription(oldHandleImpl.HandleId))
             {
                 if (pubSub is not IExplicitSubscriptionRecovery explicitPubSub)
                 {

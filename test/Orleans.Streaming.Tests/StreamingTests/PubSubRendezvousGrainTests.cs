@@ -124,6 +124,23 @@ namespace UnitTests.StreamingTests
         }
 
         [Fact]
+        public async Task ResumeConsumerRequiresActiveSubscriptionOwnedByCaller()
+        {
+            var cancellation = TestContext.Current.CancellationToken;
+            var stream = new QualifiedStreamId("ProviderName", StreamId.Create("recovery", Guid.NewGuid()));
+            var rendezvous = fixture.GrainFactory.GetGrain<IPubSubRendezvousGrain>(stream.ToString());
+            var recovery = rendezvous.AsReference<IPubSubSubscriptionRecovery>();
+            var id = GuidId.GetGuidId(Guid.NewGuid());
+            var owner = GrainId.Create("consumer", "owner");
+
+            await rendezvous.RegisterConsumer(id, stream, owner, null, cancellation);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => recovery.ResumeConsumer(
+                id, GrainId.Create("consumer", "other"), hasResumeToken: false, cancellation));
+            await rendezvous.FaultSubscription(id, cancellation);
+            await Assert.ThrowsAsync<FaultedSubscriptionException>(() => recovery.ResumeConsumer(id, owner, hasResumeToken: false, cancellation));
+        }
+
+        [Fact]
         public async Task RejectedNotificationsRemoveOnlyDefunctProducersAcrossReactivation()
         {
             var cancellation = TestContext.Current.CancellationToken;

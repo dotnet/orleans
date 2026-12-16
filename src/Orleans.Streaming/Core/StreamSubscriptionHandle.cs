@@ -48,7 +48,7 @@ namespace Orleans.Streams
         /// </returns>
         /// <remarks>
         /// Resuming a retrieved or deserialized explicit handle confirms the subscription with the rendezvous
-        /// before installing the observer. After a rendezvous reload, this includes notifying each producer.
+        /// and its current producers before installing the observer.
         /// If confirmation fails, the original handle remains valid for retry.
         /// </remarks>
         /// <exception cref="InvalidOperationException">
@@ -66,7 +66,7 @@ namespace Orleans.Streams
         /// </returns>
         /// <remarks>
         /// Resuming a retrieved or deserialized explicit handle confirms the subscription with the rendezvous
-        /// before installing the observer. After a rendezvous reload, this includes notifying each producer.
+        /// and its current producers before installing the observer.
         /// If confirmation fails, the original handle remains valid for retry.
         /// </remarks>
         /// <exception cref="InvalidOperationException">

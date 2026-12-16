@@ -48,7 +48,7 @@ namespace Orleans.Streams
         {
             var stream = this.streamProvider.GetStream<T>(StreamId) as StreamImpl<T>;
             // Orleans.Streaming providers create stream handles from StreamImpl<T> instances.
-            return new StreamSubscriptionHandleImpl<T>(SubscriptionId, stream!);
+            return new StreamSubscriptionHandleImpl<T>(SubscriptionId, stream!) { IsDeliveryHandle = true };
         }
     }
 }

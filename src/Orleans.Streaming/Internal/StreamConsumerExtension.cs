@@ -89,17 +89,24 @@ namespace Orleans.Streams
             {
                 lock (owner.allStreamObservers)
                 {
-                    if (owner._recoveries![subscriptionId] == completion)
+                    // A failed recovery with no prior observer must keep rejecting delivery retries.
+                    // A subsequent recovery replaces the gate, and unsubscribe removes it.
+                    if (owner._recoveries?.TryGetValue(subscriptionId, out var current) == true
+                        && current == completion && owner.allStreamObservers.ContainsKey(subscriptionId))
                     {
-                        owner._recoveries.Remove(subscriptionId);
-                        if (owner._recoveries.Count == 0)
-                        {
-                            owner._recoveries = null;
-                        }
+                        owner.RemoveRecovery(subscriptionId);
                     }
                 }
 
                 completion.SetResult();
+            }
+        }
+
+        private void RemoveRecovery(GuidId subscriptionId)
+        {
+            if (_recoveries?.Remove(subscriptionId) == true && _recoveries.Count == 0)
+            {
+                _recoveries = null;
             }
         }
 
@@ -185,7 +192,11 @@ namespace Orleans.Streams
 
         public bool RemoveObserver(GuidId subscriptionId)
         {
-            return allStreamObservers.TryRemove(subscriptionId, out _);
+            lock (allStreamObservers)
+            {
+                RemoveRecovery(subscriptionId);
+                return allStreamObservers.TryRemove(subscriptionId, out _);
+            }
         }
 
         public Task<StreamHandshakeToken?> DeliverImmutable(GuidId subscriptionId, QualifiedStreamId streamId, object item, StreamSequenceToken currentToken, StreamHandshakeToken? handshakeToken, CancellationToken cancellationToken)

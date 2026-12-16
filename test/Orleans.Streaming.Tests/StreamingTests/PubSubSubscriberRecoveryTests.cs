@@ -17,241 +17,323 @@ namespace UnitTests.StreamingTests;
 [TestArea("Streaming")]
 public class PubSubSubscriberRecoveryTests
 {
+    private const string Provider = "Memory";
+
     [Fact]
     public async Task ResumeBeforeProducerRegistrationReplyDeliversPinnedFirstItem()
     {
-        const string provider = "Memory";
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        await using var scenario = new Scenario();
         var recorded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var handshakes = 0;
-        var builder = new InProcessTestClusterBuilder(1);
-        builder.ConfigureSilo((_, silo) => silo
-            .AddMemoryGrainStorage("PubSubStore")
-            .AddMemoryStreams<DefaultMemoryMessageBodySerializer>(provider)
-            .AddOutgoingGrainCallFilter(async context =>
-            {
-                var method = context.Request.GetMethodName();
-                if (method == nameof(IStreamConsumerExtension.GetSequenceToken))
-                {
-                    Interlocked.Increment(ref handshakes);
-                }
-
-                await context.Invoke();
-                if (method == nameof(IPubSubRendezvousGrain.RegisterProducer))
-                {
-                    recorded.TrySetResult();
-                    await release.Task.WaitAsync(timeout.Token);
-                }
-            }));
-        builder.ConfigureClient(client => client.AddMemoryStreams<DefaultMemoryMessageBodySerializer>(provider));
-        await using var cluster = builder.Build();
-        await cluster.DeployAsync(timeout.Token);
-        timeout.CancelAfter(TimeSpan.FromSeconds(15));
-        var streamId = StreamId.Create("Recovery", Guid.NewGuid());
-        var stream = cluster.Client.GetStreamProvider(provider).GetStream<int>(streamId);
-        await stream.SubscribeAsync((_, _) => Task.CompletedTask);
-        var id = new QualifiedStreamId(provider, streamId);
-        var rendezvous = cluster.Client.GetGrain<IPubSubRendezvousGrain>(id.ToString());
-        await cluster.Client.GetGrain<IManagementGrain>(0).DeactivateGrain(rendezvous.GetGrainId(), timeout.Token);
-        var handle = Assert.Single(await stream.GetAllSubscriptionHandles());
-        var received = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        await stream.OnNextAsync(42);
-        await recorded.Task.WaitAsync(timeout.Token);
-        var resumed = await handle.ResumeAsync((item, _) =>
+        scenario.OnRegisterProducer = async context =>
         {
-            received.TrySetResult(item);
-            return Task.CompletedTask;
-        }).WaitAsync(timeout.Token);
-        Assert.Equal(0, handshakes);
+            await context.Invoke();
+            recorded.TrySetResult();
+            await release.Task.WaitAsync(scenario.Timeout);
+        };
+        await scenario.Deploy();
+        await scenario.Stream.SubscribeAsync(Ignore);
+        var handle = await scenario.GetHandle();
+
+        await scenario.Stream.OnNextAsync(42);
+        await recorded.Task.WaitAsync(scenario.Timeout);
+        var resumed = await handle.ResumeAsync(scenario.Receive).WaitAsync(scenario.Timeout);
+        Assert.Equal(0, scenario.Handshakes);
         release.SetResult();
-        Assert.Equal(42, await received.Task.WaitAsync(timeout.Token));
-        Assert.Equal(1, handshakes);
+        Assert.Equal(42, await scenario.Read());
+        Assert.Equal(1, scenario.Handshakes);
         await resumed.UnsubscribeAsync();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RemovalOvertakingProducerRegistrationWinsOverSnapshot(bool recoverBeforeRemoval)
+    {
+        await using var scenario = new Scenario();
+        var recorded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        scenario.OnRegisterProducer = async context =>
+        {
+            await context.Invoke();
+            recorded.TrySetResult();
+            await release.Task.WaitAsync(scenario.Timeout);
+        };
+        await scenario.Deploy();
+        var handle = await scenario.Stream.SubscribeAsync(Ignore);
+        using var diagnostics = StreamingDiagnosticObserver.Create(scenario.Cluster);
+        var registered = diagnostics.WaitForPullingAgentStreamRegisteredAsync(scenario.Id.StreamId, Provider, scenario.Timeout);
+        await scenario.Stream.OnNextAsync(42);
+        await recorded.Task.WaitAsync(scenario.Timeout);
+        if (recoverBeforeRemoval)
+        {
+            handle = await (await scenario.GetHandle()).ResumeAsync(Ignore);
+        }
+
+        await handle.UnsubscribeAsync();
+        release.SetResult();
+        Assert.Equal(0, (await registered).SubscriberCount);
+
+        // The empty registration must still accept a later subscription on the same producer.
+        var attached = diagnostics.WaitForSubscriptionAttachedAsync(scenario.Id.StreamId, Provider, scenario.Timeout);
+        var next = await scenario.Stream.SubscribeAsync(scenario.Receive);
+        Assert.Equal(next.HandleId, (await attached).SubscriptionId);
+        Assert.Equal(1, scenario.Handshakes);
+        await next.UnsubscribeAsync();
+    }
+
+    [Fact]
+    public async Task DeliveryCreatedHandleAttachesLocally()
+    {
+        await using var scenario = new Scenario();
+        await scenario.Deploy();
+        var provider = scenario.Cluster.Client.GetStreamProvider(Provider);
+        var id = GuidId.GetGuidId(SubscriptionMarker.MarkAsExplicitSubscriptionId(Guid.NewGuid()));
+        var factory = new StreamSubscriptionHandlerFactory(provider, scenario.Id.StreamId, Provider, id);
+        var handle = await factory.Create<int>().ResumeAsync(scenario.Receive);
+        Assert.Equal(id.Guid, handle.HandleId);
+        Assert.Empty(await scenario.Stream.GetAllSubscriptionHandles());
     }
 
     [Theory]
     [InlineData(false, "even")]
     [InlineData(false, "")]
     [InlineData(true, " ")]
-    public async Task ResumeAfterFailedProducerNotificationRestoresDelivery(bool loseResponse, string filterData)
+    public async Task ResumeAfterFailedProducerNotificationReplaysRetainedItem(bool loseResponse, string filterData)
     {
-        const string provider = "Memory";
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-        var attempts = 0;
-        var handshakes = 0;
-        var rejectRemoval = false;
-        var legacyProducer = false;
-        var firstResumeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var failFirstResume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var failSecondResume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var replacementStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var rejectReplacement = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var deliveryStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        string? recoveredFilter = null;
-        var builder = new InProcessTestClusterBuilder(1);
-        builder.ConfigureSilo((_, silo) => silo
-            .AddMemoryGrainStorage("PubSubStore")
-            .AddMemoryStreams<DefaultMemoryMessageBodySerializer>(provider)
-            .AddOutgoingGrainCallFilter(async context =>
-            {
-                var method = context.Request.GetMethodName();
-                if (method == nameof(IStreamConsumerExtension.GetSequenceToken))
-                {
-                    Interlocked.Increment(ref handshakes);
-                }
-
-                if (method == nameof(IStreamConsumerExtension.DeliverBatch) && replacementStarted.Task.IsCompleted)
-                {
-                    var delivery = context.Invoke();
-                    deliveryStarted.TrySetResult();
-                    await delivery;
-                    return;
-                }
-
-                if (method == nameof(IStreamProducerExtension.RemoveSubscriber) && rejectRemoval)
-                {
-                    throw (OrleansMessageRejectionException)RuntimeHelpers.GetUninitializedObject(typeof(OrleansMessageRejectionException));
-                }
-
-                if (method == nameof(IStreamProducerExtension.ResumeSubscriber) && legacyProducer)
-                {
-                    throw new NotSupportedException("The producer only implements AddSubscriber and RemoveSubscriber.");
-                }
-
-                if (method is nameof(IStreamProducerExtension.AddSubscriber) or nameof(IStreamProducerExtension.ResumeSubscriber))
-                {
-                    var attempt = Interlocked.Increment(ref attempts);
-                    if (attempt == 1)
-                    {
-                        if (loseResponse)
-                        {
-                            await context.Invoke();
-                        }
-
-                        throw new ApplicationException("Producer notification failed");
-                    }
-
-                    if (attempt == 2)
-                    {
-                        firstResumeStarted.SetResult();
-                        await failFirstResume.Task.WaitAsync(timeout.Token);
-                    }
-                    else if (attempt == 3)
-                    {
-                        await failSecondResume.Task.WaitAsync(timeout.Token);
-                    }
-                    else if (attempt == 5)
-                    {
-                        replacementStarted.SetResult();
-                        await rejectReplacement.Task.WaitAsync(timeout.Token);
-                    }
-
-                    if (attempt is 2 or 3 or 5)
-                    {
-                        throw (OrleansMessageRejectionException)RuntimeHelpers.GetUninitializedObject(typeof(OrleansMessageRejectionException));
-                    }
-
-                    recoveredFilter = (string?)context.Request.GetArgument(3);
-                }
-
-                await context.Invoke();
-            }));
-        builder.ConfigureClient(client => client.AddMemoryStreams<DefaultMemoryMessageBodySerializer>(provider));
-        await using var cluster = builder.Build();
-        await cluster.DeployAsync(TestContext.Current.CancellationToken);
-        timeout.CancelAfter(TimeSpan.FromSeconds(15));
-        var streamId = StreamId.Create("Recovery", Guid.NewGuid());
-        var stream = cluster.Client.GetStreamProvider(provider).GetStream<int>(streamId);
-        // Keep the pulling agent active and capture a token which predates the failed subscription.
+        await using var scenario = new Scenario();
+        await scenario.Deploy();
         var retained = new TaskCompletionSource<StreamSequenceToken?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var initial = await stream.SubscribeAsync((_, token) =>
+        var initial = await scenario.Stream.SubscribeAsync((_, token) =>
         {
             retained.TrySetResult(token);
             return Task.CompletedTask;
         });
-        await stream.OnNextAsync(0);
-        var start = await retained.Task.WaitAsync(timeout.Token);
+        await scenario.Stream.OnNextAsync(0);
+        var start = await retained.Task.WaitAsync(scenario.Timeout);
         Assert.NotNull(start);
 
-        using var diagnostics = StreamingDiagnosticObserver.Create(cluster);
-        var attached = diagnostics.WaitForSubscriptionAttachedAsync(streamId, provider, timeout.Token);
-        var observer = new GenericAsyncObserver<int>((_, _) => Task.CompletedTask, _ => Task.CompletedTask, () => Task.CompletedTask);
-        await Assert.ThrowsAsync<ApplicationException>(() => stream.SubscribeAsync(observer, token: null, filterData));
+        using var diagnostics = StreamingDiagnosticObserver.Create(scenario.Cluster);
+        var attached = diagnostics.WaitForSubscriptionAttachedAsync(scenario.Stream.StreamId, Provider, scenario.Timeout);
+        scenario.OnAdd = async context =>
+        {
+            if (loseResponse)
+            {
+                await context.Invoke();
+            }
+
+            throw new ApplicationException("Producer notification failed");
+        };
+        var observer = new GenericAsyncObserver<int>(Ignore, _ => Task.CompletedTask, () => Task.CompletedTask);
+        await Assert.ThrowsAsync<ApplicationException>(() => scenario.Stream.SubscribeAsync(observer, token: null, filterData));
         if (loseResponse)
         {
             await attached;
         }
 
-        var id = new QualifiedStreamId(provider, streamId);
-        var rendezvous = cluster.Client.GetGrain<IPubSubRendezvousGrain>(id.ToString());
-        var stored = Assert.Single(await rendezvous.GetAllSubscriptions(id, cancellationToken: timeout.Token), s => s.SubscriptionId != initial.HandleId);
-        var handle = Assert.Single(await stream.GetAllSubscriptionHandles(), h => h.HandleId != initial.HandleId);
-        var otherHandle = Assert.Single(await stream.GetAllSubscriptionHandles(), h => h.HandleId != initial.HandleId);
-        var json = new JsonGrainStorageSerializer(cluster.Client.ServiceProvider.GetRequiredService<OrleansJsonSerializer>());
+        var handle = Assert.Single(await scenario.Stream.GetAllSubscriptionHandles(), h => h.HandleId != initial.HandleId);
+        var json = new JsonGrainStorageSerializer(scenario.Cluster.Client.ServiceProvider.GetRequiredService<OrleansJsonSerializer>());
         var persisted = json.Deserialize<StreamSubscriptionHandle<int>>(json.Serialize(handle));
         Assert.NotNull(persisted);
-        var management = cluster.Client.GetGrain<IManagementGrain>(0);
-        await management.DeactivateGrain(rendezvous.GetGrainId(), timeout.Token);
-        var recovery = rendezvous.AsReference<IPubSubSubscriptionRecovery>();
-        var subscriptionId = GuidId.GetGuidId(stored.SubscriptionId);
-        await Assert.ThrowsAsync<InvalidOperationException>(() => recovery.ResumeConsumer(subscriptionId, default, hasResumeToken: false, timeout.Token));
-        legacyProducer = true;
-        await Assert.ThrowsAsync<NotSupportedException>(() => handle.ResumeAsync(observer));
-        legacyProducer = false;
-        Assert.Equal(1, attempts);
-        // Both handles target the same slot. The second rollback must not restore the failed first attempt.
-        var first = handle.ResumeAsync(observer);
-        await firstResumeStarted.Task.WaitAsync(timeout.Token);
-        var second = otherHandle.ResumeAsync(observer);
-        failFirstResume.SetResult();
-        await Assert.ThrowsAsync<OrleansMessageRejectionException>(() => first);
-        failSecondResume.SetResult();
-        await Assert.ThrowsAsync<OrleansMessageRejectionException>(() => second);
-        var consumer = Assert.IsType<StreamConsumer<int>>(Assert.IsType<StreamImpl<int>>(stream).GetConsumerInterface());
-        Assert.Equal(1, await consumer.DiagGetConsumerObserversCount());
-        Assert.Equal(1, await rendezvous.ProducerCount(id, timeout.Token));
-
-        var received = Channel.CreateUnbounded<int>();
-        Task Receive(int item, StreamSequenceToken? token) => received.Writer.WriteAsync(item, timeout.Token).AsTask();
-        var resumed = await persisted.ResumeAsync(Receive, start);
-        Assert.Equal(stored.SubscriptionId, resumed.HandleId);
+        await scenario.DeactivateRendezvous();
+        string? recoveredFilter = null;
+        scenario.OnResume = context =>
+        {
+            recoveredFilter = (string?)context.Request.GetArgument(3);
+            return context.Invoke();
+        };
+        var resumed = await persisted.ResumeAsync(scenario.Receive, start);
+        Assert.Equal(handle.HandleId, resumed.HandleId);
         Assert.Equal(filterData, recoveredFilter);
         Assert.Equal(resumed.HandleId, (await attached).SubscriptionId);
-        Assert.Equal(0, await received.Reader.ReadAsync(timeout.Token));
-        await recovery.ResumeConsumer(subscriptionId, stored.GrainId, hasResumeToken: false, timeout.Token);
-        Assert.Equal(4, attempts);
-
-        await stream.OnNextAsync(42);
-        Assert.Equal(42, await received.Reader.ReadAsync(timeout.Token));
-        var initialId = GuidId.GetGuidId(initial.HandleId);
-        await rendezvous.FaultSubscription(initialId, timeout.Token);
-        await Assert.ThrowsAsync<FaultedSubscriptionException>(() => recovery.ResumeConsumer(initialId, stored.GrainId, hasResumeToken: false, timeout.Token));
+        Assert.Equal(0, await scenario.Read());
+        await scenario.Stream.OnNextAsync(42);
+        Assert.Equal(42, await scenario.Read());
         await initial.UnsubscribeAsync();
-        await management.DeactivateGrain(rendezvous.GetGrainId(), timeout.Token);
-        var recovered = Assert.Single(await stream.GetAllSubscriptionHandles());
-        var stale = Assert.Single(await stream.GetAllSubscriptionHandles());
-        Assert.Equal(4, attempts);
-        var replacing = recovered.ResumeAsync(observer);
-        await replacementStarted.Task.WaitAsync(timeout.Token);
-        await stream.OnNextAsync(43);
-        await deliveryStarted.Task.WaitAsync(timeout.Token);
-        rejectReplacement.SetResult();
-        await Assert.ThrowsAsync<OrleansMessageRejectionException>(() => replacing);
-        Assert.Equal(43, await received.Reader.ReadAsync(timeout.Token));
+        await resumed.UnsubscribeAsync();
+    }
 
-        var replacement = await recovered.ResumeAsync(Receive);
-        Assert.Equal(6, attempts);
-        await stream.OnNextAsync(44);
-        Assert.Equal(44, await received.Reader.ReadAsync(timeout.Token));
-        Assert.Equal(loseResponse ? 3 : 2, handshakes);
-        rejectRemoval = true;
-        await Assert.ThrowsAsync<OrleansMessageRejectionException>(() => replacement.UnsubscribeAsync());
-        Assert.Equal(1, await rendezvous.ProducerCount(id, timeout.Token));
-        rejectRemoval = false;
+    [Fact]
+    public async Task OverlappingFailedResumesLeaveNoObserverAndAllowRetry()
+    {
+        await using var scenario = new Scenario();
+        await scenario.Deploy();
+        await scenario.WarmProducer();
+        scenario.OnAdd = _ => throw new ApplicationException("Producer notification failed");
+        await Assert.ThrowsAsync<ApplicationException>(() => scenario.Stream.SubscribeAsync(Ignore));
+        var handle = await scenario.GetHandle();
+        var other = await scenario.GetHandle();
+        scenario.OnResume = _ => throw new NotSupportedException("Legacy producer");
+        await Assert.ThrowsAsync<NotSupportedException>(() => handle.ResumeAsync(Ignore));
+
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reject = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        scenario.OnResume = async _ =>
+        {
+            started.TrySetResult();
+            await reject.Task.WaitAsync(scenario.Timeout);
+            throw Rejection();
+        };
+        var first = handle.ResumeAsync(Ignore);
+        await started.Task.WaitAsync(scenario.Timeout);
+        var second = other.ResumeAsync(Ignore);
+        reject.SetResult();
+        await Assert.ThrowsAsync<OrleansMessageRejectionException>(() => first);
+        await Assert.ThrowsAsync<OrleansMessageRejectionException>(() => second);
+        var consumer = Assert.IsType<StreamConsumer<int>>(Assert.IsType<StreamImpl<int>>(scenario.Stream).GetConsumerInterface());
+        Assert.Equal(0, await consumer.DiagGetConsumerObserversCount());
+        Assert.Equal(1, await scenario.Rendezvous.ProducerCount(scenario.Id, scenario.Timeout));
+
+        scenario.OnResume = null;
+        using var diagnostics = StreamingDiagnosticObserver.Create(scenario.Cluster);
+        var attached = diagnostics.WaitForSubscriptionAttachedAsync(scenario.Stream.StreamId, Provider, scenario.Timeout);
+        var resumed = await handle.ResumeAsync(scenario.Receive);
+        Assert.Equal(handle.HandleId, (await attached).SubscriptionId);
+        await scenario.Stream.OnNextAsync(42);
+        Assert.Equal(42, await scenario.Read());
+        await resumed.UnsubscribeAsync();
+    }
+
+    [Fact]
+    public async Task PublicationDuringFailedResumeReachesPriorObserver()
+    {
+        await using var scenario = new Scenario();
+        await scenario.Deploy();
+        await scenario.Stream.SubscribeAsync(scenario.Receive);
+        await scenario.Stream.OnNextAsync(42);
+        Assert.Equal(42, await scenario.Read());
+        await scenario.DeactivateRendezvous();
+        var recovered = await scenario.GetHandle();
+        var replacing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reject = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var delivering = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        scenario.OnResume = async _ =>
+        {
+            replacing.SetResult();
+            await reject.Task.WaitAsync(scenario.Timeout);
+            throw Rejection();
+        };
+        scenario.OnDelivery = context =>
+        {
+            var delivery = context.Invoke();
+            delivering.TrySetResult();
+            return delivery;
+        };
+
+        var attempt = recovered.ResumeAsync(Ignore);
+        await replacing.Task.WaitAsync(scenario.Timeout);
+        await scenario.Stream.OnNextAsync(43);
+        await delivering.Task.WaitAsync(scenario.Timeout);
+        reject.SetResult();
+        await Assert.ThrowsAsync<OrleansMessageRejectionException>(() => attempt);
+        Assert.Equal(43, await scenario.Read());
+
+        scenario.OnResume = null;
+        var replacement = await recovered.ResumeAsync(scenario.Receive);
+        await scenario.Stream.OnNextAsync(44);
+        Assert.Equal(44, await scenario.Read());
+        Assert.Equal(1, scenario.Handshakes);
         await replacement.UnsubscribeAsync();
-        await Assert.ThrowsAsync<InvalidOperationException>(() => stale.ResumeAsync(Receive));
-        Assert.Empty(await stream.GetAllSubscriptionHandles());
+    }
+
+    [Fact]
+    public async Task RejectedUnsubscribePreservesLiveProducerAndStaleHandleCannotRecreateSubscription()
+    {
+        await using var scenario = new Scenario();
+        await scenario.Deploy();
+        var active = await scenario.Stream.SubscribeAsync(scenario.Receive);
+        await scenario.Stream.OnNextAsync(42);
+        Assert.Equal(42, await scenario.Read());
+        var stale = await scenario.GetHandle();
+        scenario.OnRemove = _ => throw Rejection();
+        await Assert.ThrowsAsync<OrleansMessageRejectionException>(() => active.UnsubscribeAsync());
+        Assert.Equal(1, await scenario.Rendezvous.ProducerCount(scenario.Id, scenario.Timeout));
+        scenario.OnRemove = null;
+        await active.UnsubscribeAsync();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => stale.ResumeAsync(Ignore));
+        Assert.Empty(await scenario.Stream.GetAllSubscriptionHandles());
+    }
+
+    private static Task Ignore(int item, StreamSequenceToken? token) => Task.CompletedTask;
+
+    private static OrleansMessageRejectionException Rejection()
+        => (OrleansMessageRejectionException)RuntimeHelpers.GetUninitializedObject(typeof(OrleansMessageRejectionException));
+
+    private sealed class Scenario : IAsyncDisposable
+    {
+        private readonly CancellationTokenSource _timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        private readonly Channel<int> _received = Channel.CreateUnbounded<int>();
+        private int _handshakes;
+
+        public Scenario()
+        {
+            var builder = new InProcessTestClusterBuilder(1);
+            builder.ConfigureSilo((_, silo) => silo
+                .AddMemoryGrainStorage("PubSubStore")
+                .AddMemoryStreams<DefaultMemoryMessageBodySerializer>(Provider)
+                .AddOutgoingGrainCallFilter(Invoke));
+            builder.ConfigureClient(client => client.AddMemoryStreams<DefaultMemoryMessageBodySerializer>(Provider));
+            Cluster = builder.Build();
+        }
+
+        public Func<IOutgoingGrainCallContext, Task>? OnRegisterProducer { get; set; }
+        public Func<IOutgoingGrainCallContext, Task>? OnAdd { get; set; }
+        public Func<IOutgoingGrainCallContext, Task>? OnResume { get; set; }
+        public Func<IOutgoingGrainCallContext, Task>? OnDelivery { get; set; }
+        public Func<IOutgoingGrainCallContext, Task>? OnRemove { get; set; }
+        public InProcessTestCluster Cluster { get; }
+        public CancellationToken Timeout => _timeout.Token;
+        public int Handshakes => Volatile.Read(ref _handshakes);
+        public QualifiedStreamId Id { get; } = new(Provider, StreamId.Create("Recovery", Guid.NewGuid()));
+        public IAsyncStream<int> Stream { get; private set; } = null!;
+        public IPubSubRendezvousGrain Rendezvous => Cluster.Client.GetGrain<IPubSubRendezvousGrain>(Id.ToString());
+
+        public async Task Deploy()
+        {
+            await Cluster.DeployAsync(Timeout);
+            _timeout.CancelAfter(TimeSpan.FromSeconds(15));
+            Stream = Cluster.Client.GetStreamProvider(Provider).GetStream<int>(Id.StreamId);
+        }
+
+        public async Task WarmProducer()
+        {
+            using var diagnostics = StreamingDiagnosticObserver.Create(Cluster);
+            var registered = diagnostics.WaitForPullingAgentStreamRegisteredAsync(Id.StreamId, Provider, Timeout);
+            await Stream.OnNextAsync(0);
+            await registered;
+        }
+
+        public Task DeactivateRendezvous()
+            => Cluster.Client.GetGrain<IManagementGrain>(0).DeactivateGrain(Rendezvous.GetGrainId(), Timeout);
+        public async Task<StreamSubscriptionHandle<int>> GetHandle() => Assert.Single(await Stream.GetAllSubscriptionHandles());
+        public Task Receive(int item, StreamSequenceToken? token) => _received.Writer.WriteAsync(item, Timeout).AsTask();
+        public ValueTask<int> Read() => _received.Reader.ReadAsync(Timeout);
+
+        private Task Invoke(IOutgoingGrainCallContext context)
+        {
+            var method = context.Request.GetMethodName();
+            if (method == nameof(IStreamConsumerExtension.GetSequenceToken))
+            {
+                Interlocked.Increment(ref _handshakes);
+            }
+
+            var filter = method switch
+            {
+                nameof(IPubSubRendezvousGrain.RegisterProducer) => OnRegisterProducer,
+                nameof(IStreamProducerExtension.AddSubscriber) => OnAdd,
+                nameof(IStreamProducerExtension.ResumeSubscriber) => OnResume,
+                nameof(IStreamConsumerExtension.DeliverBatch) => OnDelivery,
+                nameof(IStreamProducerExtension.RemoveSubscriber) => OnRemove,
+                _ => null
+            };
+            return filter is null ? context.Invoke() : filter(context);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            _timeout.Cancel();
+            await Cluster.DisposeAsync();
+            _timeout.Dispose();
+        }
     }
 }
