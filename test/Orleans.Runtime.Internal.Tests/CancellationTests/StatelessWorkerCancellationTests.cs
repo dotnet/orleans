@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
+using System.Threading.Channels;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Time.Testing;
 using NSubstitute;
 using Orleans.CodeGeneration;
 using Orleans.Concurrency;
@@ -21,15 +23,33 @@ public sealed class StatelessWorkerCancellationTests(StatelessWorkerCancellation
 {
     public sealed class Fixture : BaseInProcessTestClusterFixture
     {
+        internal RetryClock Clock { get; } = new();
+
         protected override void ConfigureTestCluster(InProcessTestClusterBuilder builder)
         {
             builder.Options.InitialSilosCount = 1;
             builder.ConfigureSilo((_, silo) =>
             {
+                silo.Services.AddKeyedSingleton<TimeProvider>(TimeProviderNames.Grains, Clock);
                 silo.Services.AddSingleton<StatelessWorkerCancellationProbes>();
                 silo.Configure<StatelessWorkerOptions>(options => options.RemoveIdleWorkers = false);
             });
         }
+    }
+
+    internal sealed class RetryClock : FakeTimeProvider
+    {
+        private readonly Channel<TimeSpan> _scheduled = Channel.CreateUnbounded<TimeSpan>();
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = base.CreateTimer(callback, state, dueTime, period);
+            if (dueTime == TimeSpan.FromSeconds(1)) _scheduled.Writer.TryWrite(dueTime);
+            return timer;
+        }
+
+        public Task<TimeSpan> WaitForRetry(CancellationToken token) =>
+            _scheduled.Reader.ReadAsync(token).AsTask().WaitAsync(TimeSpan.FromSeconds(10), token);
     }
 
     [Theory, TestCategory("BVT"), TestCategory("Cancellation"), TestCategory("StatelessWorker")]
@@ -74,59 +94,46 @@ public sealed class StatelessWorkerCancellationTests(StatelessWorkerCancellation
     }
 
     [Theory, TestCategory("BVT"), TestCategory("Cancellation"), TestCategory("StatelessWorker")]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task CancellationBeforeDeliveryFindsANewWorker(bool replaceContext)
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task CancellationRetryFindsANewWorker(bool oneWay, bool replaceContext)
     {
         var token = TestContext.Current.CancellationToken;
         var silo = fixture.HostedCluster.Silos[0];
         var reference = fixture.GrainFactory.GetGrain<IStatelessWorkerCancellationGrain>(Guid.NewGuid());
         var context = Assert.IsType<StatelessWorkerGrainContext>(
             silo.ServiceProvider.GetRequiredService<Catalog>().GetOrCreateActivation(reference.GetGrainId(), []));
-        if (replaceContext)
-        {
-            var id = Guid.NewGuid();
-            silo.ServiceProvider.GetRequiredService<StatelessWorkerCancellationProbes>().Get(id).Release.SetResult();
-            await reference.Wait(id, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10), token);
-        }
-
-        var request = Substitute.For<IInvokable>();
-        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var messageId = CorrelationId.GetNext();
         var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var release = new TaskCompletionSource<Response>(TaskCreationOptions.RunContinuationsAsynchronously);
-        request.GetInterfaceType().Returns(typeof(IStatelessWorkerCancellationGrain));
-        request.GetInterfaceName().Returns(typeof(IStatelessWorkerCancellationGrain).FullName!);
-        request.GetMethodName().Returns(nameof(IStatelessWorkerCancellationGrain.Wait));
-        request.GetActivityName().Returns("StatelessWorkerCancellationGrain/Wait");
-        request.GetMethod().Returns(typeof(IStatelessWorkerCancellationGrain).GetMethod(nameof(IStatelessWorkerCancellationGrain.Wait))!);
-        request.IsCancellable.Returns(true);
-        request.Invoke().Returns(_ =>
-        {
-            started.TrySetResult();
-            return new ValueTask<Response>(release.Task);
-        });
-        request.TryCancel().Returns(_ =>
-        {
-            cancelled.TrySetResult();
-            return true;
-        });
-        var message = silo.ServiceProvider.GetRequiredService<MessageFactory>().CreateMessage(request, InvokeMethodOptions.None);
-        message.SetInfiniteTimeToLive();
-        message.SendingGrain = reference.GetGrainId();
-        message.TargetGrain = reference.GetGrainId();
-        message.SendingSilo = silo.SiloAddress;
-        message.TargetSilo = silo.SiloAddress;
-        var cancellation = ((IGrainCallCancellationExtension)context).CancelRequestAsync(message.SendingGrain, message.Id, token).AsTask();
+        var previous = new TaskCompletionSource<Response>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var current = new TaskCompletionSource<Response>(TaskCreationOptions.RunContinuationsAsynchronously);
         try
         {
             if (replaceContext)
+            {
+                // Model a stale match: the first worker cannot cancel and the call moves before the retry.
+                await Deliver(previous, () => false);
+            }
+
+            var target = oneWay
+                ? silo.ServiceProvider.GetRequiredService<IInternalGrainFactory>().GetGrain<IGrainCallCancellationExtension>(reference.GetGrainId())
+                : (IGrainCallCancellationExtension)context;
+            var cancellation = target.CancelRequestAsync(reference.GetGrainId(), messageId, oneWay ? CancellationToken.None : token).AsTask();
+            var delay = await fixture.Clock.WaitForRetry(token);
+            if (oneWay)
+            {
+                await cancellation.WaitAsync(TimeSpan.FromSeconds(10), token);
+                Assert.False(fixture.HostedCluster.TryGetGrainContext(reference.GetGrainId(), out _));
+            }
+            else if (replaceContext)
             {
                 using var collector = new DiagnosticEventCollector(StatelessWorkerEvents.ListenerName);
                 var terminated = collector.WaitForEventAsync(
                     nameof(StatelessWorkerEvents.ContextTerminated),
                     evt => evt.Payload is StatelessWorkerEvents.ContextTerminated data && ReferenceEquals(data.Context, context),
                     TimeSpan.FromSeconds(10), token);
-                // Deactivation is queued behind the first scan. Late delivery goes to the replacement.
+                previous.SetResult(Response.Completed);
                 context.Deactivate(new(DeactivationReasonCode.RuntimeRequested, "Replace worker"), token);
                 await terminated;
             }
@@ -136,19 +143,46 @@ public sealed class StatelessWorkerCancellationTests(StatelessWorkerCancellation
                 await context.Deactivated.WaitAsync(TimeSpan.FromSeconds(10), token);
             }
 
-            Assert.False(cancellation.IsCompleted);
-            context.ReceiveMessage(message);
-            await started.Task.WaitAsync(TimeSpan.FromSeconds(10), token);
+            await Deliver(current, cancelled.TrySetResult);
+            fixture.Clock.Advance(delay);
             await cancellation.WaitAsync(TimeSpan.FromSeconds(10), token);
-            Assert.True(cancelled.Task.IsCompletedSuccessfully);
+            await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(10), token);
         }
         finally
         {
-            release.TrySetResult(Response.FromResult<object?>(null));
-            if (fixture.HostedCluster.TryGetGrainContext(reference.GetGrainId(), out var current))
+            previous.TrySetResult(Response.Completed);
+            current.TrySetResult(Response.Completed);
+            if (fixture.HostedCluster.TryGetGrainContext(reference.GetGrainId(), out var owner))
             {
-                await Assert.IsType<StatelessWorkerGrainContext>(current).DisposeAsync();
+                await Assert.IsType<StatelessWorkerGrainContext>(owner).DisposeAsync();
             }
+        }
+
+        Task Deliver(TaskCompletionSource<Response> release, Func<bool> tryCancel)
+        {
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var request = Substitute.For<IInvokable>();
+            request.GetInterfaceType().Returns(typeof(IStatelessWorkerCancellationGrain));
+            request.GetInterfaceName().Returns(typeof(IStatelessWorkerCancellationGrain).FullName!);
+            request.GetMethodName().Returns(nameof(IStatelessWorkerCancellationGrain.Wait));
+            request.GetActivityName().Returns("StatelessWorkerCancellationGrain/Wait");
+            request.GetMethod().Returns(typeof(IStatelessWorkerCancellationGrain).GetMethod(nameof(IStatelessWorkerCancellationGrain.Wait))!);
+            request.IsCancellable.Returns(true);
+            request.Invoke().Returns(_ =>
+            {
+                started.SetResult();
+                return new ValueTask<Response>(release.Task);
+            });
+            request.TryCancel().Returns(_ => tryCancel());
+            var message = silo.ServiceProvider.GetRequiredService<MessageFactory>().CreateMessage(request, InvokeMethodOptions.None);
+            message.Id = messageId;
+            message.SetInfiniteTimeToLive();
+            message.SendingGrain = reference.GetGrainId();
+            message.TargetGrain = reference.GetGrainId();
+            message.SendingSilo = silo.SiloAddress;
+            message.TargetSilo = silo.SiloAddress;
+            context.ReceiveMessage(message);
+            return started.Task.WaitAsync(TimeSpan.FromSeconds(10), token);
         }
     }
 
@@ -173,6 +207,11 @@ public sealed class StatelessWorkerCancellationTests(StatelessWorkerCancellation
         message.SetInfiniteTimeToLive();
 
         context.ReceiveMessage(message);
+        for (var i = 0; i < 3; i++)
+        {
+            fixture.Clock.Advance(await fixture.Clock.WaitForRetry(token));
+        }
+
         await disposed.Task.WaitAsync(TimeSpan.FromSeconds(10), token);
         request.Received(1).Dispose();
         Assert.Null(message.BodyObject);

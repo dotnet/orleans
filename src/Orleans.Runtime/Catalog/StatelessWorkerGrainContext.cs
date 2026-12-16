@@ -5,6 +5,7 @@ using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
@@ -181,12 +182,9 @@ internal partial class StatelessWorkerGrainContext : IGrainContext, IAsyncDispos
                         case WorkItemType.CollectIdleWorkers:
                             CollectIdleWorkers();
                             break;
-                        case WorkItemType.FindRequest:
-                            {
-                                var state = (FindRequestWorkItemState)workItem.State;
-                                state.Completion.TrySetResult(_workers.Find(worker => worker.HasRequest(state.SenderGrainId, state.MessageId)));
-                                break;
-                            }
+                        case WorkItemType.GetWorkers:
+                            ((TaskCompletionSource<ActivationData[]>)workItem.State).SetResult(_workers.ToArray());
+                            break;
                         default:
                             throw new NotSupportedException($"Work item of type {workItem.Type} is not supported");
                     }
@@ -298,15 +296,19 @@ internal partial class StatelessWorkerGrainContext : IGrainContext, IAsyncDispos
     async ValueTask IGrainCallCancellationExtension.CancelRequestAsync(
         GrainId senderGrainId, CorrelationId messageId, CancellationToken cancellationToken)
     {
-        var worker = await FindRequestWorkerAsync(senderGrainId, messageId, cancellationToken);
-        if (worker is not null)
+        await foreach (var worker in FindRequestWorkersAsync(senderGrainId, messageId, cancellationToken))
         {
-            await ((IGrainCallCancellationExtension)worker).CancelRequestAsync(senderGrainId, messageId, cancellationToken);
+            // Ownership may have changed between the header scan and this turn.
+            if (await worker.TryCancelRequestAsync(senderGrainId, messageId, cancellationToken))
+            {
+                return;
+            }
         }
     }
 
     private async Task ForwardCancellationAsync(Message message)
     {
+        var cancellationId = message.Id;
         IInvokable? request = null;
         var forwarded = false;
         try
@@ -319,18 +321,18 @@ internal partial class StatelessWorkerGrainContext : IGrainContext, IAsyncDispos
                 throw new NotSupportedException($"Cancellation message body is not invokable: {message}.");
             }
 
-            var worker = await FindRequestWorkerAsync(
-                (GrainId)request.GetArgument(0)!, (CorrelationId)request.GetArgument(1)!, CancellationToken.None);
-            if (worker is not null)
+            await foreach (var worker in FindRequestWorkersAsync(
+                (GrainId)request.GetArgument(0)!, (CorrelationId)request.GetArgument(1)!, CancellationToken.None))
             {
                 // Invoke on the owning activation's scheduler through the normal message path.
                 forwarded = true;
                 worker.ReceiveMessage(message);
+                return;
             }
         }
         catch (Exception exception)
         {
-            LogErrorInMessageLoop(_shared.Shared.Logger, exception);
+            LogCancellationForwardingFailed(_shared.Shared.Logger, exception, GrainId, cancellationId);
         }
         finally
         {
@@ -342,8 +344,8 @@ internal partial class StatelessWorkerGrainContext : IGrainContext, IAsyncDispos
         }
     }
 
-    private async ValueTask<ActivationData?> FindRequestWorkerAsync(
-        GrainId senderGrainId, CorrelationId messageId, CancellationToken cancellationToken)
+    private async IAsyncEnumerable<ActivationData> FindRequestWorkersAsync(
+        GrainId senderGrainId, CorrelationId messageId, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         // Late delivery can create a replacement after the last worker exits. Follow the current
         // registration on every attempt without creating a context just for cancellation.
@@ -353,13 +355,21 @@ internal partial class StatelessWorkerGrainContext : IGrainContext, IAsyncDispos
             cancellationToken.ThrowIfCancellationRequested();
             if (catalog.TryGetGrainContext(GrainId, out var current) && current is StatelessWorkerGrainContext context)
             {
-                var completion = new TaskCompletionSource<ActivationData?>(TaskCreationOptions.RunContinuationsAsynchronously);
-                context.EnqueueWorkItem(WorkItemType.FindRequest, new FindRequestWorkItemState(senderGrainId, messageId, completion));
-                if (await completion.Task is { } worker) return worker;
+                // Keep queue scans off the wrapper's dispatch loop.
+                var completion = new TaskCompletionSource<ActivationData[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+                context.EnqueueWorkItem(WorkItemType.GetWorkers, completion);
+                foreach (var worker in await completion.Task)
+                {
+                    if (worker.HasRequest(senderGrainId, messageId))
+                    {
+                        yield return worker;
+                        break;
+                    }
+                }
             }
 
-            if (attempt == 3) return null;
-            await Task.Delay(1_000, cancellationToken);
+            if (attempt == ActivationData.CancellationRetryCount) yield break;
+            await Task.Delay(ActivationData.CancellationRetryDelay, _shared.Shared.Runtime.TimeProvider, cancellationToken);
         }
     }
 
@@ -515,13 +525,12 @@ internal partial class StatelessWorkerGrainContext : IGrainContext, IAsyncDispos
         DisposeAsync,
         OnDestroyActivation,
         CollectIdleWorkers,
-        FindRequest
+        GetWorkers
     }
 
     private record ActivateWorkItemState(Dictionary<string, object>? RequestContext, CancellationToken CancellationToken);
     private record DeactivateWorkItemState(DeactivationReason DeactivationReason, CancellationToken CancellationToken);
     private record DeactivatedTaskWorkItemState(TaskCompletionSource Completion);
-    private record FindRequestWorkItemState(GrainId SenderGrainId, CorrelationId MessageId, TaskCompletionSource<ActivationData?> Completion);
     private record DisposeAsyncWorkItemState { public static readonly DisposeAsyncWorkItemState Instance = new(); }
 
     [LoggerMessage(
@@ -529,6 +538,12 @@ internal partial class StatelessWorkerGrainContext : IGrainContext, IAsyncDispos
         Message = "Error in stateless worker message loop."
     )]
     private static partial void LogErrorInMessageLoop(ILogger logger, Exception exception);
+
+    [LoggerMessage(
+        Level = LogLevel.Error,
+        Message = "Failed to forward cancellation message {MessageId} for stateless worker grain {GrainId}."
+    )]
+    private static partial void LogCancellationForwardingFailed(ILogger logger, Exception exception, GrainId grainId, CorrelationId messageId);
 
     [LoggerMessage(
         Level = LogLevel.Warning,
