@@ -124,4 +124,19 @@ public sealed class TransactionInfoBoundaryTests
         var aborted = Assert.IsType<OrleansTransactionAbortedException>(transaction.MustAbort(serializer));
         Assert.Equal("first failure", Assert.IsType<InvalidOperationException>(aborted.InnerException).Message);
     }
+
+    [Fact]
+    public void RecordException_RecordsAbortWhenExceptionCannotBeSerialized()
+    {
+        using var services = new ServiceCollection().AddSerializer().BuildServiceProvider();
+        var serializer = services.GetRequiredService<Serializer<OrleansTransactionAbortedException>>();
+        var transaction = new TransactionInfo();
+
+        transaction.RecordException(new UnserializableException("unserializable failure"), serializer);
+
+        var aborted = Assert.IsType<OrleansTransactionAbortedException>(transaction.MustAbort(serializer));
+        Assert.Contains("unserializable failure", aborted.Message);
+    }
+
+    private sealed class UnserializableException(string message) : Exception(message);
 }

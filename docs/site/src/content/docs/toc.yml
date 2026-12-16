@@ -156,6 +156,14 @@ items:
         href: host/configuration-guide/serialization-immutability.md
       - name: Configure serialization
         href: host/configuration-guide/serialization-configuration.md
+      - name: MessagePack serialization
+        href: host/configuration-guide/serialization-messagepack.md
+      - name: Protocol Buffers serialization
+        href: host/configuration-guide/serialization-protobuf.md
+      - name: System.Text.Json serialization
+        href: host/configuration-guide/serialization-system-text-json.md
+      - name: Newtonsoft.Json serialization
+        href: host/configuration-guide/serialization-newtonsoft-json.md
       - name: Compile-time serializer contexts
         href: host/configuration-guide/serializer-contexts.md
       - name: Customize serialization

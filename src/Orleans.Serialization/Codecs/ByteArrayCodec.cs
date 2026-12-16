@@ -59,7 +59,6 @@ namespace Orleans.Serialization.Codecs
             return result!;
         }
 
-        [MethodImpl(MethodImplOptions.NoInlining)]
         private static void ThrowInvalidSizeException(uint numBytes) => throw new IndexOutOfRangeException(
             $"The declared BitArray length, {numBytes} bytes, exceeds the maximum supported length.");
 
@@ -475,7 +474,6 @@ namespace Orleans.Serialization.Codecs
         }
 
         [System.Diagnostics.CodeAnalysis.DoesNotReturn]
-        [MethodImpl(MethodImplOptions.NoInlining)]
         private static void ThrowInvalidSizeException(uint length) => throw new IndexOutOfRangeException(
             $"The declared PooledBuffer length, {length}, exceeds the maximum supported length, {int.MaxValue}.");
     }

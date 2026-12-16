@@ -108,8 +108,8 @@ public class HotReloadCodegenTests
 
         Assert.Contains("private extern static ref string accessField_0(global::TestProject.Greeting instance);", codec);
         Assert.DoesNotContain("Utilities.FieldAccessor", codec);
-        Assert.Contains("private readonly global::Orleans.Serialization.Codecs.ListCodec<int> _codec_List_Int32_", codec);
-        Assert.Contains("private readonly global::System.Type _type_List_Int32_", codec);
+        Assert.Contains("private readonly global::Orleans.Serialization.Codecs.ListCodec<int> _codec1", codec);
+        Assert.Contains("private readonly global::System.Type _type1", codec);
         Assert.Contains("= typeof(global::System.Collections.Generic.List<int>);", codec);
         Assert.DoesNotContain("_codecProvider", codec);
         Assert.DoesNotContain("??=", codec);
@@ -125,9 +125,13 @@ public class HotReloadCodegenTests
         var options = propertyValue is null ? null : new Dictionary<string, string> { [HotReloadProperty] = propertyValue };
         var generated = await Generate(GreetingV2, level, options);
         var codec = GetClass(generated, "Codec_Greeting").NormalizeWhitespace().ToFullString();
+        var copier = GetClass(generated, "Copier_Greeting").NormalizeWhitespace().ToFullString();
 
         Assert.Equal(expectLazy, codec.Contains("_codecProvider", StringComparison.Ordinal));
         Assert.Equal(expectLazy, codec.Contains("??=", StringComparison.Ordinal));
+        Assert.Contains(expectLazy ? "_codec_List_Int32_" : " _codec0;", codec);
+        Assert.Contains(expectLazy ? "_copier_List_Int32_" : " _copier0;", copier);
+        Assert.Contains(expectLazy ? ", typeof(global::System.Collections.Generic.List<int>), " : ", _type1, ", codec);
     }
 
     [Fact]
@@ -170,7 +174,7 @@ public class HotReloadCodegenTests
             }
             """;
 
-        var (generated, outputCompilation) = await GenerateAndCompile(code, OptimizationLevel.Release);
+        var (generated, outputCompilation) = await GenerateAndCompile(code, OptimizationLevel.Release, EnableHotReload());
         Assert.Empty(outputCompilation.GetDiagnostics(TestContext.Current.CancellationToken).Where(d => d.Severity == DiagnosticSeverity.Error));
 
         var codecFields = GetClass(generated, "Codec_Holder").Members

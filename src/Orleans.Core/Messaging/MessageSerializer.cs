@@ -20,6 +20,7 @@ namespace Orleans.Runtime.Messaging
         private const int FramingLength = Message.LENGTH_HEADER_SIZE;
         private const int MessageSizeHint = 4096;
         private const int MaxRequestContextInitialCapacity = 1024;
+        private const int MaxWellKnownRequestContextKeyLength = 11;
         private readonly Dictionary<Type, ResponseCodec> _rawResponseCodecs = [];
         private readonly CodecProvider _codecProvider;
         private readonly IFieldCodec<GrainAddressCacheUpdate> _activationAddressCodec;
@@ -361,23 +362,6 @@ namespace Orleans.Runtime.Messaging
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static string? ReadString<TInput>(ref Reader<TInput> reader)
-        {
-            var length = (int)reader.ReadVarUInt32() - 1;
-            if (length <= 0)
-            {
-                if (length < 0)
-                {
-                    return null;
-                }
-
-                return string.Empty;
-            }
-
-            return StringCodec.ReadRaw(ref reader, (uint)length);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static void WriteString<TBufferWriter>(ref Writer<TBufferWriter> writer, string value) where TBufferWriter : IBufferWriter<byte>
         {
             if (value is null)
@@ -407,15 +391,45 @@ namespace Orleans.Runtime.Messaging
             var result = new Dictionary<string, object>(GetRequestContextInitialCapacity(size));
             for (var i = 0; i < size; i++)
             {
-                var key = ReadString(ref reader);
+                var key = ReadRequestContextKey(ref reader);
                 var value = ObjectCodec.ReadValue(ref reader, reader.ReadFieldHeader())!;
-
-                Debug.Assert(key is not null);
                 result.Add(key, value);
             }
 
             return result;
         }
+
+        // Request context keys are read on every message. Return the existing instances of keys which are present on most
+        // messages instead of decoding a new string each time.
+        private static string ReadRequestContextKey<TInput>(ref Reader<TInput> reader)
+        {
+            var rawLength = reader.ReadVarUInt32();
+            if (rawLength <= 1)
+            {
+                return rawLength == 1 ? string.Empty : ThrowNullRequestContextKey();
+            }
+
+            var length = rawLength - 1;
+            if (length <= MaxWellKnownRequestContextKeyLength && reader.TryReadBytes((int)length, out var bytes))
+            {
+                return GetWellKnownRequestContextKey(bytes) ?? Encoding.UTF8.GetString(bytes);
+            }
+
+            return StringCodec.ReadRaw(ref reader, length);
+        }
+
+        private static string ThrowNullRequestContextKey() => throw new InvalidMessageFrameException("A request context key cannot be null.");
+
+        private static string? GetWellKnownRequestContextKey(ReadOnlySpan<byte> key) => key.Length switch
+        {
+            // W3C Trace Context and Baggage, as injected by DistributedContextPropagator.
+            11 when key.SequenceEqual("traceparent"u8) => "traceparent",
+            10 when key.SequenceEqual("tracestate"u8) => "tracestate",
+            7 when key.SequenceEqual("baggage"u8) => "baggage",
+            4 when key.SequenceEqual("#CCR"u8) => RequestContext.CALL_CHAIN_REENTRANCY_HEADER,
+            4 when key.SequenceEqual("Ping"u8) => RequestContext.PING_APPLICATION_HEADER,
+            _ => null,
+        };
 
         internal static int GetRequestContextInitialCapacity(int size) => size > MaxRequestContextInitialCapacity ? MaxRequestContextInitialCapacity : size;
 

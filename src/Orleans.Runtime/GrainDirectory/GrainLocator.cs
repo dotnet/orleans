@@ -50,7 +50,13 @@ namespace Orleans.Runtime.GrainDirectory
             }
         }
 
-        public Task Unregister(GrainAddress address, UnregistrationCause cause) => GetGrainLocator(address.GrainId.Type).Unregister(address, cause);
+        public Task Unregister(GrainAddress address, UnregistrationCause cause, CancellationToken cancellationToken = default)
+        {
+            var grainLocator = GetGrainLocator(address.GrainId.Type);
+            return grainLocator is CachedGrainLocator cachedGrainLocator
+                ? cachedGrainLocator.Unregister(address, cause, cancellationToken)
+                : grainLocator.Unregister(address, cause).WaitAsync(cancellationToken);
+        }
 
         public bool TryLookupInCache(GrainId grainId, [NotNullWhen(true)] out GrainAddress? address) => GetGrainLocator(grainId.Type).TryLookupInCache(grainId, out address);
 

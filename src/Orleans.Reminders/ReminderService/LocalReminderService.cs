@@ -13,6 +13,7 @@ using Orleans.Runtime.ConsistentRing;
 using Orleans.Runtime.Internal;
 using Orleans.Runtime.MembershipService;
 using Orleans.Runtime.Scheduler;
+using ReminderRange = Orleans.Runtime.GrainDirectory.RingRange;
 
 namespace Orleans.Runtime.ReminderService
 {
@@ -41,6 +42,8 @@ namespace Orleans.Runtime.ReminderService
         private Task reconciliationTask = Task.CompletedTask;
         private uint initialReadCallCount = 0;
         private Task? runTask;
+        private List<ReminderRange> pendingRanges = [];
+        private Task rangeReadTask = Task.CompletedTask;
         private readonly object _deliveryLock = new();
         private bool _isDeliveringReminders;
         private AdmissionGate? _deliveryGate;
@@ -221,8 +224,14 @@ namespace Orleans.Runtime.ReminderService
                 await task;
             }
 
-            // For a graceful shutdown, also handover reminder responsibilities to new owner, and update the ReminderTable
-            // currently, this is taken care of by periodically reading the reminder table
+            try
+            {
+                await rangeReadTask;
+            }
+            catch (Exception exception)
+            {
+                LogWarningReadingReminders(exception);
+            }
         }
 
         public async Task<IGrainReminder> RegisterOrUpdateReminder(GrainId grainId, string reminderName, TimeSpan dueTime, TimeSpan period)
@@ -386,22 +395,100 @@ namespace Orleans.Runtime.ReminderService
 
             if (StoppedCancellationTokenSource.IsCancellationRequested) return Task.CompletedTask;
 
-            var tasks = new List<Task>();
-            RemoveOutOfRangeReminders(tasks);
+            // A full refresh subsumes queued work, while the in-flight read finishes before it starts.
+            pendingRanges = GetRanges(RingRange);
+            return ReconcilePendingRanges();
+        }
 
-            // Refreshes use even sequence values. Local writes use the following odd value, so they can supersede
-            // this snapshot without advancing the refresh generation. A newer refresh advances by two and causes
-            // all older refresh results to be discarded.
-            var cachedSequence = localTableSequence += 2;
-            var rangeSerialNumberCopy = RangeSerialNumber;
-            LogTraceRingRange(RingRange, RangeSerialNumber, localReminders.Count);
-            foreach (var range in RangeFactory.GetSubRanges(RingRange))
+        private Task ReconcilePendingRanges()
+        {
+            CheckRuntimeContext();
+            if (rangeReadTask.IsCompleted)
             {
-                tasks.Add(ReadAndReconcileRange(range, rangeSerialNumberCopy, cachedSequence));
+                rangeReadTask = ReadPendingRanges();
             }
-            var task = Task.WhenAll(tasks);
-            if (logger.IsEnabled(LogLevel.Trace)) task.ContinueWith(_ => PrintReminders(), TaskContinuationOptions.OnlyOnRanToCompletion | TaskContinuationOptions.ExecuteSynchronously);
-            return task;
+
+            return rangeReadTask;
+        }
+
+        private async Task ReadPendingRanges()
+        {
+            LogTraceRingRange(RingRange, RangeSerialNumber, localReminders.Count);
+            while (pendingRanges.Count > 0 && !StoppedCancellationTokenSource.IsCancellationRequested)
+            {
+                var range = pendingRanges[0];
+                pendingRanges.RemoveAt(0);
+                var rangeSerialNumber = RangeSerialNumber;
+                // Local mutations use the following odd value and win over this snapshot.
+                var sequence = localTableSequence += 2;
+                try
+                {
+                    await ReadAndReconcileRange(
+                        (ISingleRange)RangeFactory.CreateRange(range.Start, range.End),
+                        rangeSerialNumber,
+                        sequence);
+                }
+                catch
+                {
+                    RequeueOwnedRange(range);
+                    throw;
+                }
+
+                if (rangeSerialNumber != RangeSerialNumber)
+                {
+                    // The snapshot was discarded. Preserve coverage even across loss and reacquisition.
+                    RequeueOwnedRange(range);
+                }
+            }
+
+            if (logger.IsEnabled(LogLevel.Trace))
+            {
+                PrintReminders();
+            }
+        }
+
+        private void RequeueOwnedRange(ReminderRange range)
+        {
+            var owned = GetRanges(RingRange).SelectMany(range.Intersections).ToList();
+            AddPendingRanges(owned);
+        }
+
+        private void AddPendingRanges(List<ReminderRange> ranges)
+        {
+            foreach (var addition in ExceptRanges(ranges, pendingRanges))
+            {
+                var range = addition;
+                for (var i = 0; i < pendingRanges.Count; i++)
+                {
+                    var pending = pendingRanges[i];
+                    if (range.End == pending.Start || pending.End == range.Start)
+                    {
+                        var start = range.End == pending.Start ? range.Start : pending.Start;
+                        var end = range.End == pending.Start ? pending.End : range.End;
+                        range = start == end ? ReminderRange.Full : ReminderRange.Create(start, end);
+                        pendingRanges.RemoveAt(i);
+                        // Merging can bridge another queued interval, including across zero.
+                        i = -1;
+                    }
+                }
+
+                pendingRanges.Add(range);
+            }
+        }
+
+        private static List<ReminderRange> GetRanges(IRingRange range)
+            => RangeFactory.GetSubRanges(range)
+                .Select(static r => r.Begin == r.End ? ReminderRange.Full : ReminderRange.Create(r.Begin, r.End))
+                .ToList();
+
+        private static List<ReminderRange> ExceptRanges(List<ReminderRange> ranges, List<ReminderRange> excluded)
+        {
+            foreach (var range in excluded)
+            {
+                ranges = ranges.SelectMany(r => r.Difference(range)).ToList();
+            }
+
+            return ranges;
         }
 
         internal Task<Task> TestOnlyStartRefresh() => QueueRefresh();
@@ -478,15 +565,28 @@ namespace Orleans.Runtime.ReminderService
         {
             CheckRuntimeContext();
 
-            _ = base.OnRangeChange(oldRange, newRange, increased);
-            var status = Status;
-            if (status == GrainServiceStatus.Started)
+            var previousRanges = GetRanges(RingRange);
+            var newRanges = GetRanges(newRange);
+            var acquired = ExceptRanges(newRanges, previousRanges);
+            var released = ExceptRanges(previousRanges, newRanges);
+            var tasks = new List<Task>();
+            if (acquired.Count > 0 || released.Count > 0)
             {
-                return ReadAndUpdateReminders();
+                _ = base.OnRangeChange(oldRange, newRange, increased);
+                pendingRanges = pendingRanges.SelectMany(r => newRanges.SelectMany(r.Intersections)).ToList();
+                AddPendingRanges(acquired);
+                RemoveOutOfRangeReminders(tasks);
+            }
+
+            var status = Status;
+            if (status == GrainServiceStatus.Started || (status == GrainServiceStatus.Booting && initialReadCallCount > 0))
+            {
+                tasks.Add(ReconcilePendingRanges());
+                return Task.WhenAll(tasks);
             }
 
             LogIgnoringRangeChange(status);
-            return Task.CompletedTask;
+            return Task.WhenAll(tasks);
         }
 
         private Task TrackReconciliation(Func<Task> reconciliation)
@@ -525,8 +625,7 @@ namespace Orleans.Runtime.ReminderService
         {
             while (true)
             {
-                // A newer tracked refresh supersedes older results through localTableSequence. Follow
-                // reconciliation generations so a stalled obsolete read does not block the current one.
+                // Follow queued requests until the shared worker has reconciled the current ownership.
                 long observedGeneration;
                 Task observedTask;
                 Task observedGenerationChanged;
@@ -625,16 +724,19 @@ namespace Orleans.Runtime.ReminderService
                 if (StoppedCancellationTokenSource.IsCancellationRequested) return;
 
                 initialReadCallCount++;
-                while (true)
+                await ReadAndUpdateReminders();
+                while (!StoppedCancellationTokenSource.IsCancellationRequested)
                 {
-                    var rangeSerialNumber = RangeSerialNumber;
-                    await this.ReadAndUpdateReminders();
                     await this.QueueAction(static _ => { }, state: 0);
-                    if (rangeSerialNumber == RangeSerialNumber)
+                    if (pendingRanges.Count == 0 && rangeReadTask.IsCompletedSuccessfully)
                     {
                         break;
                     }
+
+                    await ReconcilePendingRanges();
                 }
+
+                if (StoppedCancellationTokenSource.IsCancellationRequested) return;
 
                 Status = GrainServiceStatus.Started;
                 startedTask.TrySetResult(true);
@@ -664,18 +766,12 @@ namespace Orleans.Runtime.ReminderService
 
             try
             {
-                // The read sequence was captured before any range read yielded. Local mutations which run while
+                // The read sequence was captured before the range read yielded. Local mutations which run while
                 // storage is reading receive a later sequence and therefore win when this snapshot returns.
                 ReminderTableData? table = await reminderTable.ReadRows(
                     range.Begin,
                     range.End,
                     StoppedCancellationTokenSource.Token); // get all reminders, even the ones we already have
-
-                if (cachedSequence < localTableSequence)
-                {
-                    // A newer refresh has started, so this result can no longer retire tombstones or change schedules.
-                    return;
-                }
 
                 if (rangeSerialNumberCopy < RangeSerialNumber)
                 {
@@ -1681,7 +1777,7 @@ namespace Orleans.Runtime.ReminderService
 
         [LoggerMessage(
             Level = LogLevel.Debug,
-            Message = "My range changed while reading from the table, ignoring the results. Another read has been started. RangeSerialNumber {RangeSerialNumber}, RangeSerialNumberCopy {RangeSerialNumberCopy}."
+            Message = "My range changed while reading from the table, ignoring the results and requeuing the owned range. RangeSerialNumber {RangeSerialNumber}, RangeSerialNumberCopy {RangeSerialNumberCopy}."
         )]
         private partial void LogDebugRangeChangedWhileFromTable(int rangeSerialNumber, int rangeSerialNumberCopy);
 
