@@ -89,7 +89,7 @@ Valid activations continue running on their current silos across membership chan
 
 <xref:Orleans.Hosting.ActivationRebalancerExtensions.AddActivationRebalancer*?displayProperty=nameWithType> enables the resource rebalancer. A worker observes cluster statistics in sessions, estimates imbalance using entropy, and asks source silos to migrate random activations toward underloaded silos. A monitor can wake or relocate the worker after failure.
 
-The protocol optimizes distribution of activation count and memory use. The activation repartitioner complements it by optimizing the communication graph and cross-silo hot paths.
+The worker pairs heavily and lightly loaded silos with matching grain manifests. In a heterogeneous cluster, each group balances separately, and a silo with a unique manifest stays out of migration pairs. The source requests up to the specified number of migrations for eligible activations whose types the destination supports.
 
 The most operationally significant <xref:Orleans.Configuration.ActivationRebalancerOptions> are:
 
@@ -114,7 +114,7 @@ Implementation: [`ActivationRebalancerWorker`](https://github.com/dotnet/orleans
 - edge weights represent observed calls;
 - anchored or non-migratable grains constrain possible moves.
 
-Periodically, peer repartitioners exchange graph information and negotiate activation moves which improve locality while respecting an imbalance-tolerance rule. The default `RebalancerCompatibleRule` can incorporate the resource rebalancer's cluster-imbalance report.
+Periodically, peer repartitioners exchange graph information and negotiate activation moves which improve locality while respecting an imbalance-tolerance rule. Silos with different grain manifests can exchange activations of shared types. Each silo offers activations the peer can host and checks incoming offers against its own supported types. The default `RebalancerCompatibleRule` can incorporate the resource rebalancer's cluster-imbalance report.
 
 The most operationally significant <xref:Orleans.Configuration.ActivationRepartitionerOptions> are:
 

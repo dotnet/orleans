@@ -23,6 +23,7 @@ internal sealed partial class ActivationRebalancerWorker(
     DeploymentLoadPublisher loadPublisher,
     ILoggerFactory loggerFactory,
     ISiloStatusOracle siloStatusOracle,
+    IClusterManifestProvider clusterManifestProvider,
     IInternalGrainFactory grainFactory,
     ILocalSiloDetails localSiloDetails,
     IOptions<ActivationRebalancerOptions> options,
@@ -478,21 +479,25 @@ internal sealed partial class ActivationRebalancerWorker(
         return (double)(cycleFactor * siloFactor);
     }
 
-    private static List<(SiloAddress, SiloAddress)> FormSiloPairs(
+    private List<(SiloAddress, SiloAddress)> FormSiloPairs(
         Dictionary<SiloAddress, ResourceStatistics> statistics)
     {
+        // The worker knows aggregate loads, not which grain types contribute to them.
+        // Pair within matching manifests so every type on the source is available on the target.
+        var manifests = clusterManifestProvider.Current.Silos;
         var pairs = new List<(SiloAddress, SiloAddress)>();
-        var sorted = statistics.OrderBy(x => x.Value.ActivationCount).ToList();
-
-        var left = 0;
-        var right = sorted.Count - 1;
-
-        while (left < right)
+        foreach (var group in statistics.GroupBy(entry => manifests.GetValueOrDefault(entry.Key)))
         {
-            pairs.Add((sorted[left].Key, sorted[right].Key));
+            if (group.Key is null)
+            {
+                continue;
+            }
 
-            left++;
-            right--;
+            var sorted = group.OrderBy(x => x.Value.ActivationCount).ToArray();
+            for (var i = 0; i < sorted.Length / 2; i++)
+            {
+                pairs.Add((sorted[i].Key, sorted[^(i + 1)].Key));
+            }
         }
 
         return pairs;

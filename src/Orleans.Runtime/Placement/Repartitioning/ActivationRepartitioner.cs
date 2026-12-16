@@ -11,6 +11,7 @@ using System.Data;
 using Orleans.Internal;
 using Orleans.Configuration;
 using Orleans.Runtime.Utilities;
+using Orleans.Runtime.Versions;
 using System.Runtime.InteropServices;
 using System.Diagnostics.CodeAnalysis;
 using Microsoft.CodeAnalysis;
@@ -74,7 +75,7 @@ internal sealed partial class ActivationRepartitioner : SystemTarget, IActivatio
     private readonly IInternalGrainFactory _grainFactory;
     private readonly IRepartitionerMessageFilter _messageFilter;
     private readonly IImbalanceToleranceRule _toleranceRule;
-    private readonly IActivationMigrationManager _migrationManager;
+    private readonly CachedVersionSelectorManager _versionSelector;
     private readonly ActivationDirectory _activationDirectory;
     private readonly TimeProvider _timeProvider;
     private readonly ActivationRepartitionerOptions _options;
@@ -93,7 +94,7 @@ internal sealed partial class ActivationRepartitioner : SystemTarget, IActivatio
         IInternalGrainFactory internalGrainFactory,
         IRepartitionerMessageFilter messageFilter,
         IImbalanceToleranceRule toleranceRule,
-        IActivationMigrationManager migrationManager,
+        CachedVersionSelectorManager versionSelector,
         ActivationDirectory activationDirectory,
         DeactivatedGrainQueue deactivatedGrainQueue,
         IOptions<ActivationRepartitionerOptions> options,
@@ -108,7 +109,7 @@ internal sealed partial class ActivationRepartitioner : SystemTarget, IActivatio
         _grainFactory = internalGrainFactory;
         _messageFilter = messageFilter;
         _toleranceRule = toleranceRule;
-        _migrationManager = migrationManager;
+        _versionSelector = versionSelector;
         _activationDirectory = activationDirectory;
         _timeProvider = timeProvider;
         _edgeWeights = new(options.Value.MaxEdgeCount);
@@ -301,7 +302,8 @@ internal sealed partial class ActivationRepartitioner : SystemTarget, IActivatio
         {
             var acceptedGrains = ImmutableArray.CreateBuilder<GrainId>();
             var givingGrains = ImmutableArray.CreateBuilder<GrainId>();
-            var remoteSet = request.ExchangeSet;
+            // The sender can have a different view of our manifest during a rolling upgrade.
+            var remoteSet = request.ExchangeSet.RemoveAll(candidate => !_versionSelector.IsSupported(candidate.Id.Type, Silo));
             var migrationCandidates = GetMigrationCandidates();
             var localSet = GetCandidatesForSilo(migrationCandidates, request.SendingSilo);
             var anchoredSet = ComputeAnchoredGrains(migrationCandidates);
@@ -709,9 +711,8 @@ internal sealed partial class ActivationRepartitioner : SystemTarget, IActivatio
                 }
             }
 
-            if (accLocalScore >= accRemoteScore)
+            if (accLocalScore >= accRemoteScore || !_versionSelector.IsSupported(grainEdges.Key.Type, otherSilo))
             {
-                // We skip vertices for which local calls outweigh the remote ones.
                 continue;
             }
 
