@@ -30,7 +30,8 @@ public sealed class StatelessWorkerCancellationTests(StatelessWorkerCancellation
             builder.Options.InitialSilosCount = 1;
             builder.ConfigureSilo((_, silo) =>
             {
-                silo.Services.AddKeyedSingleton<TimeProvider>(TimeProviderNames.Grains, Clock);
+                silo.Services.AddKeyedSingleton<TimeProvider>(TimeProviderNames.Grains, new FakeTimeProvider());
+                silo.Services.AddKeyedSingleton<TimeProvider>(TimeProviderNames.Messaging, Clock);
                 silo.Services.AddSingleton<StatelessWorkerCancellationProbes>();
                 silo.Configure<StatelessWorkerOptions>(options => options.RemoveIdleWorkers = false);
             });
@@ -44,7 +45,7 @@ public sealed class StatelessWorkerCancellationTests(StatelessWorkerCancellation
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
         {
             var timer = base.CreateTimer(callback, state, dueTime, period);
-            if (dueTime == TimeSpan.FromSeconds(1)) _scheduled.Writer.TryWrite(dueTime);
+            if (period == Timeout.InfiniteTimeSpan && dueTime == TimeSpan.FromSeconds(1)) _scheduled.Writer.TryWrite(dueTime);
             return timer;
         }
 

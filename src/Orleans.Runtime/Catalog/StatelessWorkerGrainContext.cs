@@ -349,11 +349,11 @@ internal partial class StatelessWorkerGrainContext : IGrainContext, IAsyncDispos
     {
         // Late delivery can create a replacement after the last worker exits. Follow the current
         // registration on every attempt without creating a context just for cancellation.
-        var catalog = _shared.Shared.InternalRuntime.Catalog;
+        var runtime = _shared.Shared.InternalRuntime;
         for (var attempt = 0; ; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (catalog.TryGetGrainContext(GrainId, out var current) && current is StatelessWorkerGrainContext context)
+            if (runtime.Catalog.TryGetGrainContext(GrainId, out var current) && current is StatelessWorkerGrainContext context)
             {
                 // Keep queue scans off the wrapper's dispatch loop.
                 var completion = new TaskCompletionSource<ActivationData[]>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -369,7 +369,7 @@ internal partial class StatelessWorkerGrainContext : IGrainContext, IAsyncDispos
             }
 
             if (attempt == ActivationData.CancellationRetryCount) yield break;
-            await Task.Delay(ActivationData.CancellationRetryDelay, _shared.Shared.Runtime.TimeProvider, cancellationToken);
+            await Task.Delay(ActivationData.CancellationRetryDelay, runtime.RuntimeClient.TimeProvider, cancellationToken);
         }
     }
 
