@@ -33,6 +33,9 @@ internal sealed class StatelessWorkerGrainTypeSharedContext
     /// </summary>
     public GrainTypeSharedContext Shared { get; }
 
+    /// <summary>
+    /// Identifies cancellation messages by their headers so ordinary request bodies stay encoded until dispatch.
+    /// </summary>
     public GrainInterfaceType CancellationInterfaceType { get; }
 
     /// <summary>

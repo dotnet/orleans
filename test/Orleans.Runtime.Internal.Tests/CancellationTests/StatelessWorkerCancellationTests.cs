@@ -28,6 +28,8 @@ public sealed class StatelessWorkerCancellationTests(StatelessWorkerCancellation
         protected override void ConfigureTestCluster(InProcessTestClusterBuilder builder)
         {
             builder.Options.InitialSilosCount = 1;
+            builder.ConfigureClient(client => client.Configure<ClientMessagingOptions>(options =>
+                options.WaitForCancellationAcknowledgement = true));
             builder.ConfigureSilo((_, silo) =>
             {
                 silo.Services.AddKeyedSingleton<TimeProvider>(TimeProviderNames.Grains, new FakeTimeProvider());
@@ -187,7 +189,7 @@ public sealed class StatelessWorkerCancellationTests(StatelessWorkerCancellation
         }
     }
 
-    [Fact, TestCategory("Cancellation"), TestCategory("StatelessWorker")]
+    [Fact, TestCategory("BVT"), TestCategory("Cancellation"), TestCategory("StatelessWorker")]
     public async Task UnmatchedOneWayCancellationReleasesTheRequestAndEmptyContext()
     {
         var token = TestContext.Current.CancellationToken;
@@ -217,6 +219,51 @@ public sealed class StatelessWorkerCancellationTests(StatelessWorkerCancellation
         request.Received(1).Dispose();
         Assert.Null(message.BodyObject);
         Assert.False(fixture.HostedCluster.TryGetGrainContext(grainId, out _));
+    }
+
+    [Fact, TestCategory("BVT"), TestCategory("Cancellation"), TestCategory("StatelessWorker")]
+    public async Task ClientCancellationRemovesQueuedCallWhileBothWorkersAreBusy()
+    {
+        var token = TestContext.Current.CancellationToken;
+        var probes = fixture.HostedCluster.Silos[0].ServiceProvider.GetRequiredService<StatelessWorkerCancellationProbes>();
+        var worker = fixture.GrainFactory.GetGrain<IStatelessWorkerCancellationGrain>(Guid.NewGuid());
+        var queuedId = Guid.NewGuid();
+        var queued = probes.Get(queuedId);
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = new List<Task>();
+        var busy = new List<StatelessWorkerCancellationProbes.Probe>();
+        using var cancellation = new CancellationTokenSource();
+        try
+        {
+            for (var i = 0; i < 2; i++)
+            {
+                var id = Guid.NewGuid();
+                var probe = probes.Get(id);
+                busy.Add(probe);
+                calls.Add(worker.Wait(id, CancellationToken.None));
+                await probe.Started.Task.WaitAsync(TimeSpan.FromSeconds(10), token);
+                // Observe admission without permitting the queued call to interleave.
+                new MayInterleaveConfigurator(new MayInterleaveStaticPredicate(request =>
+                {
+                    if (request.GetArgument(0) is Guid callId && callId == queuedId) waiting.TrySetResult();
+                    return false;
+                })).Configure(probe.Context!);
+            }
+
+            var call = worker.Wait(queuedId, cancellation.Token);
+            await waiting.Task.WaitAsync(TimeSpan.FromSeconds(10), token);
+            await cancellation.CancelAsync();
+            // The client waits for the response from the worker before completing the call.
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call.WaitAsync(TimeSpan.FromSeconds(10), token));
+            Assert.All(calls, running => Assert.False(running.IsCompleted));
+            Assert.False(queued.Started.Task.IsCompleted);
+        }
+        finally
+        {
+            queued.Release.TrySetResult();
+            foreach (var probe in busy) probe.Release.TrySetResult();
+            await Task.WhenAll(calls).WaitAsync(TimeSpan.FromSeconds(10), token);
+        }
     }
 
     [Fact, TestCategory("BVT"), TestCategory("Cancellation"), TestCategory("StatelessWorker")]

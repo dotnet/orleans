@@ -355,10 +355,10 @@ internal partial class StatelessWorkerGrainContext : IGrainContext, IAsyncDispos
             cancellationToken.ThrowIfCancellationRequested();
             if (runtime.Catalog.TryGetGrainContext(GrainId, out var current) && current is StatelessWorkerGrainContext context)
             {
-                // Keep queue scans off the wrapper's dispatch loop.
+                // Scan off both the dispatch loop and the cancellation manager's scheduler, even for a ready snapshot.
                 var completion = new TaskCompletionSource<ActivationData[]>(TaskCreationOptions.RunContinuationsAsynchronously);
                 context.EnqueueWorkItem(WorkItemType.GetWorkers, completion);
-                foreach (var worker in await completion.Task)
+                foreach (var worker in await completion.Task.ConfigureAwait(ConfigureAwaitOptions.ForceYielding))
                 {
                     if (worker.HasRequest(senderGrainId, messageId))
                     {
