@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -176,7 +175,7 @@ namespace Orleans.Streams
 
             LogDebugResumeRendezvous(pubSub, myGrainReference, token);
 
-            StreamSubscriptionHandle<T> newHandle = myExtension!.SetObserver(
+            var newHandle = myExtension!.SetObserver(
                 oldHandleImpl.SubscriptionId,
                 stream,
                 observer,
@@ -184,7 +183,22 @@ namespace Orleans.Streams
                 token,
                 startPosition: null,
                 oldHandleImpl.FilterData,
-                handshakeState: token is null ? oldHandleImpl.SharedHandshake : null);
+                handshakeState: token is null ? oldHandleImpl.SharedHandshake : null,
+                out var previous);
+
+            // A missing producer can request the sequence token as soon as it receives AddSubscriber.
+            if (oldHandleImpl.RecoveryRendezvous is { } rendezvous)
+            {
+                try
+                {
+                    await rendezvous.ResumeConsumer(oldHandleImpl.SubscriptionId, myGrainReference!.GetGrainId());
+                }
+                catch
+                {
+                    myExtension.RestoreObserver(newHandle, previous);
+                    throw;
+                }
+            }
 
             // On failure caller should be able to retry using the original handle, so invalidate old handle only if everything succeeded.
             oldHandleImpl.Invalidate();
@@ -219,8 +233,8 @@ namespace Orleans.Streams
             await BindExtensionLazy();
 
             List<StreamSubscription> subscriptions = await pubSub.GetAllSubscriptions(stream.InternalStreamId, myGrainReference!.GetGrainId());
-            return subscriptions.Select(sub => new StreamSubscriptionHandleImpl<T>(GuidId.GetGuidId(sub.SubscriptionId), stream))
-                                  .ToList<StreamSubscriptionHandle<T>>();
+            return subscriptions.ConvertAll<StreamSubscriptionHandle<T>>(sub => new StreamSubscriptionHandleImpl<T>(
+                GuidId.GetGuidId(sub.SubscriptionId), stream) { RecoveryRendezvous = sub.RecoveryRendezvous });
         }
 
         public async Task Cleanup()

@@ -21,6 +21,9 @@ namespace Orleans.Streams
         [Alias("5E7E20BC")]
         Task RegisterConsumer(GuidId subscriptionId, QualifiedStreamId streamId, GrainId streamConsumer, string? filterData, CancellationToken cancellationToken = default);
 
+        [Alias("ResumeConsumer")]
+        Task ResumeConsumer(GuidId subscriptionId, GrainId streamConsumer, CancellationToken cancellationToken = default);
+
         [Alias("974334B6")]
         Task UnregisterConsumer(GuidId subscriptionId, QualifiedStreamId streamId, CancellationToken cancellationToken = default);
 

@@ -51,5 +51,9 @@ namespace Orleans.Streams.Core
         /// <value>The grain identifier.</value>
         [Id(3)]
         public GrainId GrainId { get; }
+
+        // Only a rendezvous which supports recovery supplies this reference.
+        [Id(4)]
+        internal IPubSubRendezvousGrain? RecoveryRendezvous { get; init; }
     }
 }

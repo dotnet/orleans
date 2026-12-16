@@ -336,7 +336,7 @@ namespace Orleans.Streams
             // Preserve the cursor and delivery progress of an already attached subscriber.
             if (pubSubCache.TryGetValue(streamId, out var stream)
                 && stream.TryGetConsumer(subscriptionId, out var consumer)
-                && consumer.IsRegistered && !consumer.HasUnresolvedHandshake)
+                && (consumer.PendingHandshakes > 0 || (consumer.IsRegistered && !consumer.HasUnresolvedHandshake)))
             {
                 return Task.CompletedTask;
             }

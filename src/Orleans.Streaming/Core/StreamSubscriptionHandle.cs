@@ -39,13 +39,17 @@ namespace Orleans.Streams
         public abstract Task UnsubscribeAsync();
 
         /// <summary>
-        /// Resumed consumption from a subscription to a stream.
+        /// Resumes consumption from a subscription to a stream.
         /// </summary>
         /// <param name="observer">The observer object.</param>
         /// <param name="token">The stream sequence to be used as an offset to start the subscription from.</param>
         /// <returns>
         /// The new stream subscription handle.
         /// </returns>
+        /// <remarks>
+        /// Resuming a recovered explicit subscription completes outstanding producer notifications
+        /// after installing the observer. If notification fails, the original handle remains valid for retry.
+        /// </remarks>
         /// <exception cref="InvalidOperationException">
         /// The active implicit subscription has already completed a delivery and <paramref name="token"/> is non-null.
         /// </exception>
@@ -54,11 +58,15 @@ namespace Orleans.Streams
         /// <summary>
         /// Resume batch consumption from a subscription to a stream.
         /// </summary>
-        /// <param name="observer">The batcj bserver object.</param>
+        /// <param name="observer">The batch observer object.</param>
         /// <param name="token">The stream sequence to be used as an offset to start the subscription from.</param>
         /// <returns>
         /// The new stream subscription handle.
         /// </returns>
+        /// <remarks>
+        /// Resuming a recovered explicit subscription completes outstanding producer notifications
+        /// after installing the observer. If notification fails, the original handle remains valid for retry.
+        /// </remarks>
         /// <exception cref="InvalidOperationException">
         /// The active implicit subscription has already completed a delivery and <paramref name="token"/> is non-null.
         /// </exception>

@@ -3528,6 +3528,66 @@ namespace UnitTests.StreamingTests
         [TestSuite("BVT")]
         [TestProvider("None")]
         [TestArea("Streaming")]
+        [Fact]
+        public async Task AddSubscriber_CoalescesPendingAndAttachedNotificationsAndRetriesUnresolvedHandshakes()
+        {
+            var streamId = new QualifiedStreamId("provider", StreamId.Create("namespace", Guid.NewGuid()));
+            var token = new EventSequenceTokenV2(1);
+            var cache = new ShutdownQueueCache();
+            cache.AddToCache([new TestBatchContainer(streamId.StreamId, token)]);
+            var (accessor, _, stream) = await CreateInitializedAgentWithStream(streamId, token, cache, new StreamPullingAgentOptions());
+            var agent = (PersistentStreamPullingAgent)accessor;
+            var release = new TaskCompletionSource<StreamHandshakeToken?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var handshakes = 0;
+            var consumer = new RecordingConsumer
+            {
+                OnHandshake = () =>
+                {
+                    handshakes++;
+                    return release.Task;
+                },
+            };
+            var data = stream.AddConsumer(
+                GuidId.GetGuidId(SubscriptionMarker.MarkAsExplicitSubscriptionId(Guid.NewGuid())),
+                streamId, consumer, null, DateTime.UtcNow);
+            Task Notify() => agent.RunOrQueueTask(() => agent.AddSubscriber(
+                data.SubscriptionId, streamId, default, null, TestContext.Current.CancellationToken));
+
+            try
+            {
+                var attachment = accessor.AddSubscriber(data);
+                await Notify();
+                Assert.Equal(1, handshakes);
+                release.SetResult(StreamHandshakeToken.CreateDeliveyToken(token));
+                await attachment.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+                var cursor = data.Cursor;
+                var lastToken = data.LastToken;
+                Assert.NotNull(cursor);
+                Assert.NotNull(lastToken);
+                Assert.Same(token, data.LastProcessedToken);
+
+                await Notify();
+                Assert.Equal(1, handshakes);
+                Assert.Same(cursor, data.Cursor);
+                Assert.Same(lastToken, data.LastToken);
+                Assert.Same(token, data.LastProcessedToken);
+
+                data.HasUnresolvedHandshake = true;
+                await Notify();
+                Assert.Equal(2, handshakes);
+                Assert.False(data.HasUnresolvedHandshake);
+            }
+            finally
+            {
+                release.TrySetResult(null);
+                consumer.ReleaseDelivery();
+                await accessor.Shutdown().WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            }
+        }
+
+        [TestSuite("BVT")]
+        [TestProvider("None")]
+        [TestArea("Streaming")]
         [Theory, TestCategory("BVT"), TestCategory("Streaming")]
         [InlineData("delivery-token")]
         [InlineData("start-position")]

@@ -69,6 +69,18 @@ namespace Orleans.Streams
             StreamSubscriptionStartPosition? startPosition,
             string? filterData,
             StreamSubscriptionHandleImpl<T>.SharedHandshakeState? handshakeState = null)
+            => SetObserver(subscriptionId, stream, observer, batchObserver, token, startPosition, filterData, handshakeState, out _);
+
+        internal StreamSubscriptionHandleImpl<T> SetObserver<T>(
+            GuidId subscriptionId,
+            StreamImpl<T> stream,
+            IAsyncObserver<T>? observer,
+            IAsyncBatchObserver<T>? batchObserver,
+            StreamSequenceToken? token,
+            StreamSubscriptionStartPosition? startPosition,
+            string? filterData,
+            StreamSubscriptionHandleImpl<T>.SharedHandshakeState? handshakeState,
+            out IStreamSubscriptionHandle? previous)
         {
             if (null == stream) throw new ArgumentNullException(nameof(stream));
             startPosition?.Validate();
@@ -90,7 +102,6 @@ namespace Orleans.Streams
             {
                 LogDebugAddObserver(providerRuntime.ExecutingEntityIdentity(), stream.InternalStreamId);
 
-                // Note: The caller [StreamConsumer] already handles locking for Add/Remove operations, so we don't need to repeat here.
                 var handle = new StreamSubscriptionHandleImpl<T>(
                     subscriptionId,
                     observer,
@@ -103,7 +114,12 @@ namespace Orleans.Streams
                     handshakeState: handshakeState,
                     siloAddress: _siloAddress,
                     clusterId: clusterId);
-                allStreamObservers[subscriptionId] = handle;
+                lock (allStreamObservers)
+                {
+                    allStreamObservers.TryGetValue(subscriptionId, out previous);
+                    allStreamObservers[subscriptionId] = handle;
+                }
+
                 return handle;
             }
             catch (Exception exc)
@@ -115,7 +131,29 @@ namespace Orleans.Streams
 
         public bool RemoveObserver(GuidId subscriptionId)
         {
-            return allStreamObservers.TryRemove(subscriptionId, out _);
+            lock (allStreamObservers)
+            {
+                return allStreamObservers.TryRemove(subscriptionId, out _);
+            }
+        }
+
+        internal void RestoreObserver<T>(StreamSubscriptionHandleImpl<T> failed, IStreamSubscriptionHandle? previous)
+        {
+            // Handles compare equal by subscription id. Roll back only this attempt, not a later resume.
+            lock (allStreamObservers)
+            {
+                if (allStreamObservers.TryGetValue(failed.SubscriptionId, out var current) && ReferenceEquals(current, failed))
+                {
+                    if (previous is null)
+                    {
+                        allStreamObservers.TryRemove(failed.SubscriptionId, out _);
+                    }
+                    else
+                    {
+                        allStreamObservers[failed.SubscriptionId] = previous;
+                    }
+                }
+            }
         }
 
         public Task<StreamHandshakeToken?> DeliverImmutable(GuidId subscriptionId, QualifiedStreamId streamId, object item, StreamSequenceToken currentToken, StreamHandshakeToken? handshakeToken, CancellationToken cancellationToken)
