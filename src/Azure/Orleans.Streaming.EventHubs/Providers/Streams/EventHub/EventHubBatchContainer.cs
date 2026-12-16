@@ -38,6 +38,8 @@ namespace Orleans.Streaming.EventHubs
         /// </summary>
         public StreamSequenceToken SequenceToken => token;
 
+        internal void SetPartition(string partition) => token.PartitionId = partition;
+
         // Payload is local cache of deserialized payloadBytes.  Should never be serialized as part of batch container.  During batch container serialization raw payloadBytes will always be used.
         [NonSerialized]
         private Body? payload;

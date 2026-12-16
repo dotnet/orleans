@@ -197,24 +197,17 @@ namespace Orleans.Streaming.EventHubs
             var result = cache.TryGetNextMessageWithResult(cursorObj, out message);
             if (result.Kind == QueueCacheCursorMoveResultKind.Success)
             {
-                // The pooled cache reconstructs a fresh batch token, which consumers return on handshake.
-                var token = message!.SequenceToken;
-                if (token is EventHubSequenceToken eventHubToken)
-                {
-                    eventHubToken.PartitionId = Partition;
-                }
-
-                RecordCachePressure(token);
+                RecordCachePressure(message!);
             }
 
             return result;
         }
 
-        private void RecordCachePressure(StreamSequenceToken token)
+        private void RecordCachePressure(IBatchContainer message)
         {
             double cachePressureContribution;
             cachePressureMonitor.RecordCachePressureContribution(
-                TryCalculateCachePressureContribution(token, out cachePressureContribution)
+                TryCalculateCachePressureContribution(message.SequenceToken, out cachePressureContribution)
                     ? cachePressureContribution
                     : 0.0);
         }

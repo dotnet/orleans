@@ -2,6 +2,18 @@ using System;
 
 namespace Orleans.Streams
 {
+    // Partitioned caches and their tokens identify the physical sequence-number space
+    // independently of the logical stream, which may move between partitions.
+    internal interface IStreamPartition
+    {
+        string? PartitionId { get; }
+
+        static bool AreDifferent(object? left, StreamSequenceToken? right)
+            => left is IStreamPartition { PartitionId: { } leftId }
+                && right is IStreamPartition { PartitionId: { } rightId }
+                && leftId != rightId;
+    }
+
     /// <summary>
     /// Handle representing stream sequence number/token.
     /// Consumer may subscribe to the stream while specifying the start of the subscription sequence token.

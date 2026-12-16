@@ -374,7 +374,7 @@ namespace Orleans.Streams
                 handshakeSucceeded = await DoHandshakeWithConsumer(data, cacheToken, handshakeRequestId);
                 if (handshakeSucceeded && handshakeRequestId == data.HandshakeRequestId)
                 {
-                    data.LastProcessedToken = GetInitialDeliveryProgress(data.LastToken, data.LastProcessedToken);
+                    data.LastProcessedToken = GetInitialDeliveryProgress(queueCache, data.LastToken, data.LastProcessedToken);
                     data.PendingStartToken = null;
                     data.IsRegistered = true;
                     StreamingEvents.EmitSubscriptionAttached(streamProviderName, streamId.StreamId, subscriptionId.Guid, streamConsumer, Silo);
@@ -393,14 +393,23 @@ namespace Orleans.Streams
         }
 
         internal static StreamSequenceToken? GetInitialDeliveryProgress(
+            IQueueCache? cache,
             StreamHandshakeToken? handshakeToken,
             StreamSequenceToken? currentProgress = null)
             => handshakeToken switch
             {
-                DeliveryToken deliveryToken => deliveryToken.Token,
+                DeliveryToken deliveryToken => GetAcknowledgedProgress(cache, deliveryToken.Token),
                 StartToken => null,
                 _ => currentProgress,
             };
+
+        // Legacy tokens can position a cursor. Only a matching partition can prove progress
+        // from a consumer, and this must hold for every subscription before taking the minimum.
+        private static StreamSequenceToken? GetAcknowledgedProgress(IQueueCache? cache, StreamSequenceToken? token)
+            => cache is not IStreamPartition partition
+                || token is IStreamPartition { PartitionId: { } id } && id == partition.PartitionId
+                    ? token
+                    : null;
 
         private async Task<bool> DoHandshakeWithConsumer(
             StreamConsumerData consumerData,
@@ -463,7 +472,7 @@ namespace Orleans.Streams
                         {
                             // Delivery tokens and implicit recovery tokens identify already processed events.
                             consumerData.Cursor = GetAdvancedCursorOrFallback(
-                                consumerData.StreamId,
+                                consumerData,
                                 requestedToken,
                                 cacheToken,
                                 out consumerData.PendingBatch);
@@ -648,6 +657,13 @@ namespace Orleans.Streams
             if (consumerData.LastToken is StartToken or DeliveryToken
                 && consumerData.LastToken.Token is { } handshakeSequenceToken)
             {
+                var acknowledged = consumerData.LastToken is DeliveryToken
+                    || SubscriptionMarker.IsImplicitSubscription(consumerData.SubscriptionId.Guid);
+                if (acknowledged && IStreamPartition.AreDifferent(queueCache, handshakeSequenceToken))
+                {
+                    return GetCacheCursorOrThrow(consumerData.StreamId, null);
+                }
+
                 var result = queueCache!.TryGetCacheCursor(consumerData.StreamId, handshakeSequenceToken);
                 if (result.Kind == QueueCacheCursorResultKind.CacheMiss)
                 {
@@ -660,8 +676,7 @@ namespace Orleans.Streams
                 }
 
                 var cursor = result.Cursor!;
-                if (consumerData.LastToken is DeliveryToken
-                    || SubscriptionMarker.IsImplicitSubscription(consumerData.SubscriptionId.Guid))
+                if (acknowledged)
                 {
                     if (!TryAdvanceRecoveryCursor(cursor, handshakeSequenceToken, out consumerData.PendingBatch))
                     {
@@ -687,12 +702,21 @@ namespace Orleans.Streams
         }
 
         private IQueueCacheCursor GetAdvancedCursorOrFallback(
-            StreamId streamId,
+            StreamConsumerData consumerData,
             StreamSequenceToken token,
             StreamSequenceToken? fallbackToken,
             out IBatchContainer? pendingBatch)
         {
             pendingBatch = null;
+            var streamId = consumerData.StreamId;
+            if (IStreamPartition.AreDifferent(queueCache, token))
+            {
+                // Echo the original handshake to the consumer, but start at the first local batch.
+                return (fallbackToken ?? consumerData.PendingStartToken) is { } firstLocal
+                    ? GetCacheCursorOrThrow(streamId, firstLocal)
+                    : GetCacheMissRecoveryCursor(consumerData);
+            }
+
             var acquisitionResult = queueCache!.TryGetCacheCursor(streamId, token);
             if (acquisitionResult.Kind == QueueCacheCursorResultKind.CacheMiss)
             {
@@ -1381,11 +1405,11 @@ namespace Orleans.Streams
                                         ?? throw new InvalidOperationException("A start handshake token must contain a stream sequence token.");
                                     if (SubscriptionMarker.IsImplicitSubscription(consumerData.SubscriptionId.Guid))
                                     {
-                                        consumerData.LastProcessedToken = sequenceToken;
+                                        consumerData.LastProcessedToken = GetAcknowledgedProgress(queueCache, sequenceToken);
                                         // An implicit recovery token identifies the last event processed by the prior activation.
                                         // The current batch is the receiver's first available message if that token was evicted.
                                         newCursor = GetAdvancedCursorOrFallback(
-                                            consumerData.StreamId,
+                                            consumerData,
                                             sequenceToken,
                                             batch.SequenceToken,
                                             out pendingBatch);
@@ -1400,11 +1424,11 @@ namespace Orleans.Streams
                                 {
                                     var sequenceToken = newToken.Token
                                         ?? throw new InvalidOperationException("A delivery handshake token must contain a stream sequence token.");
-                                    consumerData.LastProcessedToken = sequenceToken;
+                                    consumerData.LastProcessedToken = GetAcknowledgedProgress(queueCache, sequenceToken);
                                     // The handshake token points to an already processed event, so advance past it.
                                     // The current batch is the receiver's first available message if that token was evicted.
                                     newCursor = GetAdvancedCursorOrFallback(
-                                        consumerData.StreamId,
+                                        consumerData,
                                         sequenceToken,
                                         batch.SequenceToken,
                                         out pendingBatch);

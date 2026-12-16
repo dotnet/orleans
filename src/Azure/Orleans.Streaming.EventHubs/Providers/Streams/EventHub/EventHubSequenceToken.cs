@@ -41,7 +41,7 @@ namespace Orleans.Streaming.EventHubs
     /// </remarks>
     [Serializable]
     [GenerateSerializer]
-    public class EventHubSequenceToken : EventSequenceToken, IEventHubPartitionLocation
+    public class EventHubSequenceToken : EventSequenceToken, IEventHubPartitionLocation, IStreamPartition
     {
         /// <summary>
         /// Offset of the message within an EventHub partition
@@ -54,6 +54,8 @@ namespace Orleans.Streaming.EventHubs
         // retain their sequence/index semantics, including for older tokens without a partition.
         [Id(1)]
         internal string? PartitionId { get; set; }
+
+        string? IStreamPartition.PartitionId => PartitionId;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="EventHubSequenceToken" /> class.

@@ -34,7 +34,7 @@ namespace Orleans.Streams
             if (other.GetType() != GetType()) return false;
             if (this is StartPositionToken startPositionToken && other is StartPositionToken otherStartPositionToken)
                 return startPositionToken.StartPosition == otherStartPositionToken.StartPosition;
-            return Equals(Token, other.Token);
+            return !IStreamPartition.AreDifferent(Token, other.Token) && Equals(Token, other.Token);
         }
 
         public override bool Equals(object? obj)

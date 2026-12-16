@@ -186,12 +186,14 @@ public sealed class LegacySequenceTokenRecoveryTests
 
 public static class LegacyTokenRecoveryFixture
 {
-    public static async Task<StreamSequenceToken> DeliverAndGetHandshakeProgress(IBatchContainer batch, Orleans.Serialization.Serializer serializer)
+    public static async Task<StreamSequenceToken?> DeliverAndGetHandshakeProgress(
+        IBatchContainer batch, Orleans.Serialization.Serializer serializer, IQueueCache receivingCache)
     {
         var handle = CreateHandle(batch.StreamId, new RecordingObserver(), handshake: null);
         Assert.Null(await handle.DeliverBatch(batch, handshakeToken: null));
         var handshake = serializer.Deserialize<StreamHandshakeToken>(serializer.SerializeToArray(handle.GetSequenceToken()));
-        return Assert.IsAssignableFrom<StreamSequenceToken>(PersistentStreamPullingAgent.GetInitialDeliveryProgress(handshake));
+        Assert.IsType<DeliveryToken>(handshake);
+        return PersistentStreamPullingAgent.GetInitialDeliveryProgress(receivingCache, handshake);
     }
 
     public static StreamSequenceToken LoadLegacyToken(bool v2)
