@@ -88,7 +88,8 @@ namespace Orleans.Providers.Streams.Common
         /// <inheritdoc />
         public virtual bool IsUnderPressure()
         {
-            return cacheCursorHistogram.Count >= NUM_CACHE_HISTOGRAM_BUCKETS;
+            // Small caches can fill before all ten buckets are in use.
+            return cacheCursorHistogram.Count >= NUM_CACHE_HISTOGRAM_BUCKETS || Size >= maxCacheSize;
         }
 
 
@@ -181,6 +182,9 @@ namespace Orleans.Providers.Streams.Common
                 cursor?.Dispose();
             }
         }
+
+        // Derived caches can override cursor, eviction, and backpressure behavior independently.
+        bool IQueueCacheRegistrationPinning.SupportsRegistrationPinning => GetType() == typeof(SimpleQueueCache);
 
         QueueCacheCursorResult<IDisposable> IQueueCacheRegistrationPinning.TryAcquireRegistrationPin(
             StreamId streamId,

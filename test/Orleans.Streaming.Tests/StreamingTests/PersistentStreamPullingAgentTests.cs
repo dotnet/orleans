@@ -678,7 +678,24 @@ namespace UnitTests.StreamingTests
         [TestProvider("None")]
         [TestArea("Streaming")]
         [Fact, TestCategory("BVT"), TestCategory("Streaming")]
-        public async Task ReadFromQueue_PausesReadsDuringRegistrationForCacheWithoutPinSupport()
+        public Task ReadFromQueue_PausesReadsDuringRegistrationForCacheWithoutPinSupport()
+            => AssertReadsPauseUntilRegistrationCompletes(new RecordingQueueCache());
+
+        [TestSuite("BVT")]
+        [TestProvider("None")]
+        [TestArea("Streaming")]
+        [Fact, TestCategory("BVT"), TestCategory("Streaming")]
+        public Task ReadFromQueue_PausesReadsDuringRegistrationForDerivedCacheOverridingPressure()
+            => AssertReadsPauseUntilRegistrationCompletes(new PressureOverrideSimpleQueueCache());
+
+        [TestSuite("BVT")]
+        [TestProvider("None")]
+        [TestArea("Streaming")]
+        [Fact, TestCategory("BVT"), TestCategory("Streaming")]
+        public Task ReadFromQueue_PausesReadsWhenRegistrationFillsSingleItemCache()
+            => AssertReadsPauseUntilRegistrationCompletes(new SimpleQueueCache(1, NullLogger.Instance));
+
+        private static async Task AssertReadsPauseUntilRegistrationCompletes(IQueueCache queueCache)
         {
             var cancellationToken = TestContext.Current.CancellationToken;
             var registration = new TaskCompletionSource<ISet<PubSubSubscriptionState>>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -695,9 +712,8 @@ namespace UnitTests.StreamingTests
                     new TestBatchContainer(streamId, new EventSequenceTokenV2(1)),
                 ]));
 
-            // RecordingQueueCache does not implement eviction-protecting registration pins.
             var adapterCache = Substitute.For<IQueueAdapterCache>();
-            adapterCache.CreateQueueCache(Arg.Any<QueueId>()).Returns(new RecordingQueueCache());
+            adapterCache.CreateQueueCache(Arg.Any<QueueId>()).Returns(queueCache);
             var agent = CreateAgent(pubSub, queueId, receiver, adapterCache);
             var accessor = (PersistentStreamPullingAgent.ITestAccessor)agent;
             await InitializeAgent(agent);
@@ -710,7 +726,6 @@ namespace UnitTests.StreamingTests
                 registrationTask = Assert.Single(cache).Value.RegistrationTask;
                 Assert.NotNull(registrationTask);
 
-                // Without registration-pin support, reads stay paused until registration completes.
                 Assert.False(await accessor.ReadFromQueue(queueId, receiver, 1));
                 await receiver.Received(1).GetQueueMessagesAsync(Arg.Any<int>(), Arg.Any<CancellationToken>());
 
@@ -1037,6 +1052,11 @@ namespace UnitTests.StreamingTests
                 timeProvider ?? TimeProvider.System,
                 shared,
                 grainFactory: grainFactory);
+        }
+
+        private sealed class PressureOverrideSimpleQueueCache() : SimpleQueueCache(10, NullLogger.Instance)
+        {
+            public override bool IsUnderPressure() => false;
         }
 
         private sealed class RecordingSimpleQueueCache()
