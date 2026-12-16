@@ -1,8 +1,13 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using NSubstitute;
 using Orleans.Configuration;
+using Orleans.Runtime.Scheduler;
+using UnitTests.TesterInternal;
 using Xunit;
 
 namespace UnitTests.SchedulerTests;
@@ -18,49 +23,30 @@ public class WorkItemGroupLoggingTests
     [InlineData(true)]
     public async Task StructuredTaskValuesAreStringsAndQueuedWorkCompletes(bool useTaskState)
     {
-        using var provider = new TaskValueLoggerProvider(warningsEnabled: true);
-        using var loggerFactory = LoggerFactory.Create(builder => builder.SetMinimumLevel(LogLevel.Trace).AddProvider(provider));
-        using var context = UnitTestSchedulingContext.Create(loggerFactory);
-        context.ActivationServices.GetRequiredService<IOptions<SchedulingOptions>>().Value.TurnWarningLengthThreshold = TimeSpan.FromMilliseconds(-1);
-        var incomplete = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var incomplete = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var state = useTaskState ? incomplete.Task : null;
         var task = new Task<int>(_ => 42, state);
 
-        context.WorkItemGroup.QueueTask(task);
-        context.WorkItemGroup.QueueAction(() => provider.FollowingTurnStarted = true);
-        await provider.FollowingTurnChecked.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        var values = await RunAndCaptureLogs(task, (state ?? (object)task).ToString());
 
-        Assert.Equal(42, await task);
         Assert.False(incomplete.Task.IsCompleted);
-        var values = provider.TaskValues.ToArray();
-        Assert.NotEmpty(values);
-        Assert.All(values, value => Assert.IsType<string>(value.Value));
-        Assert.Contains(values, value => value.EventId.Id == (int)ErrorCode.SchedulerTurnTooLong3
-            && Equals(value.Value, (state ?? (object)task).ToString()));
 #if DEBUG
-        Assert.Contains(values, value => value.Template.StartsWith("EnqueueWorkItem ", StringComparison.Ordinal));
-        Assert.Contains(values, value => value.Template.StartsWith("Add to RunQueue ", StringComparison.Ordinal));
-        Assert.Contains(values, value => value.Template.StartsWith("About to execute task ", StringComparison.Ordinal));
+        var traces = values.Where(value => Equals(value.Value, task.ToString()));
+        Assert.Contains(traces, value => value.Template.StartsWith("EnqueueWorkItem ", StringComparison.Ordinal));
+        Assert.Contains(traces, value => value.Template.StartsWith("Add to RunQueue ", StringComparison.Ordinal));
+        Assert.Contains(traces, value => value.Template.StartsWith("About to execute task ", StringComparison.Ordinal));
 #endif
     }
 
     [Fact]
     public async Task DisabledWarningsDoNotFormatTaskState()
     {
-        using var provider = new TaskValueLoggerProvider(warningsEnabled: false);
-        using var loggerFactory = LoggerFactory.Create(builder => builder.SetMinimumLevel(LogLevel.Trace).AddProvider(provider));
-        using var context = UnitTestSchedulingContext.Create(loggerFactory);
-        context.ActivationServices.GetRequiredService<IOptions<SchedulingOptions>>().Value.TurnWarningLengthThreshold = TimeSpan.FromMilliseconds(-1);
         var state = new ThrowingTaskState();
         var task = new Task<int>(_ => 42, state);
 
-        context.WorkItemGroup.QueueTask(task);
-        context.WorkItemGroup.QueueAction(() => provider.FollowingTurnStarted = true);
-        await provider.FollowingTurnChecked.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        await RunAndCaptureLogs(task, expectedWarning: null);
 
-        Assert.Equal(42, await task);
         Assert.Equal(0, state.FormatCount);
-        Assert.DoesNotContain(provider.TaskValues, value => value.EventId.Id == (int)ErrorCode.SchedulerTurnTooLong3);
     }
 
     [Theory]
@@ -72,26 +58,47 @@ public class WorkItemGroupLoggingTests
 #endif
     public async Task FormattingFailureDoesNotInterruptQueuedWork(int throwOnTrace)
     {
-        using var provider = new TaskValueLoggerProvider(warningsEnabled: true);
-        using var loggerFactory = LoggerFactory.Create(builder => builder.SetMinimumLevel(LogLevel.Trace).AddProvider(provider));
-        using var context = UnitTestSchedulingContext.Create(loggerFactory);
-        context.ActivationServices.GetRequiredService<IOptions<SchedulingOptions>>().Value.TurnWarningLengthThreshold = TimeSpan.FromMilliseconds(-1);
         var task = throwOnTrace == 0 ? new Task<int>(_ => 42, new ThrowingTaskState()) : new ThrowingTask(throwOnTrace);
 
-        context.WorkItemGroup.QueueTask(task);
-        context.WorkItemGroup.QueueAction(() => provider.FollowingTurnStarted = true);
-        await provider.FollowingTurnChecked.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        var failedType = task.AsyncState?.GetType() ?? task.GetType();
+        var failure = $"{failedType} (ToString threw InvalidOperationException)";
+        var values = await RunAndCaptureLogs(task, throwOnTrace == 0 ? failure : "custom task");
+
+        if (throwOnTrace != 0)
+        {
+            Assert.Contains(values, value => Equals(value.Value, failure));
+        }
+    }
+
+    private static async Task<(EventId EventId, string Template, object? Value)[]> RunAndCaptureLogs(Task<int> task, string? expectedWarning)
+    {
+        // The following turn can still log after its task completes, so keep its logger independent of service disposal.
+        var logger = new TaskValueLogger(warningsEnabled: expectedWarning is not null);
+        var context = Substitute.For<IGrainContext>();
+        context.ActivationServices.GetService(typeof(ILogger<WorkItemGroup>)).Returns(logger);
+        var group = SchedulingHelper.CreateWorkItemGroupForTesting(context, NullLoggerFactory.Instance, out var services);
+        using var lifetime = (IDisposable)services;
+        services.GetRequiredService<IOptions<SchedulingOptions>>().Value.TurnWarningLengthThreshold = TimeSpan.FromMilliseconds(-1);
+
+        group.QueueTask(task);
+        var followingTurn = Task.Factory.StartNew(logger.TaskValues.ToArray, TestContext.Current.CancellationToken,
+            TaskCreationOptions.RunContinuationsAsynchronously, group.TaskScheduler);
+        var values = await followingTurn.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
 
         Assert.True(task.IsCompletedSuccessfully, task.Status.ToString());
         Assert.Equal(42, await task);
-        var values = provider.TaskValues.ToArray();
         Assert.All(values, value => Assert.IsType<string>(value.Value));
-        var failedType = task.AsyncState?.GetType() ?? task.GetType();
-        Assert.Contains(values, value => Equals(value.Value, $"{failedType} (ToString threw InvalidOperationException)"));
-        if (throwOnTrace != 0)
+        var warnings = values.Where(value => value.EventId.Id == (int)ErrorCode.SchedulerTurnTooLong3);
+        if (expectedWarning is null || Debugger.IsAttached)
         {
-            Assert.Contains(values, value => value.EventId.Id == (int)ErrorCode.SchedulerTurnTooLong3 && Equals(value.Value, "custom task"));
+            Assert.Empty(warnings);
         }
+        else
+        {
+            Assert.Equal(expectedWarning, Assert.Single(warnings).Value);
+        }
+
+        return values;
     }
 
     private sealed class ThrowingTask(int throwOnCall) : Task<int>(() => 42)
@@ -114,25 +121,12 @@ public class WorkItemGroupLoggingTests
         }
     }
 
-    private sealed class TaskValueLoggerProvider(bool warningsEnabled) : ILoggerProvider, ILogger
+    private sealed class TaskValueLogger(bool warningsEnabled) : ILogger<WorkItemGroup>
     {
         public ConcurrentQueue<(EventId EventId, string Template, object? Value)> TaskValues { get; } = new();
-        public TaskCompletionSource FollowingTurnChecked { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public bool FollowingTurnStarted { get; set; }
 
-        public ILogger CreateLogger(string categoryName) => this;
-        public bool IsEnabled(LogLevel logLevel)
-        {
-            // Wait until the final turn has acquired its logger before disposing activation services.
-            if (logLevel == LogLevel.Warning && FollowingTurnStarted)
-            {
-                FollowingTurnChecked.TrySetResult();
-            }
-
-            return logLevel != LogLevel.Warning || warningsEnabled;
-        }
+        public bool IsEnabled(LogLevel logLevel) => logLevel != LogLevel.Warning || warningsEnabled;
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
-        public void Dispose() { }
 
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
         {
