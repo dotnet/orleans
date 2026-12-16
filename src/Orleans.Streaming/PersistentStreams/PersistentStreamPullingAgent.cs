@@ -1245,24 +1245,28 @@ namespace Orleans.Streams
                     return;
                 }
 
-                try
+                var handshake = AddSubscriber_Impl(item.SubscriptionId, item.Stream, item.Consumer, item.FilterData, firstToken);
+                while (true)
                 {
-                    await AddSubscriber_Impl(item.SubscriptionId, item.Stream, item.Consumer, item.FilterData, firstToken);
-
-                    // If a concurrent AddSubscriber notification superseded the initial handshake,
-                    // keep the registration pin alive until the superseding handshake completes
-                    // and establishes the subscriber's cache cursor.
-                    while (!IsShutdown
-                        && streamData.TryGetConsumer(item.SubscriptionId, out var consumer)
-                        && !consumer.IsRegistered
-                        && consumer.LatestHandshakeTask is { IsCompleted: false } latestHandshake)
+                    try
                     {
-                        await latestHandshake;
+                        await handshake;
                     }
-                }
-                catch (Exception exception)
-                {
-                    LogWarningFailedToAddSubscription(item.Stream, exception);
+                    catch (Exception exception)
+                    {
+                        LogWarningFailedToAddSubscription(item.Stream, exception);
+                    }
+
+                    // Even a failed handshake can have a replacement which still needs the pin.
+                    if (IsShutdown
+                        || !streamData.TryGetConsumer(item.SubscriptionId, out var consumer)
+                        || consumer.IsRegistered
+                        || consumer.LatestHandshakeTask is not { IsCompleted: false } latestHandshake)
+                    {
+                        return;
+                    }
+
+                    handshake = latestHandshake;
                 }
             }
         }

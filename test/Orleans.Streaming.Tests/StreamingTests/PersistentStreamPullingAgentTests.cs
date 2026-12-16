@@ -812,8 +812,10 @@ namespace UnitTests.StreamingTests
         [TestSuite("BVT")]
         [TestProvider("None")]
         [TestArea("Streaming")]
-        [Fact, TestCategory("BVT"), TestCategory("Streaming")]
-        public async Task ReadFromQueue_MemoryPooledCache_HoldsRegistrationPinThroughSupersededHandshakeAndDeliversFirstBatch()
+        [Theory, TestCategory("BVT"), TestCategory("Streaming")]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ReadFromQueue_MemoryPooledCache_HoldsRegistrationPinThroughSupersededHandshakeAndDeliversFirstBatch(bool failUnregister)
         {
             var cancellationToken = TestContext.Current.CancellationToken;
             var cold = StreamId.Create("cold", Guid.NewGuid());
@@ -827,6 +829,8 @@ namespace UnitTests.StreamingTests
             var handshake1Release = new TaskCompletionSource<StreamHandshakeToken?>(TaskCreationOptions.RunContinuationsAsynchronously);
             var handshake2Started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var handshake2Release = new TaskCompletionSource<StreamHandshakeToken?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var unregisterStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var unregisterRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var deliveredTwoColdBatches = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var handshakeCallCount = 0;
 
@@ -871,6 +875,11 @@ namespace UnitTests.StreamingTests
             internalGrainFactory.GetGrain(coldConsumerGrainId).Returns(consumerRef);
 
             var pubSub = Substitute.For<IStreamPubSub>();
+            pubSub.UnregisterConsumer(coldSubId, coldId, Arg.Any<CancellationToken>()).Returns(_ =>
+            {
+                unregisterStarted.SetResult();
+                return unregisterRelease.Task;
+            });
             pubSub.RegisterProducer(default, default, cancellationToken).ReturnsForAnyArgs(call =>
             {
                 if (call.ArgAt<QualifiedStreamId>(0).Equals(coldId))
@@ -926,9 +935,12 @@ namespace UnitTests.StreamingTests
                 // Poll 1: reads coldBatch1, registers cold producer, and blocks inside the initial subscriber handshake.
                 Assert.True(await accessor.ReadFromQueue(queueId, receiver, 2));
                 await handshake1Started.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
-                registration = (await accessor.GetPubSubCache())[coldId].RegistrationTask;
+                var coldData = (await accessor.GetPubSubCache())[coldId];
+                registration = coldData.RegistrationTask;
                 Assert.NotNull(registration);
                 Assert.False(registration.IsCompleted);
+                var firstHandshake = Assert.Single(coldData.AllConsumers()).LatestHandshakeTask;
+                Assert.NotNull(firstHandshake);
 
                 // Poll 2 (before purge threshold): warm stream delivers and coldBatch2 arrives while cold handshake is blocked.
                 Assert.True(await accessor.ReadFromQueue(queueId, receiver, 2));
@@ -936,13 +948,29 @@ namespace UnitTests.StreamingTests
                 Assert.Equal(warmBatch.SequenceToken.SequenceNumber, Assert.Single(warmConsumer.DeliveredTokens).SequenceNumber);
                 Assert.Empty(coldConsumer.DeliveredTokens);
 
+                if (failUnregister)
+                {
+                    handshake1Release.SetException(
+                        (ClientNotAvailableException)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(ClientNotAvailableException)));
+                    await unregisterStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+                }
+
                 // A newer AddSubscriber notification (cacheToken: null) supersedes the initial handshake.
                 await agent.RunOrQueueTask(() => agent.AddSubscriber(coldSubId, coldId, coldConsumerGrainId, filterData: null, cancellationToken));
                 await handshake2Started.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
 
-                // Even if the superseded initial handshake exits before handshake #2 finishes,
-                // the registration pin must remain active across a purge until handshake #2 attaches its cursor.
-                handshake1Release.SetResult(null);
+                // Purge only after the superseded handshake exits, while the replacement is still pending.
+                if (failUnregister)
+                {
+                    unregisterRelease.SetException(new InvalidOperationException("Unregister failed"));
+                    await Assert.ThrowsAsync<InvalidOperationException>(() => firstHandshake.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken));
+                }
+                else
+                {
+                    handshake1Release.SetResult(null);
+                    await firstHandshake.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+                }
+
                 purgePredicate.ShouldPurge = true;
                 Assert.False(await accessor.ReadFromQueue(queueId, receiver, 2));
                 Assert.True(queueCache.IsUnderPressure());
@@ -962,6 +990,7 @@ namespace UnitTests.StreamingTests
             {
                 warmConsumer.ReleaseDelivery();
                 handshake1Release.TrySetResult(null);
+                unregisterRelease.TrySetResult();
                 handshake2Release.TrySetResult(null);
                 if (registration is not null) await registration.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
                 await accessor.Shutdown();
