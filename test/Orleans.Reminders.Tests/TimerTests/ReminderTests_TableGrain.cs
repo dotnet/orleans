@@ -422,6 +422,50 @@ namespace UnitTests.TimerTests
         }
 
         [Fact]
+        public async Task Rem_Grain_OwnershipLossStopsDeliveryWhileReadIsBlocked_AndReacquisitionReloads()
+        {
+            const string reminderName = "ownership_reacquisition";
+            using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            cancellation.CancelAfter(TestConstants.InitTimeout);
+            var grain = GrainFactory.GetGrain<IReminderTestGrain2>(Guid.NewGuid());
+            var grainId = grain.GetGrainId();
+            var service = Assert.Single(HostedCluster.Silos).ServiceProvider.GetRequiredService<LocalReminderService>();
+            var fullRange = RangeFactory.CreateFullRange();
+            var hash = grainId.GetUniformHashCode();
+            var withoutGrain = RangeFactory.CreateRange(hash, unchecked(hash - 1));
+            await grain.StartReminder(reminderName, TimeSpan.FromSeconds(20), TimeSpan.FromMinutes(2)).WaitAsync(cancellation.Token);
+            await observer.WaitForSchedulesArmedAsync(cancellation.Token, (grain, reminderName));
+            await using var read = _readController.BlockNextRangeRead(grainId, cancellation.Token);
+            var refresh = service.TestOnlyRefresh();
+            await read.WaitUntilBlockedAsync(cancellation.Token);
+            try
+            {
+                var quiesced = observer.WaitForReminderQuiescenceAsync(grainId, reminderName, cancellation.Token);
+                var releaseOwnership = service.TestOnlyChangeRange(fullRange, withoutGrain, increased: false);
+                await quiesced;
+                Assert.False(refresh.IsCompleted);
+                Assert.Equal(0, observer.GetActiveReminderCount(grainId, reminderName));
+
+                var reloaded = observer.WaitForActiveReminderCountAsync(grainId, 1, cancellation.Token, reminderName);
+                var reacquire = service.TestOnlyChangeRange(withoutGrain, fullRange, increased: true);
+                read.Release();
+                await Task.WhenAll(refresh, releaseOwnership, reacquire, reloaded).WaitAsync(cancellation.Token);
+                await observer.WaitForSchedulesArmedAsync(cancellation.Token, (grain, reminderName));
+                var tick = observer.ArmTickCompletion(cancellation.Token, (grain, reminderName));
+                await AdvanceReminderTimeAsync(TimeSpan.FromSeconds(20), cancellation.Token);
+                await observer.WaitForTickCompletedAsync(tick).WaitAsync(cancellation.Token);
+                Assert.Equal(1, await grain.GetCounter(reminderName).WaitAsync(cancellation.Token));
+                await StopReminderAndWaitForQuiescenceAsync(grain, reminderName, grain.StopReminder, cancellation.Token);
+            }
+            finally
+            {
+                read.Release();
+                await service.TestOnlyChangeRange(withoutGrain, fullRange, increased: true)
+                    .WaitAsync(TestConstants.InitTimeout, TestContext.Current.CancellationToken);
+            }
+        }
+
+        [Fact]
         public async Task Rem_Grain_StaleRefreshCannotReloadNearScheduleAfterDistantUpdate()
         {
             const string reminderName = "stale_refresh_distant_update";
