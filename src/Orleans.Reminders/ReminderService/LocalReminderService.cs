@@ -28,7 +28,7 @@ namespace Orleans.Runtime.ReminderService
         private readonly Dictionary<ReminderIdentity, LocalReminderData> localReminders = new();
         private readonly IReminderTable reminderTable;
         private TaskCompletionSource initialReadProgress = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private readonly List<ReminderRange> loadedInitialRanges = [];
+        private List<ReminderRange> loadedInitialRanges = [];
         private readonly IAsyncTimer listRefreshTimer; // timer that refreshes our list of reminders to reflect global reminder table
         private readonly GrainReferenceActivator _referenceActivator;
         private readonly GrainInterfaceType _grainInterfaceType;
@@ -638,10 +638,14 @@ namespace Orleans.Runtime.ReminderService
             if (acquired.Count > 0 || released.Count > 0)
             {
                 _ = base.OnRangeChange(oldRange, newRange, increased);
-                loadedInitialRanges.Clear();
-                pendingRanges = pendingRanges.SelectMany(r => newRanges.SelectMany(r.Intersections)).ToList();
+                // Only continuously owned coverage stays ready. Reacquired ranges must load again.
+                loadedInitialRanges = RetainOwnedRanges(loadedInitialRanges);
+                pendingRanges = RetainOwnedRanges(pendingRanges);
                 AddPendingRanges(acquired);
                 RemoveOutOfRangeReminders(tasks);
+
+                List<ReminderRange> RetainOwnedRanges(List<ReminderRange> ranges)
+                    => ranges.Count == 0 ? ranges : ranges.SelectMany(r => newRanges.SelectMany(r.Intersections)).ToList();
             }
 
             var status = Status;
