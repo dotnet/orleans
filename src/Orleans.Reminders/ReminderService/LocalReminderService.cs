@@ -425,7 +425,7 @@ namespace Orleans.Runtime.ReminderService
             LogTraceRingRange(RingRange, RangeSerialNumber, localReminders.Count);
             var completionTasks = new List<Task>();
             List<ReminderRange>? failedInitialRanges = null;
-            PriorityQueue<ReminderRange, DateTime>? revisits = null;
+            PriorityQueue<(ReminderRange Range, int Serial), DateTime>? revisits = null;
             var revisiting = false;
             while (pendingRanges.Count > 0 && !StoppedCancellationTokenSource.IsCancellationRequested)
             {
@@ -433,7 +433,19 @@ namespace Orleans.Runtime.ReminderService
                 ReminderRange range;
                 if (!revisiting && revisits is not null && revisits.TryPeek(out _, out var due) && due <= _timeProvider.GetUtcNow().UtcDateTime)
                 {
-                    range = revisits.Dequeue();
+                    var (scheduled, serial) = revisits.Dequeue();
+                    if (serial != RangeSerialNumber)
+                    {
+                        // Preserve deadlines for retained coverage, even when another range changed hands.
+                        foreach (var portion in GetRanges(RingRange).SelectMany(scheduled.Intersections))
+                        {
+                            revisits.Enqueue((portion, RangeSerialNumber), due);
+                        }
+
+                        continue;
+                    }
+
+                    range = scheduled;
                     if (retryRanges.Count > 0 && retryRanges.Any(range.Intersects))
                     {
                         continue;
@@ -476,21 +488,19 @@ namespace Orleans.Runtime.ReminderService
                     }
 
                     completionTasks.Add(Task.FromException(exception));
-                    if (rangeSerialNumber != RangeSerialNumber) revisits?.Clear();
                     continue;
                 }
 
                 if (rangeSerialNumber != RangeSerialNumber)
                 {
                     // The snapshot was discarded. Preserve coverage even across loss and reacquisition.
-                    revisits?.Clear();
                     RequeueOwnedRange(range);
                     continue;
                 }
 
                 if (revisitAt is { } deadline && pendingRanges.Count > 0)
                 {
-                    (revisits ??= new()).Enqueue(range, deadline);
+                    (revisits ??= new()).Enqueue((range, rangeSerialNumber), deadline);
                 }
 
                 if (Status == GrainServiceStatus.Booting)
