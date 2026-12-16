@@ -635,8 +635,11 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
 
     [TestSuite("BVT")]
     [TestProvider("None")]
-    [Fact, TestCategory("BVT")]
-    public async Task InitialRead_RevisitsAnEarlyRangeBeforeItsExcludedTick()
+    [Theory, TestCategory("BVT")]
+    [InlineData(null)]
+    [InlineData(29)]
+    [InlineData(0)]
+    public async Task InitialRead_RevisitsAnEarlyRangeBeforeItsExcludedTick(int? releasedIndex)
     {
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         cancellation.CancelAfter(TestConstants.InitTimeout);
@@ -665,8 +668,9 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
         await initial.WaitUntilBlockedAsync(cancellation.Token);
         var service = Assert.Single(cluster.Silos).ServiceProvider.GetRequiredService<LocalReminderService>();
         var hash = grainId.GetUniformHashCode();
-        var ranges = RangeFactory.CreateRange(Enumerable.Range(0, 30).Select(i =>
-            RangeFactory.CreateRange(unchecked(hash + 2u * (uint)i - 1), unchecked(hash + 2u * (uint)i))).ToList());
+        var parts = Enumerable.Range(0, 30).Select(i =>
+            RangeFactory.CreateRange(unchecked(hash + 2u * (uint)i - 1), unchecked(hash + 2u * (uint)i))).ToList();
+        var ranges = RangeFactory.CreateRange(parts);
         var row = new ReminderEntry
         {
             GrainId = grainId,
@@ -684,6 +688,13 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
             for (var i = 0; i < 11; i++)
             {
                 await read.WaitUntilBlockedAsync(cancellation.Token);
+                if (releasedIndex is { } index && i == 1)
+                {
+                    parts.RemoveAt(index);
+                    change = Task.WhenAll(change, service.TestOnlyChangeRange(ranges, RangeFactory.CreateRange(parts), increased: false));
+                    await DrainSchedulerAsync(service);
+                }
+
                 await clock.AdvanceAsync(TimeSpan.FromSeconds(1), cancellation.Token);
                 var previous = read;
                 read = table.BlockNextRangeRead(cancellation.Token);
@@ -693,8 +704,15 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
 
             await read.WaitUntilBlockedAsync(cancellation.Token);
             Assert.False(change.IsCompleted);
-            Assert.Equal(1, clock.DiagnosticObserver.GetActiveReminderCount(grainId, row.ReminderName));
             Assert.Equal(1, table.MaximumConcurrentRangeReads);
+            if (releasedIndex == 0)
+            {
+                Assert.Single(table.RangeReads, range => range.End == hash);
+                Assert.Equal(0, clock.DiagnosticObserver.GetActiveReminderCount(grainId, row.ReminderName));
+                return;
+            }
+
+            Assert.Equal(1, clock.DiagnosticObserver.GetActiveReminderCount(grainId, row.ReminderName));
             await clock.DiagnosticObserver.WaitForLocalReminderScheduleAsync(grainId, row.ReminderName, cancellation.Token);
             var tick = clock.DiagnosticObserver.WaitForReminderTickAsync(grainId, cancellation.Token, row.ReminderName);
             await clock.AdvanceAsync(TimeSpan.FromSeconds(1), cancellation.Token);
