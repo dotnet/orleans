@@ -453,11 +453,16 @@ namespace Orleans.Runtime.ReminderService
                     // The snapshot was discarded. Preserve coverage even across loss and reacquisition.
                     RequeueOwnedRange(range);
                 }
-                else if (Status == GrainServiceStatus.Booting && !initialReadProgress.Task.IsCompleted)
+                else if (Status == GrainServiceStatus.Booting)
                 {
-                    loadedInitialRanges.Add(range);
-                    initialReadProgress.SetResult();
-                    initialReadProgress = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                    // Full retries revisit healthy ranges. Only ownership loss invalidates their readiness.
+                    loadedInitialRanges.AddRange(ExceptRanges([range], loadedInitialRanges.Where(range.Intersects)));
+
+                    // After repeated failures, keep failing fast only for ranges which still haven't loaded.
+                    if (initialReadProgress.TrySetResult())
+                    {
+                        initialReadProgress = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                    }
                 }
             }
 
@@ -546,7 +551,7 @@ namespace Orleans.Runtime.ReminderService
                 .Select(static r => r.Begin == r.End ? ReminderRange.Full : ReminderRange.Create(r.Begin, r.End))
                 .ToList();
 
-        private static List<ReminderRange> ExceptRanges(List<ReminderRange> ranges, List<ReminderRange> excluded)
+        private static List<ReminderRange> ExceptRanges(List<ReminderRange> ranges, IEnumerable<ReminderRange> excluded)
         {
             foreach (var range in excluded)
             {
@@ -790,7 +795,6 @@ namespace Orleans.Runtime.ReminderService
                 if (StoppedCancellationTokenSource.IsCancellationRequested) return;
 
                 initialReadCallCount++;
-                loadedInitialRanges.Clear();
                 await ReadAndUpdateReminders();
                 while (!StoppedCancellationTokenSource.IsCancellationRequested)
                 {

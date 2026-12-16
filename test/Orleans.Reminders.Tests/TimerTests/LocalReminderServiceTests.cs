@@ -1,5 +1,6 @@
 using System.Diagnostics.Metrics;
 using System.Linq;
+using System.Threading.Channels;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -422,7 +423,7 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
         var service = Assert.Single(cluster.Silos).ServiceProvider.GetRequiredService<LocalReminderService>();
         await clock.FirstTimer.Task.WaitAsync(cancellation.Token);
         clock.Advance(TimeSpan.FromSeconds(31));
-        await clock.PeriodicTimer.Task.WaitAsync(cancellation.Token);
+        await clock.WaitForPeriodicTimerAsync(cancellation.Token);
 
         var oldRange = RangeFactory.CreateRange(0, 10);
         await service.TestOnlyChangeRange(RangeFactory.CreateFullRange(), oldRange, increased: false);
@@ -644,6 +645,78 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
                 grainId, "startup", TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1), cancellation.Token));
             service.Scheduler.QueueTask(register);
             return register.WaitAsync(cancellation.Token);
+        }
+    }
+
+    [TestSuite("BVT")]
+    [TestProvider("None")]
+    [Theory, TestCategory("BVT")]
+    [InlineData(1)]
+    [InlineData(3)]
+    public async Task InitialRead_RetryKeepsLoadedRangeReady(int failures)
+    {
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        cancellation.CancelAfter(TestConstants.InitTimeout);
+        var table = new NullReturningReminderTable();
+        var clock = new RefreshClock();
+        var builder = new InProcessTestClusterBuilder(1);
+        builder.ConfigureSilo((_, silo) => silo.AddReminders().ConfigureServices(services =>
+        {
+            services.AddKeyedSingleton<TimeProvider>(ReminderTimeProviderNames.Reminders, clock);
+            services.AddSingleton<IReminderTable>(table);
+        }));
+        await using var cluster = builder.Build();
+        using var initial = table.BlockNextRangeRead(cancellation.Token);
+        await cluster.DeployAsync(cancellation.Token);
+        await initial.WaitUntilBlockedAsync(cancellation.Token);
+        var service = Assert.Single(cluster.Silos).ServiceProvider.GetRequiredService<LocalReminderService>();
+        initial.Fail(new ControlledRangeReadException());
+        await clock.FirstTimer.Task.WaitAsync(cancellation.Token);
+        var delay = TimeSpan.FromSeconds(31);
+        for (var attempt = 1; attempt < failures; attempt++)
+        {
+            using var read = table.BlockNextRangeRead(cancellation.Token);
+            clock.Advance(delay);
+            await read.WaitUntilBlockedAsync(cancellation.Token);
+            read.Fail(new ControlledRangeReadException());
+            await clock.WaitForPeriodicTimerAsync(cancellation.Token);
+            delay = TimeSpan.FromMinutes(5);
+        }
+
+        var healthy = GrainId.Create("test", "healthy");
+        var stalled = GrainId.Create("test", "stalled");
+        var hash = healthy.GetUniformHashCode();
+        var stalledHash = stalled.GetUniformHashCode();
+        var ranges = RangeFactory.CreateRange([
+            RangeFactory.CreateRange(unchecked(stalledHash - 1), stalledHash),
+            RangeFactory.CreateRange(unchecked(hash - 1), hash)]);
+        using var first = table.BlockNextRangeRead(cancellation.Token);
+        var change = service.TestOnlyChangeRange(RangeFactory.CreateFullRange(), ranges, increased: false);
+        await first.WaitUntilBlockedAsync(cancellation.Token);
+        first.Fail(new ControlledRangeReadException());
+        await Assert.ThrowsAsync<ControlledRangeReadException>(() => change);
+        Assert.Equal((unchecked(hash - 1), hash), table.RangeReads[^1]);
+        if (failures == 3)
+        {
+            await Assert.ThrowsAsync<OrleansException>(() => RegisterAsync(stalled));
+            await RegisterAsync(healthy);
+        }
+
+        using var retry = table.BlockNextRangeRead(cancellation.Token);
+        clock.Advance(delay);
+        await retry.WaitUntilBlockedAsync(cancellation.Token);
+        await RegisterAsync(healthy);
+        Assert.False(service.TestOnlyIsStarted);
+        retry.Release();
+        await clock.WaitForPeriodicTimerAsync(cancellation.Token);
+        Assert.True(service.TestOnlyIsStarted);
+
+        Task<IGrainReminder> RegisterAsync(GrainId id)
+        {
+            var register = new Task<Task<IGrainReminder>>(() => service.RegisterOrUpdateReminder(
+                id, "startup", TimeSpan.FromHours(1), TimeSpan.FromHours(1), cancellation.Token));
+            service.Scheduler.QueueTask(register);
+            return register.Unwrap().WaitAsync(TimeSpan.FromSeconds(5), cancellation.Token);
         }
     }
 
@@ -1507,7 +1580,10 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
     private sealed class RefreshClock : FakeTimeProvider
     {
         public TaskCompletionSource FirstTimer { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public TaskCompletionSource PeriodicTimer { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly Channel<bool> _periodicTimers = Channel.CreateUnbounded<bool>();
+
+        public async Task WaitForPeriodicTimerAsync(CancellationToken cancellationToken)
+            => await _periodicTimers.Reader.ReadAsync(cancellationToken);
 
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
         {
@@ -1515,7 +1591,7 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
             FirstTimer.TrySetResult();
             if (dueTime > TimeSpan.FromMinutes(1))
             {
-                PeriodicTimer.TrySetResult();
+                _periodicTimers.Writer.TryWrite(true);
             }
 
             return timer;
