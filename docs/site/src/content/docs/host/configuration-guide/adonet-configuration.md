@@ -65,10 +65,9 @@ Not every capability supports every database. The presence of a script in the pr
 ## Apply and upgrade schemas
 
 1. Back up application data according to the database recovery policy.
-2. Apply the main script for a new database.
-3. Apply the script for each configured Orleans capability.
-4. For MySQL/MariaDB clustering and streaming upgrades, reapply `MySQL-Main.sql` and the canonical provider scripts. They create missing tables and refresh procedures and queries while preserving stored data. Stop all affected silos during procedure replacement and restart them after every required script succeeds. For other providers, review the provider's `Migrations` directory.
-5. Validate with a staging cluster using the same driver and database engine version.
+2. For a new database, apply the main script, then the script for each configured Orleans capability.
+3. For MySQL/MariaDB clustering and streaming upgrades, pause client-side stream publishers, drain in-flight publishes, and stop all affected silos. Reapply `MySQL-Main.sql` and the relevant [clustering and streaming scripts](../../migration/deployment-and-rollback.md#upgrade-mysql-and-mariadb-clustering-and-streaming). Restart silos and resume publishing only after every required script succeeds. For other capabilities and providers, review the provider's `Migrations` directory.
+4. Validate with a staging cluster using the same driver and database engine version.
 
 ## Production database layout
 

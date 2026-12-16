@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using MySql.Data.MySqlClient;
 using Orleans.Streaming.AdoNet;
 using Orleans.Tests.SqlUtils;
 using UnitTests.General;
@@ -101,6 +102,52 @@ public sealed class AdoNetStreamingMigrationTests
         Assert.Equal(maxAttempts, retryDeadLetter.Dequeued);
         Assert.Equal(evictionBatchSize, (await ReadDeadLettersAsync(database, batchQueueId)).Count);
         Assert.Equal(2, (await database.Storage.ReadAsync<AdoNetStreamMessage>("SELECT * FROM OrleansStreamMessage", cancellationToken)).Count());
+    }
+
+    [Fact]
+    [TestProvider("MySql")]
+    public async Task MySql_DequeueAndEviction_SkipLockedMessagesUntilReleased()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var (database, queries) = await CreateMigratedDatabaseAsync(upgrade: true, cancellationToken);
+        // Initialize the schedule so the competing receiver advances it even with changed-row counts.
+        Assert.Empty(await GetMessagesAsync(queries));
+        var locked = await queries.QueueStreamMessageAsync(ServiceId, ProviderId, QueueId, [1], 600);
+        var lockedExpired = await queries.QueueStreamMessageAsync(ServiceId, ProviderId, QueueId, [2], -2);
+        var available = await queries.QueueStreamMessageAsync(ServiceId, ProviderId, QueueId, [3], 600);
+        var expired = await queries.QueueStreamMessageAsync(ServiceId, ProviderId, QueueId, [4], -2);
+
+        // Lock by the full primary key so the later eligible rows remain available to the competing receiver.
+        await using var connection = new MySqlConnection(database.CurrentConnectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            SELECT MessageId FROM OrleansStreamMessage
+            WHERE ServiceId = @service AND ProviderId = @provider AND QueueId = @queue AND MessageId = @id
+            FOR UPDATE
+            """;
+        command.Parameters.AddWithValue("@service", ServiceId);
+        command.Parameters.AddWithValue("@provider", ProviderId);
+        command.Parameters.AddWithValue("@queue", QueueId);
+        var id = command.Parameters.Add("@id", MySqlDbType.Int64);
+        foreach (var messageId in new[] { locked.MessageId, lockedExpired.MessageId })
+        {
+            id.Value = messageId;
+            Assert.Equal(messageId, await command.ExecuteScalarAsync(cancellationToken));
+        }
+
+        var first = Assert.Single(await GetMessagesAsync(queries));
+        Assert.Equal(available.MessageId, first.MessageId);
+        Assert.Equal(1, first.Dequeued);
+        Assert.Equal(expired.MessageId, Assert.Single(await ReadDeadLettersAsync(database, QueueId)).MessageId);
+
+        await transaction.RollbackAsync(cancellationToken);
+        var second = Assert.Single(await GetMessagesAsync(queries));
+        Assert.Equal(locked.MessageId, second.MessageId);
+        Assert.Equal(1, second.Dequeued);
+        Assert.Equal([lockedExpired.MessageId, expired.MessageId], (await ReadDeadLettersAsync(database, QueueId)).Select(m => m.MessageId));
     }
 
     // src/AdoNet/Orleans.Streaming.AdoNet/MySQL-Streaming.sql from 845672b8d84813859aa54245efd0eebb8f0233e2,

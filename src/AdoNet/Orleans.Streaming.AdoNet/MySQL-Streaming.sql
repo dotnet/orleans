@@ -1,7 +1,8 @@
 -- Creates or upgrades MySQL/MariaDB streaming tables, procedures, and queries. Run MySQL-Main.sql first.
--- Stop all silos using this streaming database before running the complete script, then restart them.
--- Procedure replacement commits through separate DDL statements. If interrupted, rerun the complete script
--- before restarting silos. Existing queued messages, sequence numbers, and dead letters are preserved.
+-- Pause client-side stream publishers, drain in-flight publishes, then stop all silos using this database.
+-- Procedure replacement commits through separate DDL statements. If interrupted, rerun the complete script.
+-- Restart silos and resume publishing only after every required script succeeds.
+-- Existing queued messages, sequence numbers, eviction schedules, and dead letters are preserved.
 
 CREATE TABLE IF NOT EXISTS OrleansStreamMessageSequence
 (
@@ -742,6 +743,8 @@ BEGIN
 
 DECLARE _Now DATETIME(6) DEFAULT UTC_TIMESTAMP();
 
+START TRANSACTION;
+
 /* elect the batch of messages to remove */
 CREATE TEMPORARY TABLE _Batch
 (
@@ -782,6 +785,8 @@ INNER JOIN _Batch AS B
     AND M.MessageId = B.MessageId;
 
 DROP TEMPORARY TABLE _Batch;
+
+COMMIT;
 
 END$$
 
