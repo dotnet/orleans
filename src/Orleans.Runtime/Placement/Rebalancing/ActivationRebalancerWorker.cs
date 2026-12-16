@@ -33,6 +33,13 @@ internal sealed partial class ActivationRebalancerWorker(
 {
     private readonly record struct ResourceStatistics(long MemoryUsage, int ActivationCount);
 
+    private readonly record struct GroupLoad(
+        Dictionary<SiloAddress, ResourceStatistics> Statistics, int TotalActivations, double MeanMemoryUsage, double Entropy)
+    {
+        public double MaximumEntropy => Math.Log(Statistics.Count);
+        public double NormalizedEntropy => Entropy / MaximumEntropy;
+    }
+
     [GenerateSerializer, Immutable, Alias("RebalancerState")]
     internal readonly record struct RebalancerState(
         int StagnantCycles, int FailedSessions,
@@ -283,8 +290,7 @@ internal sealed partial class ActivationRebalancerWorker(
         // The worker knows aggregate counts, not which types contribute to each silo's load.
         var manifests = clusterManifestProvider.Current.Silos;
         var groupEntropies = new Dictionary<GrainManifest, double>();
-        var migrationTasks = new List<Task>();
-        var balanced = true;
+        var unbalancedGroups = new List<GroupLoad>();
         var largestChange = 0d;
         foreach (var group in snapshot.GroupBy(entry => manifests.GetValueOrDefault(entry.Key)))
         {
@@ -293,29 +299,23 @@ internal sealed partial class ActivationRebalancerWorker(
                 continue;
             }
 
-            var statistics = group.Count() == snapshot.Count ? snapshot : group.ToDictionary();
-            var load = statistics == snapshot ? clusterLoad : ComputeLoad(statistics);
-            var maxEntropy = Math.Log(statistics.Count);
-            var normalizedEntropy = load.Entropy / maxEntropy;
+            var load = group.Count() == snapshot.Count ? clusterLoad : ComputeLoad(group.ToDictionary());
+            var normalizedEntropy = load.NormalizedEntropy;
             groupEntropies.Add(manifest, normalizedEntropy);
             var allowedDeviation = ComputeAllowedEntropyDeviation(load.TotalActivations);
             if (1 - normalizedEntropy < allowedDeviation)
             {
-                LogMaxEntropyDeviationReached(1 - normalizedEntropy, load.Entropy, maxEntropy, allowedDeviation);
+                LogMaxEntropyDeviationReached(1 - normalizedEntropy, load.Entropy, load.MaximumEntropy, allowedDeviation);
                 continue;
             }
 
-            balanced = false;
+            unbalancedGroups.Add(load);
             var change = Math.Abs(normalizedEntropy - _previousGroupEntropies.GetValueOrDefault(manifest));
             largestChange = Math.Max(largestChange, change);
-            if (change >= _options.EntropyQuantum)
-            {
-                activationsMigrated += MigrateGroup(statistics, load.TotalActivations, load.MeanMemoryUsage, normalizedEntropy, migrationTasks, cancellationToken);
-            }
         }
 
         _previousGroupEntropies = groupEntropies;
-        if (balanced)
+        if (unbalancedGroups.Count == 0)
         {
             cycleStopwatch.Stop();
             ActivationRebalancerEvents.EmitCycleStop(localSiloDetails.SiloAddress, cycleNumber, activationsMigrated, entropyDeviation, cycleStopwatch.Elapsed, sessionCompleted: true);
@@ -347,6 +347,13 @@ internal sealed partial class ActivationRebalancerWorker(
             LogFailedSessionsReset();
         }
 
+        // The quantum controls the session. A capped move can be below it for an individual group.
+        var migrationTasks = new List<Task>();
+        foreach (var load in unbalancedGroups)
+        {
+            activationsMigrated += MigrateGroup(load, migrationTasks, cancellationToken);
+        }
+
         if (migrationTasks.Count > 0)
         {
             await Task.WhenAll(migrationTasks).WaitAsync(cancellationToken);
@@ -358,24 +365,18 @@ internal sealed partial class ActivationRebalancerWorker(
         ActivationRebalancerEvents.EmitCycleStop(localSiloDetails.SiloAddress, cycleNumber, activationsMigrated, entropyDeviation, cycleStopwatch.Elapsed, sessionCompleted: false);
     }
 
-    private static (int TotalActivations, double MeanMemoryUsage, double Entropy) ComputeLoad(Dictionary<SiloAddress, ResourceStatistics> statistics)
+    private static GroupLoad ComputeLoad(Dictionary<SiloAddress, ResourceStatistics> statistics)
     {
         var totalActivations = statistics.Sum(x => x.Value.ActivationCount);
         var meanMemoryUsage = ComputeHarmonicMean(statistics.Values);
-        return (totalActivations, meanMemoryUsage, ComputeEntropy(statistics.Values, totalActivations, meanMemoryUsage));
+        return new(statistics, totalActivations, meanMemoryUsage, ComputeEntropy(statistics.Values, totalActivations, meanMemoryUsage));
     }
 
-    private int MigrateGroup(
-        Dictionary<SiloAddress, ResourceStatistics> statistics,
-        int totalActivations,
-        double meanMemoryUsage,
-        double normalizedEntropy,
-        List<Task> migrationTasks,
-        CancellationToken cancellationToken)
+    private int MigrateGroup(GroupLoad load, List<Task> migrationTasks, CancellationToken cancellationToken)
     {
         var activationsMigrated = 0;
-        var scalingFactor = ComputeAdaptiveScaling(statistics.Count, _rebalancingCycle);
-        var sorted = statistics.OrderBy(x => x.Value.ActivationCount).ToArray();
+        var scalingFactor = load.NormalizedEntropy * ComputeAdaptiveScaling(load.Statistics.Count, _rebalancingCycle);
+        var sorted = load.Statistics.OrderBy(x => x.Value.ActivationCount).ToArray();
         for (var i = 0; i < sorted.Length / 2; i++)
         {
             var (lowSilo, low) = sorted[i];
@@ -383,7 +384,7 @@ internal sealed partial class ActivationRebalancerWorker(
             var difference = Math.Abs((low.ActivationCount - IdealCount(low)) - (high.ActivationCount - IdealCount(high)));
             var lowCount = low.ActivationCount;
             var highCount = high.ActivationCount;
-            var delta = Math.Min((int)(normalizedEntropy * scalingFactor * (difference / 2)), Math.Min(highCount, _options.ActivationMigrationCountLimit));
+            var delta = Math.Min((int)(scalingFactor * (difference / 2)), Math.Min(highCount, _options.ActivationMigrationCountLimit));
             if (delta == 0)
             {
                 continue;
@@ -400,7 +401,7 @@ internal sealed partial class ActivationRebalancerWorker(
 
         return activationsMigrated;
 
-        double IdealCount(ResourceStatistics silo) => ((double)totalActivations / statistics.Count) * (meanMemoryUsage / silo.MemoryUsage);
+        double IdealCount(ResourceStatistics silo) => ((double)load.TotalActivations / load.Statistics.Count) * (load.MeanMemoryUsage / silo.MemoryUsage);
     }
 
     private void UpdateStatistics(SiloAddress lowSilo, SiloAddress highSilo, int delta)

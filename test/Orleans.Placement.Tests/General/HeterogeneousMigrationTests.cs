@@ -1,5 +1,6 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Time.Testing;
 using Orleans.Configuration;
 using Orleans.Placement.Rebalancing;
 using Orleans.Placement.Repartitioning;
@@ -27,6 +28,24 @@ public sealed class HeterogeneousMigrationTests(HeterogeneousMigrationTests.Fixt
     private IGrainFactory SourceFactory => Source.ServiceProvider.GetRequiredService<IGrainFactory>();
     private GrainId NewUnsupportedOnPeer() => SourceFactory.GetGrain<IRepartitionerMigrationProbe>(Guid.NewGuid()).GetGrainId();
     private GrainId NewShared() => SourceFactory.GetGrain<IRebalancingTestGrain>(Guid.NewGuid()).GetGrainId();
+
+    private sealed class EqualMemory : IEnvironmentStatisticsProvider
+    {
+        public EnvironmentStatistics GetEnvironmentStatistics() => new(10, 10, 100, 100, 900, 900, 1000);
+    }
+
+    private static async Task PublishCounts(InProcessTestCluster cluster, SiloAddress host, params int[] counts)
+    {
+        var services = cluster.GetSiloForAddress(host)!.ServiceProvider;
+        var publisher = services.GetRequiredService<DeploymentLoadPublisher>();
+        var options = services.GetRequiredService<IOptions<LoadSheddingOptions>>();
+        var memory = new EqualMemory();
+        foreach (var (silo, count) in cluster.Silos.OrderBy(s => s.Name).Zip(counts))
+        {
+            var statistics = new SiloRuntimeStatistics(count, count, memory, options, 0, DateTime.UtcNow);
+            await publisher.UpdateRuntimeStatistics(silo.SiloAddress, statistics, TestContext.Current.CancellationToken);
+        }
+    }
 
     public async ValueTask DisposeAsync()
     {
@@ -64,17 +83,10 @@ public sealed class HeterogeneousMigrationTests(HeterogeneousMigrationTests.Fixt
         var compatible = cluster.Silos.Single(s => s.Name == "Silo_1");
         var worker = fixture.GrainFactory.GetGrain<IActivationRebalancerWorker>(0);
         var before = await worker.GetReport(cancellationToken);
-        var services = cluster.GetSiloForAddress(before.Host)!.ServiceProvider;
-        var publisher = services.GetRequiredService<DeploymentLoadPublisher>();
         var grain = await ActivateOnSource<IRepartitionerMigrationProbe>(g => g.GetAddress());
 
         // Drive a real migration without creating 100,000 activations to represent the unrelated role.
-        foreach (var (silo, count) in new[] { (Source, 100), (compatible, 20), (Peer, singletonCount) })
-        {
-            var statistics = new SiloRuntimeStatistics(count, count, services.GetRequiredService<IEnvironmentStatisticsProvider>(),
-                services.GetRequiredService<IOptions<LoadSheddingOptions>>(), 0, DateTime.UtcNow);
-            await publisher.UpdateRuntimeStatistics(silo.SiloAddress, statistics, cancellationToken);
-        }
+        await PublishCounts(cluster, before.Host, 100, 20, singletonCount);
 
         using var events = RebalancerDiagnosticObserver.Create(cluster);
         var cycle = events.WaitForCycleAsync();
@@ -95,6 +107,58 @@ public sealed class HeterogeneousMigrationTests(HeterogeneousMigrationTests.Fixt
         {
             await worker.SuspendRebalancing(null, cancellationToken);
         }
+    }
+
+    [Fact]
+    public async Task Rebalancer_ContinuesAllUnbalancedGroupsWhileAnyMakesProgress()
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        await using var groups = new Fixture { SiloCount = 4, Clock = clock };
+        await groups.InitializeAsync();
+        var worker = groups.GrainFactory.GetGrain<IActivationRebalancerWorker>(0);
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var host = (await worker.GetReport(cancellationToken)).Host;
+        using var events = RebalancerDiagnosticObserver.Create(groups.HostedCluster);
+
+        await PublishCounts(groups.HostedCluster, host, 100_000, 20_000, 1000, 200);
+        await worker.ResumeRebalancing(cancellationToken);
+        await CheckCycle(2, false);
+        // A single move in the larger group is below the entropy quantum.
+        await PublishCounts(groups.HostedCluster, host, 99_999, 20_001, 999, 201);
+        await CheckCycle(2, false);
+        await CheckCycle(0, false);
+        await PublishCounts(groups.HostedCluster, host, 60_000, 60_000, 800, 400);
+        await CheckCycle(1, false);
+        await PublishCounts(groups.HostedCluster, host, 60_000, 60_000, 600, 600);
+        await CheckCycle(0, true);
+
+        async Task CheckCycle(int requested, bool completed)
+        {
+            var cycle = events.WaitForCycleAsync();
+            clock.Advance(ActivationRebalancerOptions.DEFAULT_SESSION_CYCLE_PERIOD);
+            var result = await cycle.WaitAsync(cancellationToken);
+            await worker.GetReport(cancellationToken);
+            Assert.Equal(requested, result.ActivationsMigrated);
+            Assert.Equal(completed, result.SessionCompleted);
+            events.Clear();
+        }
+    }
+
+    [Fact]
+    public async Task Rebalancer_CompletesWithoutRequestsForSingletonGroups()
+    {
+        await using var groups = new Fixture { SiloCount = 2 };
+        await groups.InitializeAsync();
+        var worker = groups.GrainFactory.GetGrain<IActivationRebalancerWorker>(0);
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var host = (await worker.GetReport(cancellationToken)).Host;
+        await PublishCounts(groups.HostedCluster, host, 100, 20);
+        using var events = RebalancerDiagnosticObserver.Create(groups.HostedCluster);
+        var cycle = events.WaitForCycleAsync();
+        await worker.ResumeRebalancing(cancellationToken);
+        var result = await cycle.WaitAsync(cancellationToken);
+        Assert.True(result.SessionCompleted);
+        Assert.Equal(0, result.ActivationsMigrated);
     }
 
     [Theory]
@@ -177,6 +241,9 @@ public sealed class HeterogeneousMigrationTests(HeterogeneousMigrationTests.Fixt
 
     public sealed class Fixture : BaseInProcessTestClusterFixture
     {
+        public short SiloCount { get; init; } = 3;
+        public FakeTimeProvider? Clock { get; init; }
+
         public override async ValueTask InitializeAsync()
         {
             await base.InitializeAsync();
@@ -185,11 +252,15 @@ public sealed class HeterogeneousMigrationTests(HeterogeneousMigrationTests.Fixt
 
         protected override void ConfigureTestCluster(InProcessTestClusterBuilder builder)
         {
-            builder.Options.InitialSilosCount = 3;
-            builder.Options.UseRealEnvironmentStatistics = true;
+            builder.Options.InitialSilosCount = SiloCount;
             builder.ConfigureSilo((options, silo) =>
             {
-                if (options.SiloName == "Silo_2")
+                if (Clock is { } clock)
+                {
+                    silo.Services.AddKeyedSingleton(TimeProviderNames.Grains, clock);
+                }
+
+                if (options.SiloName is "Silo_2" or "Silo_3" || (SiloCount == 2 && options.SiloName == "Silo_1"))
                 {
                     silo.Services.PostConfigure<GrainTypeOptions>(o => o.Classes.Remove(typeof(RepartitionerMigrationProbe)));
                 }
