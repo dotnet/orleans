@@ -89,10 +89,73 @@ public class PubSubSubscriberRecoveryTests
         await scenario.Deploy();
         var provider = scenario.Cluster.Client.GetStreamProvider(Provider);
         var id = GuidId.GetGuidId(SubscriptionMarker.MarkAsExplicitSubscriptionId(Guid.NewGuid()));
-        var factory = new StreamSubscriptionHandlerFactory(provider, scenario.Id.StreamId, Provider, id);
+        var factory = new StreamSubscriptionHandlerFactory(provider, scenario.Id.StreamId, Provider, id) { IsDelivery = true };
         var handle = await factory.Create<int>().ResumeAsync(scenario.Receive);
         Assert.Equal(id.Guid, handle.HandleId);
         Assert.Empty(await scenario.Stream.GetAllSubscriptionHandles());
+        var applicationFactory = new StreamSubscriptionHandlerFactory(provider, scenario.Id.StreamId, Provider, id);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => applicationFactory.Create<int>().ResumeAsync(Ignore));
+    }
+
+    [Fact]
+    public async Task UnsubscribeThroughAnotherHandleWaitsForAdmittedResume()
+    {
+        await using var scenario = new Scenario();
+        await scenario.Deploy();
+        await scenario.WarmProducer();
+        var active = await scenario.Stream.SubscribeAsync(Ignore);
+        var detached = await scenario.GetHandle();
+        var admitted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        scenario.OnResume = async context =>
+        {
+            await context.Invoke();
+            admitted.SetResult();
+            await release.Task.WaitAsync(scenario.Timeout);
+        };
+
+        var resume = detached.ResumeAsync(scenario.Receive);
+        await admitted.Task.WaitAsync(scenario.Timeout);
+        var removal = active.UnsubscribeAsync();
+        Assert.False(removal.IsCompleted);
+        release.SetResult();
+        await Task.WhenAll(resume, removal).WaitAsync(scenario.Timeout);
+        Assert.Empty(await scenario.Stream.GetAllSubscriptionHandles());
+        var consumer = Assert.IsType<StreamConsumer<int>>(Assert.IsType<StreamImpl<int>>(scenario.Stream).GetConsumerInterface());
+        Assert.Equal(0, await consumer.DiagGetConsumerObserversCount());
+    }
+
+    [Fact]
+    public async Task TokenlessReplacementPreservesQueuedRewind()
+    {
+        await using var scenario = new Scenario();
+        await scenario.Deploy();
+        var retained = new TaskCompletionSource<StreamSequenceToken?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await scenario.Stream.SubscribeAsync((_, token) =>
+        {
+            retained.TrySetResult(token);
+            return Task.CompletedTask;
+        });
+        await scenario.Stream.OnNextAsync(42);
+        var start = await retained.Task.WaitAsync(scenario.Timeout);
+        Assert.NotNull(start);
+        var first = await scenario.GetHandle();
+        var second = await scenario.GetHandle();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        scenario.OnHandshake = async context =>
+        {
+            started.TrySetResult();
+            await release.Task.WaitAsync(scenario.Timeout);
+            await context.Invoke();
+        };
+
+        await first.ResumeAsync(Ignore, start);
+        await started.Task.WaitAsync(scenario.Timeout);
+        var resumed = await second.ResumeAsync(scenario.Receive);
+        release.SetResult();
+        Assert.Equal(42, await scenario.Read());
+        await resumed.UnsubscribeAsync();
     }
 
     [Theory]
@@ -280,6 +343,7 @@ public class PubSubSubscriberRecoveryTests
         public Func<IOutgoingGrainCallContext, Task>? OnAdd { get; set; }
         public Func<IOutgoingGrainCallContext, Task>? OnResume { get; set; }
         public Func<IOutgoingGrainCallContext, Task>? OnDelivery { get; set; }
+        public Func<IOutgoingGrainCallContext, Task>? OnHandshake { get; set; }
         public Func<IOutgoingGrainCallContext, Task>? OnRemove { get; set; }
         public InProcessTestCluster Cluster { get; }
         public CancellationToken Timeout => _timeout.Token;
@@ -323,6 +387,7 @@ public class PubSubSubscriberRecoveryTests
                 nameof(IStreamProducerExtension.AddSubscriber) => OnAdd,
                 nameof(IStreamProducerExtension.ResumeSubscriber) => OnResume,
                 nameof(IStreamConsumerExtension.DeliverBatch) => OnDelivery,
+                nameof(IStreamConsumerExtension.GetSequenceToken) => OnHandshake,
                 nameof(IStreamProducerExtension.RemoveSubscriber) => OnRemove,
                 _ => null
             };

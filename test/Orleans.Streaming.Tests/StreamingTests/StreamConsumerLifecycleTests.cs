@@ -2,6 +2,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using NSubstitute;
 using Orleans.Configuration;
 using Orleans.Providers.Streams.Common;
 using Orleans.Runtime;
@@ -16,6 +17,30 @@ namespace UnitTests.StreamingTests;
 [TestArea("Streaming")]
 public class StreamConsumerLifecycleTests
 {
+    [Fact]
+    public async Task DeliveryAfterFailedRecoveryAllowsOnSubscribedToAttach()
+    {
+        using var fixture = new ConsumerFixture();
+        var id = CreateSubscriptionId();
+        var observer = new RecordingObserver();
+        var subscriber = Substitute.For<IStreamSubscriptionObserver>();
+        var context = Substitute.For<IGrainContext>();
+        context.GrainInstance.Returns(subscriber);
+        var extension = new StreamConsumerExtension(fixture.Runtime, context);
+        subscriber.OnSubscribed(Arg.Any<IStreamSubscriptionHandleFactory>()).Returns(call =>
+        {
+            var factory = Assert.IsType<StreamSubscriptionHandlerFactory>(call[0]);
+            Assert.True(factory.IsDelivery);
+            extension.SetObserver(id, fixture.Stream, observer, null, null, null, null);
+            return Task.CompletedTask;
+        });
+        (await extension.BeginRecovery(id)).Dispose();
+        var token = new EventSequenceTokenV2(7);
+        Assert.Null(await extension.DeliverBatch(id, fixture.Stream.InternalStreamId,
+            new TestBatchContainer(fixture.Stream.StreamId, token, 42), null, TestContext.Current.CancellationToken));
+        Assert.Equal([42], observer.Items);
+    }
+
     [Fact]
     public async Task FailedRecoveryDoesNotAcknowledgeDeliveryWithoutAnObserver()
     {
@@ -421,6 +446,7 @@ public class StreamConsumerLifecycleTests
             services.AddSingleton<IOptions<ClusterOptions>>(
                 Options.Create(new ClusterOptions { ClusterId = "phase-2-cluster" }));
             services.AddSingleton<IGrainContextAccessor>(new NullGrainContextAccessor());
+            services.AddKeyedSingleton<IStreamProvider>("phase-2-provider", Substitute.For<IStreamProvider>());
             serviceProvider = services.BuildServiceProvider();
         }
 

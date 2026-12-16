@@ -347,10 +347,14 @@ namespace Orleans.Streams
 
             if (stream.TryGetConsumer(subscriptionId, out var consumer))
             {
-                if (consumer.PendingHandshakes > 0)
+                if (consumer.HandshakeState is StreamHandshakeState.Pending or StreamHandshakeState.RefreshRequested)
                 {
                     // The current handshake owns the registration pin until it attaches a cursor.
-                    consumer.RefreshHandshake |= hasResumeToken;
+                    if (hasResumeToken)
+                    {
+                        consumer.HandshakeState = StreamHandshakeState.RefreshRequested;
+                    }
+
                     return Task.CompletedTask;
                 }
 
@@ -408,16 +412,15 @@ namespace Orleans.Streams
 
             data.PendingHandshakes++;
             var handshakeRequestId = ++data.HandshakeRequestId;
-            data.HasUnresolvedHandshake = true;
             var handshakeSucceeded = false;
             try
             {
                 do
                 {
-                    data.RefreshHandshake = false;
+                    data.HandshakeState = StreamHandshakeState.Pending;
                     handshakeSucceeded = await DoHandshakeWithConsumer(data, cacheToken, handshakeRequestId);
                 }
-                while (handshakeRequestId == data.HandshakeRequestId && data.RefreshHandshake);
+                while (handshakeRequestId == data.HandshakeRequestId && data.HandshakeState == StreamHandshakeState.RefreshRequested);
 
                 if (handshakeSucceeded && handshakeRequestId == data.HandshakeRequestId)
                 {
@@ -433,7 +436,7 @@ namespace Orleans.Streams
             {
                 if (handshakeRequestId == data.HandshakeRequestId)
                 {
-                    data.HasUnresolvedHandshake = !handshakeSucceeded;
+                    data.HandshakeState = handshakeSucceeded ? StreamHandshakeState.Resolved : StreamHandshakeState.Unresolved;
                 }
                 data.PendingHandshakes--;
             }

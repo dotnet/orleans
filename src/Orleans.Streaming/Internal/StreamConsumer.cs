@@ -220,7 +220,9 @@ namespace Orleans.Streams
 
             LogDebugUnsubscribe(handle);
 
-            myExtension!.RemoveObserver(handleImpl.SubscriptionId);
+            using var removal = await myExtension!.BeginRecovery(handleImpl.SubscriptionId);
+            CheckHandleValidity(handle);
+            removal.RemoveObserver();
             // UnregisterConsumer from pubsub even if does not have this handle locally, to allow UnsubscribeAsync retries.
 
             LogDebugUnsubscribeRendezvous(pubSub, myGrainReference!);
