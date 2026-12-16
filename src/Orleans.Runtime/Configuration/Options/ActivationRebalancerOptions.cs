@@ -31,9 +31,9 @@ public sealed class ActivationRebalancerOptions
     public static readonly TimeSpan DEFAULT_SESSION_CYCLE_PERIOD = TimeSpan.FromSeconds(15);
 
     /// <summary>
-    /// The maximum, consecutive number of cycles, yielding no significant improvement to the cluster's entropy.
+    /// The number of consecutive stagnant cycles allowed before the worker stops the session.
     /// </summary>
-    /// <remarks>This value is inclusive, i.e. if this value is 'n', then the 'n+1' cycle will stop the current rebalancing session.</remarks>
+    /// <remarks>After this many stagnant cycles, the worker stops the session at the start of the next cycle.</remarks>
     public int MaxStagnantCycles { get; set; } = DEFAULT_MAX_STAGNANT_CYCLES;
 
     /// <summary>
@@ -42,12 +42,13 @@ public sealed class ActivationRebalancerOptions
     public const int DEFAULT_MAX_STAGNANT_CYCLES = 3;
 
     /// <summary>
-    /// The minimum change in the entropy of the cluster that is considered an improvement.
-    /// When a total of n-consecutive stagnant cycles pass, during which the change in entropy is less than
-    /// the quantum, then the current rebalancing session will stop. The change is a normalized value
-    /// being relative to the maximum possible entropy.
+    /// The minimum absolute change in a silo group's normalized entropy that counts as progress.
     /// </summary>
-    /// <remarks>Allowed range: (0-0.1]</remarks>
+    /// <remarks>
+    /// The worker divides each group's entropy by its maximum possible entropy. A cycle with unbalanced groups
+    /// is stagnant only if every such group was observed in the previous cycle and each change is below this value.
+    /// Allowed range: (0-0.1].
+    /// </remarks>
     public double EntropyQuantum { get; set; } = DEFAULT_ENTROPY_QUANTUM;
 
     /// <summary>
@@ -56,11 +57,13 @@ public sealed class ActivationRebalancerOptions
     public const double DEFAULT_ENTROPY_QUANTUM = 0.0001d;
 
     /// <summary>
-    /// Represents the allowed entropy deviation between the cluster's current entropy, against the theoretical maximum.
-    /// Values lower than this are practically considered as "maximum", and the current rebalancing session will stop.
-    /// This acts as a base rate if <see cref="ScaleAllowedEntropyDeviation"/> is set to <see langword="true"/>.
+    /// The base threshold for the relative difference between a silo group's maximum and current entropy.
     /// </summary>
-    /// <remarks>Allowed range is: (0-0.1]</remarks>
+    /// <remarks>
+    /// The worker groups silos by identical grain manifests. A group is balanced when its deviation is below
+    /// the threshold after any scaling by <see cref="ScaleAllowedEntropyDeviation"/>. The session completes
+    /// when every group of two or more silos is balanced. Allowed range: (0-0.1].
+    /// </remarks>
     public double AllowedEntropyDeviation { get; set; } = DEFAULT_ALLOWED_ENTROPY_DEVIATION;
 
     /// <summary>
@@ -69,13 +72,12 @@ public sealed class ActivationRebalancerOptions
     public const double DEFAULT_ALLOWED_ENTROPY_DEVIATION = 0.0001d;
 
     /// <summary>
-    /// Determines whether <see cref="AllowedEntropyDeviation"/> should be scaled dynamically
-    /// based on the total number of activations. When set to <see langword="true"/>, the allowed entropy
-    /// deviation will increase logarithmically after reaching <see cref="ScaledEntropyDeviationActivationThreshold"/>,
-    /// and will cap at <see cref="MAX_SCALED_ENTROPY_DEVIATION"/>.
+    /// Determines whether the worker scales <see cref="AllowedEntropyDeviation"/> using each silo group's total activation count.
     /// </summary>
-    /// <remarks>This is in place because a deviation of say 10 activations has far lesser
-    /// impact on a total of 100,000 activations than it does for say 1,000 activations.</remarks>
+    /// <remarks>
+    /// Each tenfold increase in the group's activation count above <see cref="ScaledEntropyDeviationActivationThreshold"/>
+    /// multiplies the allowed deviation by ten, up to <see cref="MAX_SCALED_ENTROPY_DEVIATION"/>.
+    /// </remarks>
     public bool ScaleAllowedEntropyDeviation { get; set; } = DEFAULT_SCALE_ALLOWED_ENTROPY_DEVIATION;
 
     /// <summary>
@@ -89,8 +91,8 @@ public sealed class ActivationRebalancerOptions
     public const double MAX_SCALED_ENTROPY_DEVIATION = 0.1d;
 
     /// <summary>
-    /// Determines the number of activations that must be active during any rebalancing cycle, in order for <see cref="ScaleAllowedEntropyDeviation"/>
-    /// (if, and only if, its <see langword="true"/>) to begin scaling the <see cref="AllowedEntropyDeviation"/>.
+    /// The baseline activation count per silo group used to scale <see cref="AllowedEntropyDeviation"/>
+    /// when <see cref="ScaleAllowedEntropyDeviation"/> is enabled.
     /// </summary>
     /// <remarks>
     /// <para>Allowed range: [1000-∞)</para>
@@ -117,7 +119,7 @@ public sealed class ActivationRebalancerOptions
     public const double DEFAULT_CYCLE_NUMBER_WEIGHT = 0.1d;
 
     /// <summary>
-    /// <para>Represents the weight that is given to the number of silos in the cluster during a rebalancing session.</para>
+    /// <para>The weight given to the number of silos in each group when calculating migration budgets.</para>
     /// Changing this value has a far lesser impact on the migration rate than <see cref="CycleNumberWeight"/>, and is suitable for fine-tuning.
     /// <para>Pick lower values if you want a faster migration rate.</para>
     /// </summary>
@@ -130,7 +132,7 @@ public sealed class ActivationRebalancerOptions
     public const double DEFAULT_SILO_NUMBER_WEIGHT = 0.1d;
 
     /// <summary>
-    /// The maximum allowed number of activations that can be migrated at any given cycle.
+    /// The maximum number of activation migrations the worker can request per silo pair in one cycle.
     /// </summary>
     public int ActivationMigrationCountLimit { get; set; } = DEFAULT_ACTIVATION_MIGRATION_COUNT_LIMIT;
 

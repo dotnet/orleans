@@ -93,14 +93,16 @@ The protocol optimizes distribution of activation count and memory use. The acti
 
 The worker reports cluster-wide imbalance. It calculates migration budgets and tracks progress within groups of silos with identical grain manifests, including interface versions and grain properties. During a rolling upgrade, a silo with a new manifest becomes eligible for rebalancing when another silo advertises the same manifest, even if both versions host the same grain types. The source requests up to the specified number of migrations for eligible activations whose types the destination supports.
 
+A session completes when every group with at least two silos is within its allowed entropy deviation, even if cluster-wide imbalance remains high. When scaling is enabled, each group's activation count determines its allowed deviation. A cycle with unbalanced groups counts as stagnant only when the worker observed all of them in the previous cycle and each group's normalized entropy changed by less than the entropy quantum.
+
 The most operationally significant <xref:Orleans.Configuration.ActivationRebalancerOptions> are:
 
 | Option | Default | Effect |
 | --- | ---: | --- |
 | <xref:Orleans.Configuration.ActivationRebalancerOptions.RebalancerDueTime> | 60 seconds | Delay before the first balancing session. |
 | <xref:Orleans.Configuration.ActivationRebalancerOptions.SessionCyclePeriod> | 15 seconds | Time between cycles in a session. It must be at least twice the deployment-statistics refresh period. |
-| <xref:Orleans.Configuration.ActivationRebalancerOptions.MaxStagnantCycles> | 3 | Stop a session after consecutive cycles whose improvement remains below the entropy quantum. |
-| <xref:Orleans.Configuration.ActivationRebalancerOptions.ActivationMigrationCountLimit> | `int.MaxValue` | Maximum requested migrations per cycle. Set a finite initial limit to bound churn while evaluating the feature. |
+| <xref:Orleans.Configuration.ActivationRebalancerOptions.MaxStagnantCycles> | 3 | Number of consecutive stagnant cycles before the worker stops the session. |
+| <xref:Orleans.Configuration.ActivationRebalancerOptions.ActivationMigrationCountLimit> | `int.MaxValue` | Maximum requested migrations per silo pair per cycle. Set a finite initial limit to bound churn while evaluating the feature. |
 
 The entropy quantum, allowed deviation, and cycle and silo weights control convergence and migration rate. Keep their defaults until representative measurements justify a change. Resolve <xref:Orleans.Placement.Rebalancing.IActivationRebalancer> from silo services to suspend or resume sessions, request a <xref:Orleans.Placement.Rebalancing.RebalancingReport>, or subscribe to reports. Reports contain an approximate cluster imbalance and per-silo acquired and dispersed activation counts. Also observe migration rate, activation latency, state-transfer failures, memory, and cross-silo calls.
 
