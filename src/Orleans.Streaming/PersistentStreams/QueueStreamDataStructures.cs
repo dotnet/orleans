@@ -35,6 +35,8 @@ namespace Orleans.Streams
         [NonSerialized]
         public StreamSequenceToken? PendingStartToken;
         [NonSerialized]
+        public bool RefreshHandshake;
+        [NonSerialized]
         public IBatchContainer? PendingBatch;
         [NonSerialized]
         public bool StartPositionIsProviderDefault;

@@ -42,10 +42,12 @@ interface [GrainInterfaceType("Orleans.Streams.IPubSubRendezvousGrain")] Orleans
   29B61035: ProducerCount(Orleans.Runtime.QualifiedStreamId, System.Threading.CancellationToken) -> Task<int>
   5E7E20BC: RegisterConsumer(Orleans.Runtime.GuidId, Orleans.Runtime.QualifiedStreamId, Orleans.Runtime.GrainId, string?, System.Threading.CancellationToken) -> Task
   B5FFB7F3: RegisterProducer(Orleans.Runtime.QualifiedStreamId, Orleans.Runtime.GrainId, Orleans.Runtime.MembershipVersion, System.Threading.CancellationToken) -> Task<System.Collections.Generic.ISet<Orleans.Streams.PubSubSubscriptionState>>
-  ResumeConsumer: ResumeConsumer(Orleans.Runtime.GuidId, Orleans.Runtime.GrainId, System.Threading.CancellationToken) -> Task
   974334B6: UnregisterConsumer(Orleans.Runtime.GuidId, Orleans.Runtime.QualifiedStreamId, System.Threading.CancellationToken) -> Task
   C017B47D: UnregisterProducer(Orleans.Runtime.QualifiedStreamId, Orleans.Runtime.GrainId, System.Threading.CancellationToken) -> Task
   20AA72BF: Validate(System.Threading.CancellationToken) -> Task
+
+interface [GrainInterfaceType("Orleans.Streams.IPubSubSubscriptionRecovery")] Orleans.Streams.IPubSubSubscriptionRecovery [Version(1)]
+  ResumeConsumer: ResumeConsumer(Orleans.Runtime.GuidId, Orleans.Runtime.GrainId, bool, System.Threading.CancellationToken) -> Task
 
 interface [GrainInterfaceType("Orleans.Streams.IStreamCheckpointerGrain")] Orleans.Streams.IStreamCheckpointerGrain [Version(0)]
   DE3727A1: Load(System.Threading.CancellationToken) -> ValueTask<string>
@@ -62,6 +64,7 @@ interface [GrainInterfaceType("Orleans.Streams.IStreamConsumerExtension")] Orlea
 interface [GrainInterfaceType("Orleans.Streams.IStreamProducerExtension")] Orleans.Streams.IStreamProducerExtension [Version(0)]
   1341E3D4: AddSubscriber(Orleans.Runtime.GuidId, Orleans.Runtime.QualifiedStreamId, Orleans.Runtime.GrainId, string?, System.Threading.CancellationToken) -> Task
   B98BA876: RemoveSubscriber(Orleans.Runtime.GuidId, Orleans.Runtime.QualifiedStreamId, System.Threading.CancellationToken) -> Task
+  ResumeSubscriber: ResumeSubscriber(Orleans.Runtime.GuidId, Orleans.Runtime.QualifiedStreamId, Orleans.Runtime.GrainId, string?, bool, System.Threading.CancellationToken) -> Task
 
 class [GrainType("persistentstreampullingagent")] Orleans.Streams.PersistentStreamPullingAgent
 

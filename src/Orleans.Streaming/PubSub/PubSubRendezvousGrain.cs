@@ -78,7 +78,7 @@ namespace Orleans.Streams
     }
 
     [GrainType("pubsubrendezvous")]
-    internal sealed partial class PubSubRendezvousGrain : Grain, IPubSubRendezvousGrain, IGrainMigrationParticipant
+    internal sealed partial class PubSubRendezvousGrain : Grain, IPubSubRendezvousGrain, IPubSubSubscriptionRecovery, IGrainMigrationParticipant
     {
         private readonly ILogger _logger;
         private const bool DEBUG_PUB_SUB = false;
@@ -505,10 +505,10 @@ namespace Orleans.Streams
                 throw;
             }
 
-            await NotifyProducersOfSubscription(pubSubState, CancellationToken.None);
+            await NotifyProducersOfSubscription(pubSubState, recovering: false, hasResumeToken: false, CancellationToken.None);
         }
 
-        public Task ResumeConsumer(GuidId subscriptionId, GrainId streamConsumer, CancellationToken cancellationToken)
+        public Task ResumeConsumer(GuidId subscriptionId, GrainId streamConsumer, bool hasResumeToken, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var subscription = State.Consumers.FirstOrDefault(s => s.Equals(subscriptionId));
@@ -522,10 +522,13 @@ namespace Orleans.Streams
                 throw new FaultedSubscriptionException(subscriptionId, subscription.Stream);
             }
 
-            return subscription.ProducersNotified ? Task.CompletedTask : NotifyProducersOfSubscription(subscription, cancellationToken);
+            return subscription.ProducersNotified && !hasResumeToken
+                ? Task.CompletedTask
+                : NotifyProducersOfSubscription(subscription, recovering: true, hasResumeToken, cancellationToken);
         }
 
-        private async Task NotifyProducersOfSubscription(PubSubSubscriptionState subscription, CancellationToken cancellationToken)
+        private async Task NotifyProducersOfSubscription(
+            PubSubSubscriptionState subscription, bool recovering, bool hasResumeToken, CancellationToken cancellationToken)
         {
             var numProducers = State.Producers.Count;
             if (numProducers == 0)
@@ -541,8 +544,9 @@ namespace Orleans.Streams
             var producers = State.Producers.ToList();
             foreach (var producer in producers)
             {
-                tasks.Add(ExecuteProducerTask(producer, p => p.AddSubscriber(
-                    subscription.SubscriptionId, subscription.Stream, subscription.Consumer, subscription.FilterData, cancellationToken)));
+                tasks.Add(ExecuteProducerTask(producer, p => recovering
+                    ? p.ResumeSubscriber(subscription.SubscriptionId, subscription.Stream, subscription.Consumer, subscription.FilterData, hasResumeToken, cancellationToken)
+                    : p.AddSubscriber(subscription.SubscriptionId, subscription.Stream, subscription.Consumer, subscription.FilterData, cancellationToken)));
             }
 
             try
@@ -745,8 +749,7 @@ namespace Orleans.Streams
                 // until the consumer has installed its observer and requested sequence token.
                 subscriptions.Add(new(consumer.SubscriptionId.Guid, streamId.ProviderName, streamId, consumer.Consumer)
                 {
-                    RecoveryRendezvous = streamConsumer != default && !consumer.ProducersNotified && State.Producers.Count > 0
-                        ? this.AsReference<IPubSubRendezvousGrain>() : null
+                    RequiresRecovery = streamConsumer != default && !consumer.ProducersNotified
                 });
             }
 

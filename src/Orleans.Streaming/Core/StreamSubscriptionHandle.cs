@@ -47,8 +47,9 @@ namespace Orleans.Streams
         /// The new stream subscription handle.
         /// </returns>
         /// <remarks>
-        /// Resuming a recovered explicit subscription completes outstanding producer notifications
-        /// after installing the observer. If notification fails, the original handle remains valid for retry.
+        /// After the rendezvous reloads its state, the first resume of a recovered explicit subscription
+        /// confirms the subscription with each producer after installing the observer. If notification fails,
+        /// the original handle remains valid for retry.
         /// </remarks>
         /// <exception cref="InvalidOperationException">
         /// The active implicit subscription has already completed a delivery and <paramref name="token"/> is non-null.
@@ -64,8 +65,9 @@ namespace Orleans.Streams
         /// The new stream subscription handle.
         /// </returns>
         /// <remarks>
-        /// Resuming a recovered explicit subscription completes outstanding producer notifications
-        /// after installing the observer. If notification fails, the original handle remains valid for retry.
+        /// After the rendezvous reloads its state, the first resume of a recovered explicit subscription
+        /// confirms the subscription with each producer after installing the observer. If notification fails,
+        /// the original handle remains valid for retry.
         /// </remarks>
         /// <exception cref="InvalidOperationException">
         /// The active implicit subscription has already completed a delivery and <paramref name="token"/> is non-null.

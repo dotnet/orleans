@@ -175,8 +175,7 @@ namespace Orleans.Streams
 
             LogDebugResumeRendezvous(pubSub, myGrainReference, token);
 
-            var rendezvous = oldHandleImpl.RecoveryRendezvous;
-            using var recovery = rendezvous is null ? null : await myExtension!.BeginRecovery(oldHandleImpl.SubscriptionId);
+            using var recovery = oldHandleImpl.RequiresRecovery ? await myExtension!.BeginRecovery(oldHandleImpl.SubscriptionId) : null;
             if (recovery is not null)
             {
                 CheckHandleValidity(handle);
@@ -194,10 +193,11 @@ namespace Orleans.Streams
                 recovery);
 
             // A missing producer can request the sequence token as soon as it receives AddSubscriber.
-            if (rendezvous is not null)
+            if (recovery is not null)
             {
-                await rendezvous.ResumeConsumer(oldHandleImpl.SubscriptionId, myGrainReference!.GetGrainId());
-                recovery!.Commit();
+                var rendezvous = providerRuntime.GrainFactory.GetGrain<IPubSubSubscriptionRecovery>(stream.InternalStreamId.ToString());
+                await rendezvous.ResumeConsumer(oldHandleImpl.SubscriptionId, myGrainReference!.GetGrainId(), hasResumeToken: token is not null);
+                recovery.Commit();
             }
 
             oldHandleImpl.Invalidate();
@@ -233,7 +233,7 @@ namespace Orleans.Streams
             List<StreamSubscription> subscriptions = await pubSub.GetAllSubscriptions(stream.InternalStreamId, myGrainReference!.GetGrainId());
             return subscriptions.ConvertAll<StreamSubscriptionHandle<T>>(sub => new StreamSubscriptionHandleImpl<T>(
                 GuidId.GetGuidId(sub.SubscriptionId), stream)
-            { RecoveryRendezvous = sub.RecoveryRendezvous });
+            { RequiresRecovery = sub.RequiresRecovery });
         }
 
         public async Task Cleanup()

@@ -30,6 +30,11 @@ namespace Orleans.Streams
         [Alias("1341E3D4")]
         Task AddSubscriber(GuidId subscriptionId, QualifiedStreamId streamId, GrainId streamConsumer, string? filterData, CancellationToken cancellationToken = default);
 
+        // A distinct method prevents recovery from superseding a legacy agent's initial handshake.
+        [AlwaysInterleave]
+        [Alias("ResumeSubscriber")]
+        Task ResumeSubscriber(GuidId subscriptionId, QualifiedStreamId streamId, GrainId streamConsumer, string? filterData, bool hasResumeToken, CancellationToken cancellationToken = default);
+
         [AlwaysInterleave]
         [Alias("B98BA876")]
         Task RemoveSubscriber(GuidId subscriptionId, QualifiedStreamId streamId, CancellationToken cancellationToken = default);

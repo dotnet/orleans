@@ -3528,8 +3528,10 @@ namespace UnitTests.StreamingTests
         [TestSuite("BVT")]
         [TestProvider("None")]
         [TestArea("Streaming")]
-        [Fact]
-        public async Task AddSubscriber_CoalescesPendingAndAttachedNotificationsAndRetriesUnresolvedHandshakes()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ResumeSubscriber_CoalescesPendingAndAttachedNotificationsAndRetriesUnresolvedHandshakes(bool resumeFromToken)
         {
             var streamId = new QualifiedStreamId("provider", StreamId.Create("namespace", Guid.NewGuid()));
             var token = new EventSequenceTokenV2(1);
@@ -3550,16 +3552,18 @@ namespace UnitTests.StreamingTests
             var data = stream.AddConsumer(
                 GuidId.GetGuidId(SubscriptionMarker.MarkAsExplicitSubscriptionId(Guid.NewGuid())),
                 streamId, consumer, null, DateTime.UtcNow);
-            Task Notify() => agent.RunOrQueueTask(() => agent.AddSubscriber(
-                data.SubscriptionId, streamId, default, null, TestContext.Current.CancellationToken));
+            Task Notify(bool hasResumeToken = false) => agent.RunOrQueueTask(() => agent.ResumeSubscriber(
+                data.SubscriptionId, streamId, default, null, hasResumeToken, TestContext.Current.CancellationToken));
 
             try
             {
                 var attachment = accessor.AddSubscriber(data);
-                await Notify();
+                await Notify(resumeFromToken);
                 Assert.Equal(1, handshakes);
                 release.SetResult(StreamHandshakeToken.CreateDeliveyToken(token));
                 await attachment.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+                var expectedHandshakes = resumeFromToken ? 2 : 1;
+                Assert.Equal(expectedHandshakes, handshakes);
                 var cursor = data.Cursor;
                 var lastToken = data.LastToken;
                 Assert.NotNull(cursor);
@@ -3567,14 +3571,14 @@ namespace UnitTests.StreamingTests
                 Assert.Same(token, data.LastProcessedToken);
 
                 await Notify();
-                Assert.Equal(1, handshakes);
+                Assert.Equal(expectedHandshakes, handshakes);
                 Assert.Same(cursor, data.Cursor);
                 Assert.Same(lastToken, data.LastToken);
                 Assert.Same(token, data.LastProcessedToken);
 
                 data.HasUnresolvedHandshake = true;
                 await Notify();
-                Assert.Equal(2, handshakes);
+                Assert.Equal(expectedHandshakes + 1, handshakes);
                 Assert.False(data.HasUnresolvedHandshake);
             }
             finally

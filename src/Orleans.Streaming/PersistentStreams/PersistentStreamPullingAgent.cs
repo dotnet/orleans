@@ -322,6 +322,33 @@ namespace Orleans.Streams
             pubSubCache.Clear();
         }
 
+        public Task ResumeSubscriber(
+            GuidId subscriptionId,
+            QualifiedStreamId streamId,
+            GrainId streamConsumer,
+            string? filterData,
+            bool hasResumeToken,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (pubSubCache.TryGetValue(streamId, out var stream) && stream.TryGetConsumer(subscriptionId, out var consumer))
+            {
+                if (consumer.PendingHandshakes > 0)
+                {
+                    // The current handshake owns the registration pin until it attaches a cursor.
+                    consumer.RefreshHandshake |= hasResumeToken;
+                    return Task.CompletedTask;
+                }
+
+                if (consumer.IsRegistered && !consumer.HasUnresolvedHandshake && !hasResumeToken)
+                {
+                    return Task.CompletedTask;
+                }
+            }
+
+            return AddSubscriber(subscriptionId, streamId, streamConsumer, filterData, cancellationToken);
+        }
+
         public Task AddSubscriber(
             GuidId subscriptionId,
             QualifiedStreamId streamId,
@@ -331,16 +358,6 @@ namespace Orleans.Streams
         {
             cancellationToken.ThrowIfCancellationRequested();
             LogDebugAddSubscriber(streamId, streamConsumer);
-
-            // The rendezvous can replay an acknowledged registration after reloading its state.
-            // Preserve the cursor and delivery progress of an already attached subscriber.
-            if (pubSubCache.TryGetValue(streamId, out var stream)
-                && stream.TryGetConsumer(subscriptionId, out var consumer)
-                && (consumer.PendingHandshakes > 0 || (consumer.IsRegistered && !consumer.HasUnresolvedHandshake)))
-            {
-                return Task.CompletedTask;
-            }
-
             // cannot await here because explicit consumers trigger this call, so it could cause a deadlock.
             AddSubscriber_Impl(subscriptionId, streamId, streamConsumer, filterData, null)
                 .LogException(logger, ErrorCode.PersistentStreamPullingAgent_26,
@@ -381,7 +398,13 @@ namespace Orleans.Streams
             var handshakeSucceeded = false;
             try
             {
-                handshakeSucceeded = await DoHandshakeWithConsumer(data, cacheToken, handshakeRequestId);
+                do
+                {
+                    data.RefreshHandshake = false;
+                    handshakeSucceeded = await DoHandshakeWithConsumer(data, cacheToken, handshakeRequestId);
+                }
+                while (handshakeRequestId == data.HandshakeRequestId && data.RefreshHandshake);
+
                 if (handshakeSucceeded && handshakeRequestId == data.HandshakeRequestId)
                 {
                     data.LastProcessedToken = GetInitialDeliveryProgress(data.LastToken, data.LastProcessedToken);

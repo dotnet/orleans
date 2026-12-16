@@ -25,7 +25,8 @@ namespace Orleans.Streams
         [Id(3)]
         private readonly bool isRewindable;
         [Id(4)]
-        internal IPubSubRendezvousGrain? RecoveryRendezvous { get; init; }
+        [JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)]
+        internal bool RequiresRecovery { get; init; }
 
         [NonSerialized]
         private IAsyncObserver<T>? observer;
