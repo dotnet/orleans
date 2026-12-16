@@ -686,14 +686,13 @@ public class ActivationStateMachineTests(ActivationStateMachineTests.Fixture fix
         Activity? migrationActivity = null;
         var disposedInStop = false;
         Task? disposalTask = null;
-        var callerFlow = new AsyncLocal<bool> { Value = true };
         using var listener = new ActivityListener
         {
             ShouldListenTo = static source => source.Name == ActivitySources.LifecycleActivitySourceName,
             Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
             ActivityStarted = started =>
             {
-                if (started.OperationName == ActivityNames.DeactivateGrain && callerFlow.Value && migrationActivity is null)
+                if (started.OperationName == ActivityNames.DeactivateGrain && ReferenceEquals(RuntimeContext.Current, activation) && migrationActivity is null)
                 {
                     migrationActivity = started;
                     activation.Deactivate(new(DeactivationReasonCode.ApplicationRequested, "Deactivated during StartActivity."), Cancellation);
@@ -705,26 +704,23 @@ public class ActivationStateMachineTests(ActivationStateMachineTests.Fixture fix
                 {
                     disposedInStop = true;
                     disposalTask = activation.DisposeAsync().AsTask();
-                    disposalTask.GetAwaiter().GetResult();
                 }
             },
         };
         ActivitySource.AddActivityListener(listener);
 
-        var accepted = activation.TryStartMigration(requestContext: null, Cancellation);
+        // Keep both listener callbacks in one activation turn so forced disposal precedes OnDeactivateAsync.
+        var accepted = await activation.RunOrQueueTaskResult(() => activation.TryStartMigration(requestContext: null, Cancellation))
+            .WaitAsync(Timeout, Cancellation);
         Assert.True(accepted);
         Assert.True(disposedInStop);
         Assert.NotNull(disposalTask);
-        Assert.True(disposalTask.IsCompletedSuccessfully);
+        await disposalTask.WaitAsync(Timeout, Cancellation);
         Assert.Equal(ActivationState.Destroyed, activation.State);
 
-        // Release the gated OnDeactivateAsync callback if FinishDeactivating entered it before forced disposal, then verify Deactivated completes.
-        executor.Gate.ReleaseAll();
+        // The gate publishes Destroyed in a separate continuation of Deactivated.
+        Assert.Equal(ActivationState.Destroyed, await executor.Gate.ReadObservation());
         await activation.Deactivated.WaitAsync(Timeout, Cancellation);
-        while (executor.Gate.TryReadObservation(out _))
-        {
-        }
-
         Assert.False(fixture.HostedCluster.TryGetGrainContext(activation.GrainId, out _));
         executor.AssertQuiescent();
     }
