@@ -174,18 +174,8 @@ internal partial class StatelessWorkerGrainContext : IGrainContext, IAsyncDispos
                                 var grainContext = (ActivationData)workItem.State;
                                 _workers.Remove(grainContext);
 
-                                if (_workers.Count == 0)
-                                {
-                                    Debug.Assert(!_terminated, "OnDestroyActivation should only terminate the context once.");
-                                    _terminated = true;
-                                    _shared.Shared.InternalRuntime.Catalog.UnregisterMessageTarget(this);
-                                    StatelessWorkerEvents.EmitContextTerminated(this, _workers.Count);
-
-                                    if (_shared.RemoveIdleWorkers)
-                                    {
-                                        EnqueueWorkItem(WorkItemType.DisposeAsync, DisposeAsyncWorkItemState.Instance);
-                                    }
-                                }
+                                Debug.Assert(!_terminated, "OnDestroyActivation should only terminate the context once.");
+                                TerminateIfEmpty();
                                 break;
                             }
                         case WorkItemType.CollectIdleWorkers:
@@ -208,6 +198,19 @@ internal partial class StatelessWorkerGrainContext : IGrainContext, IAsyncDispos
             {
                 LogErrorInMessageLoop(_shared.Shared.Logger, exception);
             }
+        }
+    }
+
+    private void TerminateIfEmpty()
+    {
+        if (_workers.Count > 0 || _terminated) return;
+
+        _terminated = true;
+        _shared.Shared.InternalRuntime.Catalog.UnregisterMessageTarget(this);
+        StatelessWorkerEvents.EmitContextTerminated(this, _workers.Count);
+        if (_shared.RemoveIdleWorkers)
+        {
+            EnqueueWorkItem(WorkItemType.DisposeAsync, DisposeAsyncWorkItemState.Instance);
         }
     }
 
@@ -259,7 +262,8 @@ internal partial class StatelessWorkerGrainContext : IGrainContext, IAsyncDispos
     private void ReceiveMessageInternal(object message)
     {
         // Identify cancellations from the header so normal requests retain lazy body decoding.
-        if (!_terminated && message is Message cancellation && cancellation.InterfaceType == _shared.CancellationInterfaceType)
+        if (message is Message { Direction: Message.Directions.OneWay } cancellation
+            && cancellation.InterfaceType == _shared.CancellationInterfaceType)
         {
             _ = ForwardCancellationAsync(cancellation);
             return;
@@ -307,6 +311,8 @@ internal partial class StatelessWorkerGrainContext : IGrainContext, IAsyncDispos
         var forwarded = false;
         try
         {
+            // A cancellation can be the only delivery. Without a worker there is no destruction callback to unregister us.
+            TerminateIfEmpty();
             request = message.BodyObject as IInvokable;
             if (request is null)
             {
@@ -330,8 +336,8 @@ internal partial class StatelessWorkerGrainContext : IGrainContext, IAsyncDispos
         {
             if (!forwarded)
             {
-                request?.Dispose();
                 message.Dispose();
+                request?.Dispose();
             }
         }
     }
@@ -339,15 +345,20 @@ internal partial class StatelessWorkerGrainContext : IGrainContext, IAsyncDispos
     private async ValueTask<ActivationData?> FindRequestWorkerAsync(
         GrainId senderGrainId, CorrelationId messageId, CancellationToken cancellationToken)
     {
-        // A cancellation can overtake its request. Re-scan the current workers on each
-        // attempt, including workers created since the cancellation first arrived.
+        // Late delivery can create a replacement after the last worker exits. Follow the current
+        // registration on every attempt without creating a context just for cancellation.
+        var catalog = _shared.Shared.InternalRuntime.Catalog;
         for (var attempt = 0; ; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var completion = new TaskCompletionSource<ActivationData?>(TaskCreationOptions.RunContinuationsAsynchronously);
-            EnqueueWorkItem(WorkItemType.FindRequest, new FindRequestWorkItemState(senderGrainId, messageId, completion));
-            var worker = await completion.Task;
-            if (worker is not null || attempt == 3) return worker;
+            if (catalog.TryGetGrainContext(GrainId, out var current) && current is StatelessWorkerGrainContext context)
+            {
+                var completion = new TaskCompletionSource<ActivationData?>(TaskCreationOptions.RunContinuationsAsynchronously);
+                context.EnqueueWorkItem(WorkItemType.FindRequest, new FindRequestWorkItemState(senderGrainId, messageId, completion));
+                if (await completion.Task is { } worker) return worker;
+            }
+
+            if (attempt == 3) return null;
             await Task.Delay(1_000, cancellationToken);
         }
     }
