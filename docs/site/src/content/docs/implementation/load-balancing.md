@@ -89,7 +89,9 @@ Valid activations continue running on their current silos across membership chan
 
 <xref:Orleans.Hosting.ActivationRebalancerExtensions.AddActivationRebalancer*?displayProperty=nameWithType> enables the resource rebalancer. A worker observes cluster statistics in sessions, estimates imbalance using entropy, and asks source silos to migrate random activations toward underloaded silos. A monitor can wake or relocate the worker after failure.
 
-The worker pairs heavily and lightly loaded silos with matching grain manifests. In a heterogeneous cluster, each group balances separately, and a silo with a unique manifest stays out of migration pairs. The source requests up to the specified number of migrations for eligible activations whose types the destination supports.
+The protocol optimizes distribution of activation count and memory use. The activation repartitioner complements it by optimizing the communication graph and cross-silo hot paths.
+
+The worker reports cluster-wide imbalance. It calculates migration budgets and tracks progress within groups of silos with matching grain manifests. A silo with a unique manifest stays out of migration pairs even if it shares some grain types with other silos. The source requests up to the specified number of migrations for eligible activations whose types the destination supports.
 
 The most operationally significant <xref:Orleans.Configuration.ActivationRebalancerOptions> are:
 

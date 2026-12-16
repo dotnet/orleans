@@ -9,6 +9,7 @@ using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Orleans.Configuration;
+using Orleans.Metadata;
 using Orleans.Placement;
 using Orleans.Placement.Rebalancing;
 using Orleans.Runtime.Diagnostics;
@@ -65,6 +66,7 @@ internal sealed partial class ActivationRebalancerWorker(
     private int _rebalancingCycle;
     private double _previousEntropy;
     private double _entropyDeviation;
+    private Dictionary<GrainManifest, double> _previousGroupEntropies = [];
     private long _suspendedUntilTs;
     private IGrainTimer? _sessionTimer;
     private IGrainTimer? _triggerTimer;
@@ -271,42 +273,59 @@ internal sealed partial class ActivationRebalancerWorker(
             return;
         }
 
-        var totalActivations = snapshot.Sum(x => x.Value.ActivationCount);
-        var meanMemoryUsage = ComputeHarmonicMean(snapshot.Values);
+        var clusterLoad = ComputeLoad(snapshot);
         var maximumEntropy = Math.Log(siloCount);
-        var currentEntropy = ComputeEntropy(snapshot.Values, totalActivations, meanMemoryUsage);
-        var allowedDeviation = ComputeAllowedEntropyDeviation(totalActivations);
+        var currentEntropy = clusterLoad.Entropy;
         var entropyDeviation = (maximumEntropy - currentEntropy) / maximumEntropy;
-
         _entropyDeviation = entropyDeviation;
 
-        if (entropyDeviation < allowedDeviation)
+        // Keep the reported imbalance cluster-wide, but only compare loads among interchangeable silos.
+        // The worker knows aggregate counts, not which types contribute to each silo's load.
+        var manifests = clusterManifestProvider.Current.Silos;
+        var groupEntropies = new Dictionary<GrainManifest, double>();
+        var migrationTasks = new List<Task>();
+        var balanced = true;
+        var largestChange = 0d;
+        foreach (var group in snapshot.GroupBy(entry => manifests.GetValueOrDefault(entry.Key)))
         {
-            // The deviation from maximum is practically considered "0" i.e: we've reached maximum.
-            LogMaxEntropyDeviationReached(entropyDeviation, currentEntropy, maximumEntropy, allowedDeviation);
+            if (group.Key is not { } manifest || group.Count() < 2)
+            {
+                continue;
+            }
+
+            var statistics = group.Count() == snapshot.Count ? snapshot : group.ToDictionary();
+            var load = statistics == snapshot ? clusterLoad : ComputeLoad(statistics);
+            var maxEntropy = Math.Log(statistics.Count);
+            var normalizedEntropy = load.Entropy / maxEntropy;
+            groupEntropies.Add(manifest, normalizedEntropy);
+            var allowedDeviation = ComputeAllowedEntropyDeviation(load.TotalActivations);
+            if (1 - normalizedEntropy < allowedDeviation)
+            {
+                LogMaxEntropyDeviationReached(1 - normalizedEntropy, load.Entropy, maxEntropy, allowedDeviation);
+                continue;
+            }
+
+            balanced = false;
+            var change = Math.Abs(normalizedEntropy - _previousGroupEntropies.GetValueOrDefault(manifest));
+            largestChange = Math.Max(largestChange, change);
+            if (change >= _options.EntropyQuantum)
+            {
+                activationsMigrated += MigrateGroup(statistics, load.TotalActivations, load.MeanMemoryUsage, normalizedEntropy, migrationTasks, cancellationToken);
+            }
+        }
+
+        _previousGroupEntropies = groupEntropies;
+        if (balanced)
+        {
             cycleStopwatch.Stop();
             ActivationRebalancerEvents.EmitCycleStop(localSiloDetails.SiloAddress, cycleNumber, activationsMigrated, entropyDeviation, cycleStopwatch.Elapsed, sessionCompleted: true);
             StopSession(StopReason.SessionCompleted);
-
             return;
         }
 
-        // We use the normalized, absolute entropy change, because it is more useful for understanding how significant
-        // the change is, relative to the maximum possible. Values closer to 1 reflect higher significance than those closer to 0.
-        // Since max entropy is a function of the natural log of the cluster's size, this value is very robust against changes
-        // in silo number within the cluster.
-
-        var entropyChange = Math.Abs((currentEntropy - _previousEntropy) / maximumEntropy);
-        Debug.Assert(entropyChange is >= 0 and <= 1);
-
-        if (entropyChange < _options.EntropyQuantum)
+        if (largestChange < _options.EntropyQuantum)
         {
-            // Entropy change is too low to be considered an improvement, chances are we are reaching the maximum, or the system
-            // is dynamically changing too fast i.e. new activations are being created at a high rate with an imbalanced distribution,
-            // we need to start "cooling-down". As a matter of fact, entropy could also become negative if the current entropy is less
-            // than the previous, due to many activation changes happening during this and the previous cycle.
-
-            LogInsufficientEntropyQuantum(entropyChange, _options.EntropyQuantum);
+            LogInsufficientEntropyQuantum(largestChange, _options.EntropyQuantum);
 
             _stagnantCycles++;
             _previousEntropy = currentEntropy;
@@ -328,41 +347,46 @@ internal sealed partial class ActivationRebalancerWorker(
             LogFailedSessionsReset();
         }
 
-        var idealDistributions = snapshot.Select(x => new ValueTuple<SiloAddress, double>
-            // n_i = (N / S) * (M_m / m_i)
-            (x.Key, ((double)totalActivations / siloCount) * (meanMemoryUsage / x.Value.MemoryUsage)))
-            .ToDictionary();
-
-        var alpha = currentEntropy / maximumEntropy;
-        var scalingFactor = ComputeAdaptiveScaling(siloCount, _rebalancingCycle);
-        var addressPairs = FormSiloPairs(snapshot);
-        var migrationTasks = new List<Task>();
-
-        for (var i = 0; i < addressPairs.Count; i++)
+        if (migrationTasks.Count > 0)
         {
-            (var lowSilo, var highSilo) = addressPairs[i];
+            await Task.WhenAll(migrationTasks).WaitAsync(cancellationToken);
+        }
 
-            var difference = Math.Abs(
-                (snapshot[lowSilo].ActivationCount - idealDistributions[lowSilo]) -
-                (snapshot[highSilo].ActivationCount - idealDistributions[highSilo]));
+        LogCycleOutcome(_rebalancingCycle, _stagnantCycles, _previousEntropy, currentEntropy, maximumEntropy, entropyDeviation);
+        _previousEntropy = currentEntropy;
+        cycleStopwatch.Stop();
+        ActivationRebalancerEvents.EmitCycleStop(localSiloDetails.SiloAddress, cycleNumber, activationsMigrated, entropyDeviation, cycleStopwatch.Elapsed, sessionCompleted: false);
+    }
 
-            var delta = (int)(alpha * scalingFactor * (difference / 2));
+    private static (int TotalActivations, double MeanMemoryUsage, double Entropy) ComputeLoad(Dictionary<SiloAddress, ResourceStatistics> statistics)
+    {
+        var totalActivations = statistics.Sum(x => x.Value.ActivationCount);
+        var meanMemoryUsage = ComputeHarmonicMean(statistics.Values);
+        return (totalActivations, meanMemoryUsage, ComputeEntropy(statistics.Values, totalActivations, meanMemoryUsage));
+    }
+
+    private int MigrateGroup(
+        Dictionary<SiloAddress, ResourceStatistics> statistics,
+        int totalActivations,
+        double meanMemoryUsage,
+        double normalizedEntropy,
+        List<Task> migrationTasks,
+        CancellationToken cancellationToken)
+    {
+        var activationsMigrated = 0;
+        var scalingFactor = ComputeAdaptiveScaling(statistics.Count, _rebalancingCycle);
+        var sorted = statistics.OrderBy(x => x.Value.ActivationCount).ToArray();
+        for (var i = 0; i < sorted.Length / 2; i++)
+        {
+            var (lowSilo, low) = sorted[i];
+            var (highSilo, high) = sorted[^(i + 1)];
+            var difference = Math.Abs((low.ActivationCount - IdealCount(low)) - (high.ActivationCount - IdealCount(high)));
+            var lowCount = low.ActivationCount;
+            var highCount = high.ActivationCount;
+            var delta = Math.Min((int)(normalizedEntropy * scalingFactor * (difference / 2)), Math.Min(highCount, _options.ActivationMigrationCountLimit));
             if (delta == 0)
             {
                 continue;
-            }
-
-            var lowCount = snapshot[lowSilo].ActivationCount;
-            var highCount = snapshot[highSilo].ActivationCount;
-
-            if (delta > highCount)
-            {
-                delta = highCount;
-            }
-
-            if (delta > _options.ActivationMigrationCountLimit)
-            {
-                delta = _options.ActivationMigrationCountLimit;
             }
 
             migrationTasks.Add(grainFactory
@@ -374,15 +398,9 @@ internal sealed partial class ActivationRebalancerWorker(
             LogSiloMigrations(delta, lowSilo, lowCount, lowCount + delta, highSilo, highCount, highCount - delta);
         }
 
-        if (migrationTasks.Count > 0)
-        {
-            await Task.WhenAll(migrationTasks).WaitAsync(cancellationToken);
-        }
+        return activationsMigrated;
 
-        LogCycleOutcome(_rebalancingCycle, _stagnantCycles, _previousEntropy, currentEntropy, maximumEntropy, entropyDeviation);
-        _previousEntropy = currentEntropy;
-        cycleStopwatch.Stop();
-        ActivationRebalancerEvents.EmitCycleStop(localSiloDetails.SiloAddress, cycleNumber, activationsMigrated, entropyDeviation, cycleStopwatch.Elapsed, sessionCompleted: false);
+        double IdealCount(ResourceStatistics silo) => ((double)totalActivations / statistics.Count) * (meanMemoryUsage / silo.MemoryUsage);
     }
 
     private void UpdateStatistics(SiloAddress lowSilo, SiloAddress highSilo, int delta)
@@ -479,30 +497,6 @@ internal sealed partial class ActivationRebalancerWorker(
         return (double)(cycleFactor * siloFactor);
     }
 
-    private List<(SiloAddress, SiloAddress)> FormSiloPairs(
-        Dictionary<SiloAddress, ResourceStatistics> statistics)
-    {
-        // The worker knows aggregate loads, not which grain types contribute to them.
-        // Pair within matching manifests so every type on the source is available on the target.
-        var manifests = clusterManifestProvider.Current.Silos;
-        var pairs = new List<(SiloAddress, SiloAddress)>();
-        foreach (var group in statistics.GroupBy(entry => manifests.GetValueOrDefault(entry.Key)))
-        {
-            if (group.Key is null)
-            {
-                continue;
-            }
-
-            var sorted = group.OrderBy(x => x.Value.ActivationCount).ToArray();
-            for (var i = 0; i < sorted.Length / 2; i++)
-            {
-                pairs.Add((sorted[i].Key, sorted[^(i + 1)].Key));
-            }
-        }
-
-        return pairs;
-    }
-
     private void StartSession()
     {
         StopSession(StopReason.SessionStarting);
@@ -522,6 +516,7 @@ internal sealed partial class ActivationRebalancerWorker(
         var hadSession = _sessionTimer is not null;
         var totalCycles = _rebalancingCycle;
         _previousEntropy = 0;
+        _previousGroupEntropies.Clear();
         _rebalancingCycle = 0;
         _stagnantCycles = 0;
         _sessionTimer?.Dispose();

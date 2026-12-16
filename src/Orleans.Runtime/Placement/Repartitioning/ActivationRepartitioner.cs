@@ -711,6 +711,7 @@ internal sealed partial class ActivationRepartitioner : SystemTarget, IActivatio
                 }
             }
 
+            // A move must improve locality and the peer must be able to host this grain type.
             if (accLocalScore >= accRemoteScore || !_versionSelector.IsSupported(grainEdges.Key.Type, otherSilo))
             {
                 continue;
