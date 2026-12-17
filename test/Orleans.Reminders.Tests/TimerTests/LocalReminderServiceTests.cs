@@ -1348,6 +1348,110 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
         }
     }
 
+    [TestSuite("BVT"), TestProvider("None")]
+    [Theory, TestCategory("BVT")]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InitialRead_StartsWhenFailedCoverageIsReleased(bool releaseAfterScan)
+    {
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        cancellation.CancelAfter(TestConstants.InitTimeout);
+        var table = new NullReturningReminderTable();
+        var clock = new RefreshClock();
+        var builder = new InProcessTestClusterBuilder(1);
+        builder.ConfigureSilo((_, silo) => silo.AddReminders().ConfigureServices(services =>
+        {
+            services.AddKeyedSingleton<TimeProvider>(ReminderTimeProviderNames.Reminders, clock);
+            services.AddSingleton<IReminderTable>(table);
+        }));
+        await using var cluster = builder.Build();
+        using var initial = table.BlockNextRangeRead(cancellation.Token);
+        await cluster.DeployAsync(cancellation.Token);
+        await initial.WaitUntilBlockedAsync(cancellation.Token);
+        var service = Assert.Single(cluster.Silos).ServiceProvider.GetRequiredService<LocalReminderService>();
+        var retained = RangeFactory.CreateRange(20, 30);
+        var ranges = RangeFactory.CreateRange([RangeFactory.CreateRange(0, 10), retained]);
+        var scan = service.TestOnlyChangeRange(RangeFactory.CreateFullRange(), ranges, increased: false);
+        await DrainSchedulerAsync(service);
+        using var first = table.BlockNextRangeRead(cancellation.Token);
+        initial.Release();
+        await first.WaitUntilBlockedAsync(cancellation.Token);
+        using var second = table.BlockNextRangeRead(cancellation.Token);
+        first.Fail(new ControlledRangeReadException());
+        await second.WaitUntilBlockedAsync(cancellation.Token);
+        if (releaseAfterScan)
+        {
+            second.Release();
+            await Assert.ThrowsAsync<ControlledRangeReadException>(() => scan);
+            await clock.FirstTimer.Task.WaitAsync(cancellation.Token);
+            Assert.False(service.TestOnlyIsStarted);
+        }
+
+        var contraction = service.TestOnlyChangeRange(ranges, retained, increased: false);
+        await DrainSchedulerAsync(service);
+        if (!releaseAfterScan)
+        {
+            second.Release();
+            await scan.WaitAsync(cancellation.Token);
+        }
+
+        await contraction.WaitAsync(cancellation.Token);
+        Assert.True(service.TestOnlyIsStarted);
+        Assert.Single(table.RangeReads, range => range == (0u, 10u));
+    }
+
+    [TestSuite("BVT"), TestProvider("None")]
+    [Fact, TestCategory("BVT")]
+    public async Task InitialRead_RepeatedCoverageDoesNotRenewAStalledWrite()
+    {
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        cancellation.CancelAfter(TestConstants.InitTimeout);
+        var table = new NullReturningReminderTable();
+        var builder = new InProcessTestClusterBuilder(1);
+        using var clock = builder.AddReminderTestClock();
+        builder.ConfigureSilo((_, silo) => silo.AddReminders().ConfigureServices(services =>
+            services.AddSingleton<IReminderTable>(table)));
+        await using var cluster = builder.Build();
+        using var initial = table.BlockNextRangeRead(cancellation.Token);
+        await cluster.DeployAsync(cancellation.Token);
+        await initial.WaitUntilBlockedAsync(cancellation.Token);
+        var service = Assert.Single(cluster.Silos).ServiceProvider.GetRequiredService<LocalReminderService>();
+        var stalled = GrainId.Create("test", "stalled");
+        var hash = stalled.GetUniformHashCode();
+        var ranges = RangeFactory.CreateRange([
+            RangeFactory.CreateRange(0, 10),
+            RangeFactory.CreateRange(unchecked(hash - 1), hash),
+            RangeFactory.CreateRange(20, 30)]);
+        var scan = service.TestOnlyChangeRange(RangeFactory.CreateFullRange(), ranges, increased: false);
+        await DrainSchedulerAsync(service);
+        using var first = table.BlockNextRangeRead(cancellation.Token);
+        initial.Release();
+        await first.WaitUntilBlockedAsync(cancellation.Token);
+        using var second = table.BlockNextRangeRead(cancellation.Token);
+        first.Release();
+        await second.WaitUntilBlockedAsync(cancellation.Token);
+        var register = new Task<Task<IGrainReminder>>(() => service.RegisterOrUpdateReminder(
+            stalled, "stalled", TimeSpan.FromMinutes(1), TimeSpan.FromHours(1), cancellation.Token));
+        service.Scheduler.QueueTask(register);
+        var write = await register.WaitAsync(cancellation.Token);
+        var refresh = service.TestOnlyRefresh();
+        await DrainSchedulerAsync(service);
+        await clock.AdvanceAsync(TimeSpan.FromSeconds(10), cancellation.Token);
+        using var repeat = table.BlockNextRangeRead(cancellation.Token);
+        second.Fail(new ControlledRangeReadException());
+        await repeat.WaitUntilBlockedAsync(cancellation.Token);
+        Assert.Equal((0u, 10u), table.RangeReads[^1]);
+        using var last = table.BlockNextRangeRead(cancellation.Token);
+        repeat.Release();
+        await last.WaitUntilBlockedAsync(cancellation.Token);
+        await DrainSchedulerAsync(service);
+        await clock.AdvanceAsync(TimeSpan.FromSeconds(11), cancellation.Token);
+        var error = await Assert.ThrowsAsync<OrleansException>(() => write.WaitAsync(TimeSpan.FromSeconds(5), cancellation.Token));
+        Assert.IsType<TimeoutException>(error.InnerException);
+        last.Release();
+        await Assert.ThrowsAsync<ControlledRangeReadException>(() => Task.WhenAll(scan, refresh));
+    }
+
     [TestSuite("BVT")]
     [TestProvider("None")]
     [Theory, TestCategory("BVT")]
@@ -1394,13 +1498,10 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
         var full = RangeFactory.CreateFullRange();
         await service.TestOnlyChangeRange(full, full, increased: false);
         Assert.Equal(count, table.RangeReadCount);
-        var empty = RangeFactory.CreateRange([]);
-        await service.TestOnlyChangeRange(full, empty, increased: false);
-        using var first = table.BlockNextRangeRead(cancellation.Token);
-        var change = service.TestOnlyChangeRange(empty, ranges, increased: true);
-        await first.WaitUntilBlockedAsync(cancellation.Token);
-        first.Fail(new ControlledRangeReadException());
-        await Assert.ThrowsAsync<ControlledRangeReadException>(() => change);
+        var failed = RangeFactory.CreateRange(unchecked(stalledHash - 1), stalledHash);
+        await service.TestOnlyChangeRange(full, failed, increased: false);
+        await service.TestOnlyChangeRange(failed, ranges, increased: true);
+        Assert.False(service.TestOnlyIsStarted);
         Assert.Equal((unchecked(hash - 1), hash), table.RangeReads[^1]);
         if (failures == 3)
         {

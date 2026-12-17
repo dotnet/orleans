@@ -21,7 +21,7 @@ After the reminder table starts successfully, the service loads its owned ranges
 
 Startup, ownership changes, and periodic refreshes share one reconciliation worker per silo, with one range read in flight at a time. During startup, registration and removal can proceed as soon as the service loads the grain's range. Updates can continue for ranges the silo retains across ownership changes. Updates to reacquired ranges wait for a fresh read. If the silo loses ownership while an update waits, the update can proceed against the table and the current owner reconciles the schedule.
 
-The 20-second startup wait measures stalls. Progress renews the wait, so an update can outlast the caller's response timeout and still reach storage. Pass a cancellation token to bound the wait. The service announces readiness after loading all owned ranges.
+The 20-second startup wait measures stalls. Loading new coverage renews the wait, so an update can outlast the caller's response timeout and still reach storage. Pass a cancellation token to bound the wait. The service announces readiness as soon as all currently owned ranges have loaded, including when it releases the last failed range.
 
 Full refresh requests coalesce and subsume queued reads. Membership changes clip queued work to current ownership and add acquired ranges. When ownership changes during a read, the worker discards the result and queues its still-owned portion again, including ranges lost and reacquired before the read completes.
 

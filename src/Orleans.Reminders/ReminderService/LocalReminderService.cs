@@ -479,6 +479,21 @@ namespace Orleans.Runtime.ReminderService
                 }
                 else
                 {
+                    if (Status == GrainServiceStatus.Booting && initialReadCallCount > 0 && retryRanges.Count == 0)
+                    {
+                        // Let queued ownership changes contribute work before publishing readiness.
+                        await this.QueueAction(static _ => { }, state: 0);
+                        if (pendingRanges.Count > 0) continue;
+                        if (StoppedCancellationTokenSource.IsCancellationRequested) break;
+
+                        // Every remaining range loaded. Earlier failures were released or successfully retried.
+                        failure = null;
+                        Status = GrainServiceStatus.Started;
+                        loadedInitialRanges.Clear();
+                        initialReadProgress.TrySetResult();
+                        ReminderEvents.EmitReminderServiceStarted(Silo);
+                    }
+
                     break;
                 }
 
@@ -536,9 +551,12 @@ namespace Orleans.Runtime.ReminderService
                 if (Status == GrainServiceStatus.Booting)
                 {
                     // Full retries revisit healthy ranges. Only ownership loss invalidates their readiness.
-                    loadedInitialRanges.AddRange(ExceptRanges([range], loadedInitialRanges.Where(range.Intersects)));
-
-                    SignalInitialReadProgress();
+                    var newlyLoaded = ExceptRanges([range], loadedInitialRanges.Where(range.Intersects));
+                    if (newlyLoaded.Count > 0)
+                    {
+                        loadedInitialRanges.AddRange(newlyLoaded);
+                        SignalInitialReadProgress();
+                    }
                 }
             }
 
@@ -1005,25 +1023,6 @@ namespace Orleans.Runtime.ReminderService
                 retryRanges.Clear();
                 ReadAndUpdateReminders().Ignore();
                 await rangeReadTask;
-                while (!StoppedCancellationTokenSource.IsCancellationRequested)
-                {
-                    await this.QueueAction(static _ => { }, state: 0);
-                    if (retryRanges.Count > 0) return;
-                    if (pendingRanges.Count == 0 && rangeReadTask.IsCompletedSuccessfully)
-                    {
-                        break;
-                    }
-
-                    ReconcilePendingRanges().Ignore();
-                    await rangeReadTask;
-                }
-
-                if (StoppedCancellationTokenSource.IsCancellationRequested) return;
-
-                Status = GrainServiceStatus.Started;
-                loadedInitialRanges.Clear();
-                initialReadProgress.TrySetResult();
-                ReminderEvents.EmitReminderServiceStarted(Silo);
             }
             catch (Exception ex)
             {
