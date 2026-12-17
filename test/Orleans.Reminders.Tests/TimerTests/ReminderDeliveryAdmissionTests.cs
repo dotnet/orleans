@@ -23,6 +23,62 @@ public class ReminderDeliveryAdmissionTests
     private static readonly TimeSpan Period = TimeSpan.FromMinutes(1);
 
     [Fact]
+    public async Task Refresh_DefersEvictedReminderUntilItsPreviousDeliveryFinishes()
+    {
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        cancellation.CancelAfter(TestConstants.InitTimeout);
+        await using var test = new DeliveryTest(loadingWindow: TimeSpan.FromSeconds(40));
+        await test.InitializeAsync(cancellation.Token);
+        var observer = test.Clock.DiagnosticObserver;
+        test.Late.Completion.SetResult();
+        await test.RegisterAsync(AdmittedReminder, TimeSpan.FromSeconds(1), cancellation.Token);
+        await test.Clock.AdvanceAsync(TimeSpan.FromSeconds(1), cancellation.Token);
+        await test.Admitted.Entered.Task.WaitAsync(cancellation.Token);
+
+        // At t=2 the next tick at t=61 is outside the loading window. A second name
+        // in the same snapshot lets us observe the read without waiting for the drain.
+        await test.Clock.AdvanceAsync(TimeSpan.FromSeconds(1), cancellation.Token);
+        var eviction = await RefreshWithMarkerAsync("eviction", TimeSpan.FromSeconds(30));
+        Assert.False(eviction.IsCompleted);
+
+        await test.Clock.AdvanceAsync(TimeSpan.FromSeconds(39), cancellation.Token);
+        var reload = await RefreshWithMarkerAsync("reload", TimeSpan.FromSeconds(21));
+        await test.Clock.AdvanceAsync(TimeSpan.FromSeconds(21), cancellation.Token);
+        await observer.WaitForTickCountAsync(test.GrainId, 1, cancellation.Token, "reload");
+        Assert.Equal(1, test.Admitted.CallCount);
+        Assert.Equal(1, observer.GetLocalStartCount(test.GrainId, AdmittedReminder));
+
+        // At t=82 the next occurrence at t=121 is in the window again. Release the first
+        // callback only after the read, so it must resume the pending schedule itself.
+        await test.Clock.AdvanceAsync(TimeSpan.FromSeconds(20), cancellation.Token);
+        var following = await RefreshWithMarkerAsync("following", TimeSpan.FromSeconds(10));
+        Assert.Equal(1, observer.GetLocalStartCount(test.GrainId, AdmittedReminder));
+        test.Admitted.Completion.SetResult();
+        await Task.WhenAll(eviction, reload, following).WaitAsync(cancellation.Token);
+        Assert.Equal(2, observer.GetLocalStartCount(test.GrainId, AdmittedReminder));
+        await observer.WaitForLocalReminderScheduleAsync(test.GrainId, AdmittedReminder, cancellation.Token);
+        await test.Clock.AdvanceAsync(TimeSpan.FromSeconds(38), cancellation.Token);
+        Assert.Equal(1, test.Admitted.CallCount);
+        await test.Clock.AdvanceAsync(TimeSpan.FromSeconds(1), cancellation.Token);
+        await observer.WaitForTickCountAsync(test.GrainId, 2, cancellation.Token, AdmittedReminder);
+        Assert.Equal(2, test.Admitted.CallCount);
+
+        async Task<Task> RefreshWithMarkerAsync(string name, TimeSpan dueTime)
+        {
+            await test.Table.UpsertRow(new ReminderEntry
+            {
+                GrainId = test.GrainId,
+                ReminderName = name,
+                StartAt = test.Clock.UtcNow.UtcDateTime.Add(dueTime),
+                Period = Period,
+            }, cancellation.Token);
+            var refresh = test.Service.TestOnlyRefresh();
+            await observer.WaitForLocalReminderScheduleAsync(test.GrainId, name, cancellation.Token);
+            return refresh;
+        }
+    }
+
+    [Fact]
     public async Task Refresh_DrainsRemovedDeliveryWithoutBlockingNextRange()
     {
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
@@ -274,13 +330,18 @@ public class ReminderDeliveryAdmissionTests
     {
         private readonly InProcessTestCluster _cluster;
 
-        public DeliveryTest()
+        public DeliveryTest(TimeSpan? loadingWindow = null)
         {
             var builder = new InProcessTestClusterBuilder(1);
             Clock = builder.AddReminderTestClock();
             builder.ConfigureSilo((_, siloBuilder) =>
             {
                 siloBuilder.UseInMemoryReminderService();
+                if (loadingWindow is { } window)
+                {
+                    siloBuilder.Configure<ReminderOptions>(options => options.ReminderLoadingWindow = window);
+                }
+
                 siloBuilder.AddOutgoingGrainCallFilter(async context =>
                 {
                     if (context.TargetId == GrainId && context.InterfaceMethod.DeclaringType == typeof(IRemindable))

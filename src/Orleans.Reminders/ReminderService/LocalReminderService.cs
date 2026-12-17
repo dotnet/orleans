@@ -26,6 +26,7 @@ namespace Orleans.Runtime.ReminderService
         private readonly ILogger logger;
         private readonly ReminderOptions reminderOptions;
         private readonly Dictionary<ReminderIdentity, LocalReminderData> localReminders = new();
+        private readonly HashSet<ReminderIdentity> drainingReminders = [];
         private readonly IReminderTable reminderTable;
         private TaskCompletionSource initialReadProgress = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private List<ReminderRange> loadedInitialRanges = [];
@@ -1197,7 +1198,7 @@ namespace Orleans.Runtime.ReminderService
                 return;
             }
 
-            if (state is not LocalReminderState.Running)
+            if (state is not LocalReminderState.Running && !drainingReminders.Contains(key))
             {
                 LogTraceInTableInLocalOldNotTicking(localReminder);
                 return;
@@ -1257,14 +1258,6 @@ namespace Orleans.Runtime.ReminderService
                 localReminders.Add(key, reminderData);
 
                 LogDebugStartedReminder(entry);
-            }
-
-            lock (_deliveryLock)
-            {
-                if (!_isDeliveringReminders)
-                {
-                    return;
-                }
             }
 
             reminderData.TryStart();
@@ -1587,6 +1580,14 @@ namespace Orleans.Runtime.ReminderService
 
             public bool TryStart()
             {
+                lock (_shared._deliveryLock)
+                {
+                    if (!_shared._isDeliveringReminders || _shared.drainingReminders.Contains(_identity))
+                    {
+                        return false;
+                    }
+                }
+
                 GrainId grainId;
                 string reminderName;
                 lock (_lock)
@@ -1657,6 +1658,13 @@ namespace Orleans.Runtime.ReminderService
                 {
                     _shared.LogDebugStoppingReminder(entry, reason);
                 }
+
+                // Stopping a schedule cancels its timer, but an admitted callback can still be running.
+                if (runTask is { IsCompleted: false } && reason != ReminderEvents.LocalReminderStopReason.ServiceStopped)
+                {
+                    _shared.drainingReminders.Add(_identity);
+                }
+
                 _stopCancellation.Cancel();
                 scheduleChangedCancellation.Cancel();
                 return runTask ?? Task.CompletedTask;
@@ -1766,6 +1774,13 @@ namespace Orleans.Runtime.ReminderService
                         this,
                         (ReminderEvents.LocalReminderStopReason)_stopReason,
                         _shared.Silo);
+
+                    // The replacement may have been updated, removed, or lost ownership while we drained.
+                    if (_shared.drainingReminders.Remove(_identity)
+                        && _shared.localReminders.TryGetValue(_identity, out var current))
+                    {
+                        current.TryStart();
+                    }
                 }
             }
 
