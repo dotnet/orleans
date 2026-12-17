@@ -1125,11 +1125,14 @@ namespace Orleans.Runtime
 
         private sealed class Bucket(ActivationCollector owner, DateTime ticket)
         {
+            // The low bits count entries, including reservations by in-flight adders.
+            // Setting the sign bit permanently closes admission without losing the count.
+            private const int Closed = int.MinValue;
             private readonly ActivationCollector _owner = owner;
             private readonly DateTime _ticket = ticket;
             private ConcurrentDictionary<CollectionRegistration, byte>? _items;
             private int _activeAdders;
-            private int _closed;
+            private int _membership;
 
             public int Count => Volatile.Read(ref _items)?.Count ?? 0;
 
@@ -1140,9 +1143,10 @@ namespace Orleans.Runtime
             public bool TryAdd(CollectionRegistration registration)
             {
                 Interlocked.Increment(ref _activeAdders);
+                var added = false;
                 try
                 {
-                    if (Volatile.Read(ref _closed) != 0)
+                    if (Interlocked.Increment(ref _membership) < 0)
                     {
                         return false;
                     }
@@ -1155,8 +1159,9 @@ namespace Orleans.Runtime
                         return false;
                     }
 
-                    if (Volatile.Read(ref _closed) == 0)
+                    if (Volatile.Read(ref _membership) >= 0)
                     {
+                        added = true;
                         return true;
                     }
 
@@ -1165,28 +1170,44 @@ namespace Orleans.Runtime
                 }
                 finally
                 {
-                    if (Interlocked.Decrement(ref _activeAdders) == 0)
+                    if (!added)
                     {
-                        RemoveIfClosedAndEmpty();
+                        ReleaseMembership();
                     }
+
+                    Interlocked.Decrement(ref _activeAdders);
                 }
             }
 
             public void TryRemove(CollectionRegistration registration)
             {
-                Volatile.Read(ref _items)?.TryRemove(registration, out _);
-                RemoveIfClosedAndEmpty();
+                if (Volatile.Read(ref _items)?.TryRemove(registration, out _) == true)
+                {
+                    ReleaseMembership();
+                }
+            }
+
+            private void ReleaseMembership()
+            {
+                // A racing adder either reserves the open bucket first or retries in a new one.
+                var remaining = Interlocked.Decrement(ref _membership);
+                if (remaining == Closed || (remaining == 0 && Interlocked.CompareExchange(ref _membership, Closed, 0) == 0))
+                {
+                    _owner.RemoveClosedBucket(_ticket, this);
+                }
             }
 
             public void CloseForCleanup()
             {
-                Interlocked.Exchange(ref _closed, 1);
-                RemoveIfClosedAndEmpty();
+                if (Interlocked.Or(ref _membership, Closed) == 0)
+                {
+                    _owner.RemoveClosedBucket(_ticket, this);
+                }
             }
 
             public IReadOnlyList<CollectionClaim> CloseAndClaimAll()
             {
-                Interlocked.Exchange(ref _closed, 1);
+                Interlocked.Or(ref _membership, Closed);
                 WaitForAdders();
                 var items = Volatile.Read(ref _items);
                 if (items is null)
@@ -1209,16 +1230,6 @@ namespace Orleans.Runtime
                 // A closed bucket keeps no dictionary storage after its claims have been extracted.
                 Volatile.Write(ref _items, null);
                 return result ?? NoClaims;
-            }
-
-            private void RemoveIfClosedAndEmpty()
-            {
-                if (Volatile.Read(ref _closed) != 0
-                    && Volatile.Read(ref _activeAdders) == 0
-                    && Volatile.Read(ref _items) is not { IsEmpty: false })
-                {
-                    _owner.RemoveClosedBucket(_ticket, this);
-                }
             }
 
             private void WaitForAdders()
