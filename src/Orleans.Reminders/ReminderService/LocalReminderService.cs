@@ -494,15 +494,15 @@ namespace Orleans.Runtime.ReminderService
                 }
                 else
                 {
-                    if (Status == GrainServiceStatus.Booting && initialReadCallCount > 0 && retryRanges.Count == 0)
+                    if (Status == GrainServiceStatus.Booting && initialReadCallCount > 0 && CoversOwnership(loadedInitialRanges))
                     {
                         // Let queued ownership changes contribute work before publishing readiness.
                         await this.QueueAction(static _ => { }, state: 0);
                         if (pendingRanges.Count > 0) continue;
                         if (StoppedCancellationTokenSource.IsCancellationRequested) break;
 
-                        // Every remaining range loaded. Earlier failures were released or successfully retried.
-                        failure = null;
+                        // A failed refresh of continuously owned, loaded coverage still needs a retry.
+                        if (retryRanges.Count == 0) failure = null;
                         Status = GrainServiceStatus.Started;
                         loadedInitialRanges.Clear();
                         initialReadProgress.TrySetResult();
@@ -625,6 +625,10 @@ namespace Orleans.Runtime.ReminderService
             }
         }
 
+        // Both loaded and failed ranges are disjoint within each set and clipped to current ownership.
+        private bool CoversOwnership(IEnumerable<ReminderRange> ranges)
+            => ranges.Sum(static r => (long)r.Size) == RangeFactory.GetSubRanges(RingRange).Sum(static r => (long)ToReminderRange(r).Size);
+
         private (ReminderRange Range, TimeSpan Delay, int Attempt) GetNextRetry()
         {
             if (retryRanges.Count == 0 || Status != GrainServiceStatus.Started)
@@ -633,10 +637,8 @@ namespace Orleans.Runtime.ReminderService
             }
 
             var (range, retry) = retryRanges.MinBy(static pair => pair.Value.Due);
-            // Failed ranges are disjoint and clipped to ownership. If they cover the whole silo,
-            // probe the oldest failure once per shared backoff. One success restores independent retries.
-            if (pendingRanges.Count == 0 && retryRanges.Count > 1
-                && retryRanges.Keys.Sum(static r => (long)r.Size) == RangeFactory.GetSubRanges(RingRange).Sum(static r => (long)ToReminderRange(r).Size))
+            // Probe the oldest failure once per shared backoff. One success restores independent retries.
+            if (pendingRanges.Count == 0 && retryRanges.Count > 1 && CoversOwnership(retryRanges.Keys))
             {
                 retry = (retryRanges.Values.Max(static r => r.Due), retryRanges.Values.Max(static r => r.Attempt));
             }
@@ -1074,7 +1076,11 @@ namespace Orleans.Runtime.ReminderService
             {
                 if (StoppedCancellationTokenSource.IsCancellationRequested) return;
 
-                if (initialReadCallCount <= InitialReadRetryCountBeforeFastFailForUpdates)
+                if (Status == GrainServiceStatus.Started)
+                {
+                    LogWarningReadingReminders(ex);
+                }
+                else if (initialReadCallCount <= InitialReadRetryCountBeforeFastFailForUpdates)
                 {
                     LogWarningInitialLoadFailing(ex, initialReadCallCount);
                 }
