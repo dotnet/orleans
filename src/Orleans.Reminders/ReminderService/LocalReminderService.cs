@@ -34,6 +34,7 @@ namespace Orleans.Runtime.ReminderService
         private readonly IAsyncTimer listRefreshTimer; // timer that refreshes our list of reminders to reflect global reminder table
         private readonly GrainReferenceActivator _referenceActivator;
         private readonly GrainInterfaceType _grainInterfaceType;
+        private readonly IConsistentRingProvider _ringProvider;
         private readonly SiloStatusListenerManager _siloStatusListenerManager;
         private readonly TimeProvider _timeProvider;
         private readonly ReminderInstruments _reminderInstruments;
@@ -46,6 +47,7 @@ namespace Orleans.Runtime.ReminderService
         private uint initialReadCallCount = 0;
         private Task? runTask;
         private List<ReminderRange> pendingRanges = [];
+        private List<ReminderRange> retainedReadRanges = [];
         private readonly Dictionary<ReminderRange, (DateTime Due, int Attempt)> retryRanges = [];
         private readonly Dictionary<ReminderRange, DateTime> revisits = [];
         private ITimer? rangeTimer;
@@ -79,6 +81,7 @@ namespace Orleans.Runtime.ReminderService
             _siloStatusListenerManager = siloStatusListenerManager;
             this.reminderOptions = reminderOptions.Value;
             this.reminderTable = reminderTable;
+            _ringProvider = ringProvider;
             _timeProvider = timeProvider;
             _reminderInstruments = reminderInstruments;
             _reminderInstruments.RegisterActiveRemindersObserve(() => localReminders.Count);
@@ -146,6 +149,7 @@ namespace Orleans.Runtime.ReminderService
             cancellationToken.ThrowIfCancellationRequested();
             CheckRuntimeContext();
 
+            bool restart;
             while (true)
             {
                 Task deliveryStopped;
@@ -159,6 +163,7 @@ namespace Orleans.Runtime.ReminderService
                     deliveryStopped = _deliveryStopped;
                     if (deliveryStopped.IsCompletedSuccessfully)
                     {
+                        restart = _deliveryGate is not null;
                         _deliveryGate = new();
                         _isDeliveringReminders = true;
                         break;
@@ -170,12 +175,19 @@ namespace Orleans.Runtime.ReminderService
 
             try
             {
+                if (!restart)
+                {
+                    await base.Start();
+                    return;
+                }
+
+                // Stop pauses delivery, not ownership tracking. Reconcile the provider snapshot
+                // before resuming schedules without resetting the range or starting another driver.
+                TrackReconciliation(() => ApplyRangeChange(_ringProvider.GetMyRange(), refresh: true)).Ignore();
                 foreach (var reminderData in localReminders.Values)
                 {
                     reminderData.TryStart();
                 }
-
-                await base.Start();
             }
             catch (Exception exception)
             {
@@ -499,6 +511,8 @@ namespace Orleans.Runtime.ReminderService
                 }
 
                 var covered = TakeCoveredRevisits(range);
+                retainedReadRanges.Clear();
+                retainedReadRanges.Add(range);
                 var rangeSerialNumber = RangeSerialNumber;
                 // Local mutations use the following odd value and win over this snapshot.
                 var sequence = localTableSequence += 2;
@@ -516,19 +530,18 @@ namespace Orleans.Runtime.ReminderService
                     if (!StoppedCancellationTokenSource.IsCancellationRequested)
                     {
                         // Keep failed coverage separate so membership notifications cannot bypass backoff.
-                        var owned = GetRanges(RingRange).SelectMany(range.Intersections).ToList();
-                        if (owned.Count == 0) continue;
+                        if (retainedReadRanges.Count == 0) continue;
 
                         // Startup releases failures on its next attempt. Running ranges back off independently.
                         var due = Status == GrainServiceStatus.Booting
                             ? DateTime.MaxValue
                             : _timeProvider.GetUtcNow().UtcDateTime.AddClamped(GetRetryDelay(attempt + 1));
-                        foreach (var portion in ExceptRanges(owned, retryRanges.Keys))
+                        foreach (var portion in ExceptRanges(retainedReadRanges, retryRanges.Keys))
                         {
                             retryRanges.Add(portion, (due, attempt + 1));
                         }
 
-                        pendingRanges = ExceptRanges(pendingRanges, owned);
+                        pendingRanges = ExceptRanges(pendingRanges, retainedReadRanges);
                     }
 
                     failure ??= exception;
@@ -537,10 +550,9 @@ namespace Orleans.Runtime.ReminderService
 
                 if (rangeSerialNumber != RangeSerialNumber)
                 {
-                    // The snapshot was discarded. Preserve coverage even across loss and reacquisition.
-                    var owned = GetRanges(RingRange).SelectMany(range.Intersections).ToList();
-                    AddPendingRanges(owned);
-                    RestoreOwnedRevisits(covered, owned);
+                    // Reacquired coverage already has fresh work queued by the ownership change.
+                    AddPendingRanges(retainedReadRanges);
+                    RestoreOwnedRevisits(covered, retainedReadRanges);
                     continue;
                 }
 
@@ -562,6 +574,7 @@ namespace Orleans.Runtime.ReminderService
                 }
             }
 
+            retainedReadRanges.Clear();
             TrackDeliveryStops(stops);
             ScheduleRangeTimer();
 
@@ -834,18 +847,18 @@ namespace Orleans.Runtime.ReminderService
         }
 
         public override Task OnRangeChange(IRingRange oldRange, IRingRange newRange, bool increased)
-            => TrackReconciliation(() => ApplyRangeChange(oldRange, newRange, increased));
+            => TrackReconciliation(() => ApplyRangeChange(newRange));
 
         void IGrainServiceRangeChangeQueue.QueueRangeChange(IRingRange oldRange, IRingRange newRange, bool increased)
-            => QueueTrackedRangeChange(oldRange, newRange, increased).Ignore();
+            => QueueTrackedRangeChange(newRange).Ignore();
 
-        private Task QueueTrackedRangeChange(IRingRange oldRange, IRingRange newRange, bool increased)
-            => QueueTrackedReconciliation(() => ApplyRangeChange(oldRange, newRange, increased));
+        private Task QueueTrackedRangeChange(IRingRange newRange)
+            => QueueTrackedReconciliation(() => ApplyRangeChange(newRange));
 
         private Task QueueTrackedReconciliation(Func<Task> reconciliation)
             => TrackReconciliation(() => this.QueueTask(reconciliation));
 
-        private Task ApplyRangeChange(IRingRange oldRange, IRingRange newRange, bool increased)
+        private Task ApplyRangeChange(IRingRange newRange, bool refresh = false)
         {
             CheckRuntimeContext();
 
@@ -856,9 +869,10 @@ namespace Orleans.Runtime.ReminderService
             var tasks = new List<Task>();
             if (acquired.Count > 0 || released.Count > 0)
             {
-                _ = base.OnRangeChange(oldRange, newRange, increased);
+                _ = base.OnRangeChange(RingRange, newRange, acquired.Count > 0);
                 // Only continuously owned coverage stays ready. Reacquired ranges must load again.
                 loadedInitialRanges = RetainOwnedRanges(loadedInitialRanges);
+                retainedReadRanges = RetainOwnedRanges(retainedReadRanges);
                 pendingRanges = RetainOwnedRanges(pendingRanges);
                 if (retryRanges.Count > 0)
                 {
@@ -899,7 +913,7 @@ namespace Orleans.Runtime.ReminderService
             var status = Status;
             if (status == GrainServiceStatus.Started || (status == GrainServiceStatus.Booting && initialReadCallCount > 0))
             {
-                tasks.Add(ReconcilePendingRanges());
+                tasks.Add(refresh ? ReadAndUpdateReminders() : ReconcilePendingRanges());
                 return Task.WhenAll(tasks);
             }
 
@@ -972,7 +986,7 @@ namespace Orleans.Runtime.ReminderService
         }
 
         internal Task TestOnlyChangeRange(IRingRange oldRange, IRingRange newRange, bool increased)
-            => QueueTrackedRangeChange(oldRange, newRange, increased);
+            => QueueTrackedRangeChange(newRange);
 
         private async Task RunAsync()
         {

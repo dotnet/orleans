@@ -23,7 +23,7 @@ Startup, ownership changes, and periodic refreshes share one reconciliation work
 
 The 20-second startup wait measures stalls. Loading new coverage renews the wait, so an update can outlast the caller's response timeout and still reach storage. Pass a cancellation token to bound the wait. The service announces readiness as soon as all currently owned ranges have loaded, including when it releases the last failed range.
 
-Full refresh requests coalesce and subsume queued reads. Membership changes clip queued work to current ownership and add acquired ranges. When ownership changes during a read, the worker discards the result and queues its still-owned portion again, including ranges lost and reacquired before the read completes.
+Full refresh requests coalesce and subsume queued reads. Membership changes clip pending and in-flight work to continuously owned coverage. When ownership changes during a read, the worker discards the snapshot and requeues the retained portion. A failed read puts only that retained portion on cooldown. Each acquisition queues a fresh read, including when a range returns to the same silo.
 
 Startup and periodic refreshes advance when table reads finish. Reconciliation callers also wait for stopped deliveries to drain. Failed ranges wait for the next startup attempt during initialization. After startup, each failed range backs off independently from the time its read fails. The worker interleaves eligible retries with ongoing scans. Membership notifications and full refreshes respect each cooldown while newly acquired ranges can load immediately.
 
@@ -41,7 +41,7 @@ Each local reminder reports one of three states: stopped, running, or tombstone.
 
 On each silo, deliveries for the same grain and reminder name run one at a time. If reconciliation evicts a reminder during its callback, a replacement waits for that callback to finish before scheduling the next occurrence on the persisted cadence. Other reminders continue independently.
 
-Each delivery owns an `AdmissionGate` token through callback completion and outcome reporting. Stopping the service closes admission, waits for admitted deliveries to finish, and then stops the local reminder loops. Cancellation of a stop wait releases the caller while draining and cleanup continue. A concurrent start waits for that cleanup to finish before creating a fresh gate, and table reconciliation recreates local schedules from durable rows.
+Each delivery owns an `AdmissionGate` token through callback completion and outcome reporting. Pausing delivery closes admission, waits for admitted deliveries to finish, and then stops the local reminder loops. Cancellation of a stop wait releases the caller while draining and cleanup continue. The service continues tracking ownership during the pause. A concurrent start waits for cleanup, reconciles the current ring range, and refreshes local schedules from durable rows.
 
 The provider durably stores the schedule, while owners generate individual ticks in memory. After owner or process failure, the next owner reconstructs the schedule and calculates the next delivery from current time. Applications reconcile timing gaps from durable business state, and idempotent callbacks tolerate duplicate execution.
 
