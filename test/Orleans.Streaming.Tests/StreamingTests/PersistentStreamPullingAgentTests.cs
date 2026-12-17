@@ -4033,17 +4033,21 @@ namespace UnitTests.StreamingTests
         [TestProvider("None")]
         [TestArea("Streaming")]
         [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public async Task DecoratedReceiverAndCache_UsePartitionFromLocalNotification(bool qualified)
+        [InlineData(false, false)]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        public async Task DecoratedReceiverAndCache_UsePartitionFromLocalNotification(bool qualified, bool wrapped)
         {
             var stream = new QualifiedStreamId("provider", StreamId.Create("namespace", Guid.NewGuid()));
             var cache = new RecordingSimpleQueueCache();
             var receiver = Substitute.For<IQueueAdapterReceiver>();
-            var first = qualified ? new PartitionToken(null, 100) : new EventSequenceTokenV2(100);
+            var first = qualified ? new PartitionToken(wrapped ? "B" : null, 100) : new EventSequenceTokenV2(100);
+            IBatchContainer notification = wrapped
+                ? new TestBatchContainer(stream.StreamId, first)
+                : new PartitionNotification(stream.StreamId, first);
             var (accessor, _, data) = await CreateInitializedAgentWithStream(stream, first, cache, new(), receiver: receiver);
             receiver.GetQueueMessagesAsync(Arg.Any<int>(), Arg.Any<CancellationToken>())
-                .Returns(Task.FromResult<IList<IBatchContainer>>([new PartitionNotification(stream.StreamId, first)]));
+                .Returns(Task.FromResult<IList<IBatchContainer>>([notification]));
             await accessor.ReadFromQueue(QueueId.GetQueueId("queue", 0u, 0u), receiver, 1);
             var foreign = qualified ? new PartitionToken("A", 1000) : new EventSequenceTokenV2(100);
             var consumer = new RecordingConsumer(StreamHandshakeToken.CreateDeliveyToken(foreign));

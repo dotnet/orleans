@@ -1041,11 +1041,11 @@ namespace Orleans.Streams
                 .GroupBy(container => container.StreamId))
             {
                 var streamId = new QualifiedStreamId(queueAdapter.Name, group.Key);
-                // A decorator can hide both provider endpoints. The local activity notification
-                // still carries the receiver's partition, including for custom sequence tokens.
+                // Decorators can expose the receiving partition only through the local
+                // notification or its token. Consumer acknowledgments cannot establish ownership.
                 var first = group.First();
-                _partitionId ??= (first as IStreamPartition)?.PartitionId;
                 StreamSequenceToken startToken = first.SequenceToken;
+                _partitionId ??= (first as IStreamPartition)?.PartitionId ?? (startToken as IStreamPartition)?.PartitionId;
                 if (pubSubCache.TryGetValue(streamId, out var streamData))
                 {
                     streamData.RefreshActivity(now);
