@@ -458,6 +458,73 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
 
     [TestSuite("BVT"), TestProvider("None")]
     [Fact, TestCategory("BVT")]
+    public async Task FailedFullScan_ProbesOncePerBackoffUntilAReadSucceeds()
+    {
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        cancellation.CancelAfter(TestConstants.InitTimeout);
+        var table = new NullReturningReminderTable();
+        var clock = new RefreshClock();
+        var builder = new InProcessTestClusterBuilder(1);
+        builder.ConfigureSilo((_, silo) => silo.AddReminders().ConfigureServices(services =>
+        {
+            services.AddKeyedSingleton<TimeProvider>(ReminderTimeProviderNames.Reminders, clock);
+            services.AddSingleton<IReminderTable>(table);
+        }));
+        await using var cluster = builder.Build();
+        await cluster.DeployAsync(cancellation.Token);
+        var service = Assert.Single(cluster.Silos).ServiceProvider.GetRequiredService<LocalReminderService>();
+        await clock.FirstTimer.Task.WaitAsync(cancellation.Token);
+        clock.Advance(TimeSpan.FromSeconds(31));
+        await clock.WaitForPeriodicTimerAsync(cancellation.Token);
+        var ranges = Enumerable.Range(0, 30).Select(i => RangeFactory.CreateRange((uint)i * 2, (uint)i * 2 + 1)).ToList();
+        await service.TestOnlyChangeRange(RangeFactory.CreateFullRange(), RangeFactory.CreateRange(ranges), increased: false);
+
+        var before = table.RangeReadCount;
+        table.FailReads = true;
+        clock.Advance(TimeSpan.FromMinutes(5));
+        await clock.RetryScheduled.Task.WaitAsync(cancellation.Token);
+        var afterScan = table.RangeReadCount;
+        Assert.Equal(ranges.Count, afterScan - before);
+        await FailProbeAsync(advanceSeconds: 21, expectedProbes: 1);
+        await FailProbeAsync(advanceSeconds: 41, expectedProbes: 2);
+        clock.Advance(TimeSpan.FromSeconds(39));
+        await DrainSchedulerAsync(service);
+        Assert.Equal(2, table.RangeReadCount - afterScan);
+
+        table.FailReads = false;
+        using var recovery = table.BlockNextRangeRead(cancellation.Token);
+        clock.Advance(TimeSpan.FromSeconds(42));
+        await recovery.WaitUntilBlockedAsync(cancellation.Token);
+        recovery.Release();
+        await service.TestOnlyWaitForRangeChangeReconciliation(cancellation.Token);
+        await DrainDueTimersAsync();
+        Assert.Equal(ranges.Count, table.RangeReads.Skip(afterScan + 2).Distinct().Count());
+        Assert.Equal(1, table.MaximumConcurrentRangeReads);
+
+        async Task FailProbeAsync(int advanceSeconds, int expectedProbes)
+        {
+            using var probe = table.BlockNextRangeRead(cancellation.Token);
+            clock.Advance(TimeSpan.FromSeconds(advanceSeconds));
+            await probe.WaitUntilBlockedAsync(cancellation.Token);
+            probe.Fail(new ControlledRangeReadException());
+            await Assert.ThrowsAsync<ControlledRangeReadException>(() => service.TestOnlyWaitForRangeChangeReconciliation(cancellation.Token));
+            await DrainDueTimersAsync();
+            Assert.Equal(expectedProbes, table.RangeReadCount - afterScan);
+        }
+
+        async Task DrainDueTimersAsync()
+        {
+            // Give every overdue range a chance to run, well before another backoff expires.
+            for (var i = 0; i < ranges.Count; i++)
+            {
+                clock.Advance(TimeSpan.FromMilliseconds(10));
+                await DrainSchedulerAsync(service);
+            }
+        }
+    }
+
+    [TestSuite("BVT"), TestProvider("None")]
+    [Fact, TestCategory("BVT")]
     public async Task FailedReads_RetryIndependentlyDuringAnOngoingScan()
     {
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
@@ -2462,6 +2529,7 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
         private RangeReadGate? nextRangeRead;
 
         public int RangeReadCount => Volatile.Read(ref rangeReadCount);
+        public bool FailReads { get; set; }
         public int MaximumConcurrentRangeReads { get; private set; }
         public (uint Begin, uint End)[] RangeReads
         {
@@ -2508,6 +2576,8 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
                     gate.MarkBlocked();
                     return await gate.Task;
                 }
+
+                if (FailReads) throw new ControlledRangeReadException();
 
                 // Simulate a provider binary compiled before the return value was annotated as non-null.
                 return null!;
