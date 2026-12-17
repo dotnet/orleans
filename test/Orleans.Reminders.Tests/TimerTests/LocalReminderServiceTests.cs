@@ -1310,6 +1310,50 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
     [TestSuite("BVT")]
     [TestProvider("None")]
     [Fact, TestCategory("BVT")]
+    public async Task InitialRead_CanceledAndTimedOutRegistrationsNeverReachStorage()
+    {
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        cancellation.CancelAfter(TestConstants.InitTimeout);
+        var table = new NullReturningReminderTable();
+        var builder = new InProcessTestClusterBuilder(1);
+        using var clock = builder.AddReminderTestClock();
+        builder.ConfigureSilo((_, silo) => silo.AddReminders().ConfigureServices(services =>
+            services.AddSingleton<IReminderTable>(table)));
+        await using var cluster = builder.Build();
+        using var initial = table.BlockNextRangeRead(cancellation.Token);
+        await cluster.DeployAsync(cancellation.Token);
+        await initial.WaitUntilBlockedAsync(cancellation.Token);
+        var service = Assert.Single(cluster.Silos).ServiceProvider.GetRequiredService<LocalReminderService>();
+        using var caller = new CancellationTokenSource();
+        var canceled = await BeginRegistrationAsync("cancel", caller.Token);
+        var stalled = await BeginRegistrationAsync("stall", cancellation.Token);
+
+        await clock.AdvanceAsync(TimeSpan.FromSeconds(19), cancellation.Token);
+        Assert.False(canceled.IsCompleted);
+        Assert.False(stalled.IsCompleted);
+        caller.Cancel();
+        var canceledError = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceled.WaitAsync(cancellation.Token));
+        Assert.Equal(caller.Token, canceledError.CancellationToken);
+
+        await clock.AdvanceAsync(TimeSpan.FromSeconds(1), cancellation.Token);
+        var timeout = await Assert.ThrowsAsync<OrleansException>(() => stalled.WaitAsync(cancellation.Token));
+        Assert.IsType<TimeoutException>(timeout.InnerException);
+        initial.Release();
+        await clock.DiagnosticObserver.WaitForReminderServiceStartedAsync(cancellation.Token, cluster.Silos[0].SiloAddress);
+        Assert.Null(table.LastUpsertStartAt);
+
+        Task<Task<IGrainReminder>> BeginRegistrationAsync(string name, CancellationToken token)
+        {
+            var register = new Task<Task<IGrainReminder>>(() => service.RegisterOrUpdateReminder(
+                GrainId.Create("test", name), name, TimeSpan.FromMinutes(1), TimeSpan.FromHours(1), token));
+            service.Scheduler.QueueTask(register);
+            return register.WaitAsync(cancellation.Token);
+        }
+    }
+
+    [TestSuite("BVT")]
+    [TestProvider("None")]
+    [Fact, TestCategory("BVT")]
     public async Task InitialRead_AllowsUpdatesForLoadedRangeWhileNextReadIsBlocked()
     {
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
@@ -1327,6 +1371,7 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
         var grainId = GrainId.Create("test", "early");
         var hash = grainId.GetUniformHashCode();
         var ranges = RangeFactory.CreateRange([
+            RangeFactory.CreateRange(unchecked(hash - 3), unchecked(hash - 2)),
             RangeFactory.CreateRange(unchecked(hash - 1), hash),
             RangeFactory.CreateRange(unchecked(hash + 1), unchecked(hash + 2))]);
         var change = service.TestOnlyChangeRange(RangeFactory.CreateFullRange(), ranges, increased: false);
@@ -1341,15 +1386,22 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
         var registration = await register.WaitAsync(cancellation.Token);
         Assert.False(registration.IsCompleted);
         await clock.AdvanceAsync(TimeSpan.FromSeconds(10), cancellation.Token);
-        using var second = table.BlockNextRangeRead(cancellation.Token);
+        using var target = table.BlockNextRangeRead(cancellation.Token);
         first.Release();
-        await second.WaitUntilBlockedAsync(cancellation.Token);
+        await target.WaitUntilBlockedAsync(cancellation.Token);
+        await DrainSchedulerAsync(service);
+        // Loading the first range at t=10 renews the wait past its original t=20 deadline.
+        await clock.AdvanceAsync(TimeSpan.FromSeconds(11), cancellation.Token);
+        Assert.False(registration.IsCompleted);
+        using var last = table.BlockNextRangeRead(cancellation.Token);
+        target.Release();
+        await last.WaitUntilBlockedAsync(cancellation.Token);
         var reminder = await registration.WaitAsync(TimeSpan.FromSeconds(5), cancellation.Token);
         Assert.Equal("early", reminder.ReminderName);
         Assert.Equal(clock.UtcNow.UtcDateTime + dueTime, table.LastUpsertStartAt);
         Assert.False(service.TestOnlyIsStarted);
         Assert.False(change.IsCompleted);
-        second.Release();
+        last.Release();
         await change.WaitAsync(cancellation.Token);
         await clock.DiagnosticObserver.WaitForReminderServiceStartedAsync(cancellation.Token, cluster.Silos[0].SiloAddress);
     }
