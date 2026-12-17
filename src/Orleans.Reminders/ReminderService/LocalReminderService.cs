@@ -999,31 +999,12 @@ namespace Orleans.Runtime.ReminderService
                 try
                 {
                     overrideDelay = null;
-                    await this.QueueTask(ProcessRefreshTick);
+                    await QueueRefreshTick();
                 }
                 catch (Exception exception)
                 {
                     // Failed ranges have their own retry deadlines. Keep healthy ranges on the normal cadence.
                     LogWarningReadingReminders(exception);
-                }
-            }
-
-            async Task ProcessRefreshTick()
-            {
-                CheckRuntimeContext();
-
-                switch (Status)
-                {
-                    case GrainServiceStatus.Booting:
-                        await DoInitialReadAndUpdateReminders();
-                        break;
-                    case GrainServiceStatus.Started:
-                        TrackReconciliation(ReadAndUpdateReminders).Ignore();
-                        await rangeReadTask;
-                        break;
-                    default:
-                        listRefreshTimer.Dispose();
-                        break;
                 }
             }
         }
@@ -1034,25 +1015,57 @@ namespace Orleans.Runtime.ReminderService
 
             // Observe the ring before loading so readiness covers the current range, including changes during the read.
             SubscribeToRangeChangeEvents();
-            await this.QueueAction(static _ => { }, state: 0);
-            await DoInitialReadAndUpdateReminders();
+            await QueueRefreshTick();
             using var suppressExecutionContext = new ExecutionContextSuppressor();
             this.runTask = Task.Run(RunAsync);
         }
 
-        private async Task DoInitialReadAndUpdateReminders()
+        private async Task QueueRefreshTick()
+        {
+            // Publish in queue order, before a later range notification can claim the next generation.
+            var tick = new Task<(Task Reads, Task Reconciliation)>(BeginRefreshTick);
+            TrackReconciliation(() =>
+            {
+                Scheduler.QueueTask(tick);
+                return WaitForReconciliation();
+            }).Ignore();
+
+            var (reads, _) = await tick;
+            await reads;
+
+            async Task WaitForReconciliation()
+            {
+                var (_, reconciliation) = await tick;
+                await reconciliation;
+            }
+        }
+
+        private (Task Reads, Task Reconciliation) BeginRefreshTick()
         {
             CheckRuntimeContext();
-
-            try
+            if (StoppedCancellationTokenSource.IsCancellationRequested)
             {
-                if (StoppedCancellationTokenSource.IsCancellationRequested) return;
+                listRefreshTimer.Dispose();
+                return (Task.CompletedTask, Task.CompletedTask);
+            }
 
+            var initial = Status == GrainServiceStatus.Booting;
+            if (initial)
+            {
                 initialReadCallCount++;
                 // Only the startup timer releases failed initial coverage, not membership notifications.
                 retryRanges.Clear();
-                TrackReconciliation(ReadAndUpdateReminders).Ignore();
-                await rangeReadTask;
+            }
+
+            var reconciliation = ReadAndUpdateReminders();
+            return (initial ? ObserveInitialRead(rangeReadTask) : rangeReadTask, reconciliation);
+        }
+
+        private async Task ObserveInitialRead(Task reads)
+        {
+            try
+            {
+                await reads;
             }
             catch (Exception ex)
             {
