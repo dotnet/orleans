@@ -558,6 +558,7 @@ internal sealed partial class ActivationData :
 
     public void DelayDeactivation(TimeSpan timespan)
     {
+        var collector = _shared.InternalRuntime.ActivationCollector;
         var rescheduleCollection = false;
         DateTime? shortenedKeepAliveUntil = null;
         lock (_lock)
@@ -572,12 +573,12 @@ internal sealed partial class ActivationData :
                 // Cancel the previous DelayDeactivation and revert to normal collection behavior.
                 // If there was an active keep-alive, reschedule collection so the grain can be collected
                 // after CollectionAgeLimit rather than waiting for the previously scheduled far-future time.
-                rescheduleCollection = KeepAliveUntil > GrainRuntime.TimeProvider.GetUtcNow().UtcDateTime;
+                rescheduleCollection = KeepAliveUntil > collector.UtcNow;
                 KeepAliveUntil = DateTime.MinValue;
             }
             else
             {
-                var keepAliveUntil = GrainRuntime.TimeProvider.GetUtcNow().UtcDateTime + timespan;
+                var keepAliveUntil = collector.UtcNow + timespan;
                 if (keepAliveUntil < KeepAliveUntil)
                 {
                     shortenedKeepAliveUntil = keepAliveUntil;
@@ -589,12 +590,12 @@ internal sealed partial class ActivationData :
 
         if (rescheduleCollection)
         {
-            _shared.InternalRuntime.ActivationCollector.TryRescheduleCollection(this);
+            collector.TryRescheduleCollection(this);
         }
         else if (shortenedKeepAliveUntil is { } deadline)
         {
             // A collection pass may already have scheduled this activation at the previous deadline.
-            _shared.InternalRuntime.ActivationCollector.AdvanceCollection(this, deadline);
+            collector.AdvanceCollection(this, deadline);
         }
     }
 

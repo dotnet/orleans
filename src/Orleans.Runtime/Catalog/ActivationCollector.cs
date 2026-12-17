@@ -154,6 +154,9 @@ namespace Orleans.Runtime
             return TryRescheduleCollection(registration, item.CollectionAgeLimit);
         }
 
+        // Keep-alive deadlines and collection tickets share the activation management clock.
+        internal DateTime UtcNow => _timeProvider.GetUtcNow().UtcDateTime;
+
         internal void AdvanceCollection(ICollectibleGrainContext item, DateTime keepAliveUntil)
         {
             if (item.IsExemptFromCollection || GetCollectionRegistration(item) is not { } registration)
@@ -161,7 +164,7 @@ namespace Orleans.Runtime
                 return;
             }
 
-            var now = _timeProvider.GetUtcNow().UtcDateTime;
+            var now = UtcNow;
             var timeout = TimeSpan.FromTicks(Math.Max((keepAliveUntil - now).Ticks, item.CollectionAgeLimit.Ticks));
             TryScheduleCollection(registration, timeout, now, throwIfExpired: false, advanceOnly: true);
         }

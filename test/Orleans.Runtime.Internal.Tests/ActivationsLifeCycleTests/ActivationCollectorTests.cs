@@ -5,6 +5,7 @@ using Microsoft.Extensions.Time.Testing;
 using Orleans.Configuration;
 using Orleans.Runtime;
 using Orleans.Runtime.Diagnostics;
+using Orleans.Runtime.Scheduler;
 using Orleans.Serialization.TypeSystem;
 using Orleans.TestingHost;
 using Tester;
@@ -766,21 +767,26 @@ namespace UnitTests.ActivationsLifeCycleTests
         [InlineData(-1, 2, 60, 4)]
         [InlineData(12, 2, 180, 5)]
         [InlineData(5, 4, 30, 5)]
-        public async Task ShorteningKeepAliveAdvancesCollectionTicket(int initialHours, int shortenAtHours, int delayMinutes, int expectedTicketHours)
+        [InlineData(-1, 2, 180, 5, -24)]
+        [InlineData(-1, 2, 180, 5, 24)]
+        [InlineData(12, 2, 0, 4, 24)]
+        public async Task ShorteningKeepAliveAdvancesCollectionTicket(int initialHours, int shortenAtHours, int delayMinutes, int expectedTicketHours, int grainClockOffsetHours = 0)
         {
             var cancellationToken = TestContext.Current.CancellationToken;
             var clock = new FakeTimeProvider();
+            var grainClock = grainClockOffsetHours == 0 ? clock : new FakeTimeProvider(clock.GetUtcNow().AddHours(grainClockOffsetHours));
             var start = clock.GetUtcNow().UtcDateTime;
             var collectionAge = TimeSpan.FromHours(2);
+            var quantum = TimeSpan.FromMinutes(1);
             var builder = new InProcessTestClusterBuilder(1);
             builder.ConfigureSilo((_, silo) =>
             {
-                silo.Services.AddKeyedSingleton<TimeProvider>(TimeProviderNames.Grains, clock);
+                silo.Services.AddKeyedSingleton<TimeProvider>(TimeProviderNames.Grains, grainClock);
                 silo.Services.AddKeyedSingleton<TimeProvider>(TimeProviderNames.ActivationManagement, clock);
                 silo.Services.Configure<GrainCollectionOptions>(options =>
                 {
                     options.CollectionAge = collectionAge;
-                    options.CollectionQuantum = TimeSpan.FromMinutes(1);
+                    options.CollectionQuantum = quantum;
                 });
             });
 
@@ -798,8 +804,22 @@ namespace UnitTests.ActivationsLifeCycleTests
 
             clock.Advance(TimeSpan.FromHours(shortenAtHours) - collectionAge);
             await grain.SetKeepAlive(TimeSpan.FromMinutes(delayMinutes));
+            // Let the request finish its turn before checking idle collection.
+            await activation.RunOrQueueTask(() => Task.CompletedTask);
 
             Assert.Equal(start.AddHours(expectedTicketHours), collector.GetCollectionTicketForTesting(activation));
+
+            // A zero-age scan honors keep-alive while removing the real-time idle duration from the test.
+            if (delayMinutes > 0)
+            {
+                clock.Advance(TimeSpan.FromMinutes(delayMinutes) - quantum);
+                await collector.CollectActivations(TimeSpan.Zero, cancellationToken);
+                Assert.Equal(ActivationState.Valid, activation.State);
+                clock.Advance(quantum);
+            }
+
+            await collector.CollectActivations(TimeSpan.Zero, cancellationToken);
+            Assert.True(activation.Deactivated.IsCompletedSuccessfully);
         }
 
         [TestSuite("SlowBVT")]
