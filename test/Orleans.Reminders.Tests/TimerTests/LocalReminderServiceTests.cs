@@ -2372,31 +2372,12 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
         var clock = new RefreshClock();
         var grain = GrainId.Create("test", "paused");
         var healthy = GrainId.Create("test", "healthy");
-        var builder = new InProcessTestClusterBuilder(1);
+        var builder = CreateDeliveryRestartBuilder(table, clock);
         using var observer = ReminderDiagnosticObserver.Create(builder);
-        builder.ConfigureSilo((_, silo) =>
-        {
-            silo.AddReminders();
-            silo.Services.AddKeyedSingleton<TimeProvider>(ReminderTimeProviderNames.Reminders, clock);
-            silo.Services.AddSingleton<IReminderTable>(table);
-            silo.AddOutgoingGrainCallFilter(context =>
-            {
-                if (context.InterfaceMethod.DeclaringType != typeof(IRemindable))
-                {
-                    return context.Invoke();
-                }
-
-                context.Response = Response.Completed;
-                return Task.CompletedTask;
-            });
-        });
         await using var cluster = builder.Build();
         await cluster.DeployAsync(cancellation.Token);
         var service = Assert.Single(cluster.Silos).ServiceProvider.GetRequiredService<LocalReminderService>();
-        await clock.FirstTimer.Task.WaitAsync(cancellation.Token);
-        clock.Advance(TimeSpan.FromSeconds(31));
-        await clock.WaitForPeriodicTimerAsync(cancellation.Token);
-        await QueueAsync(service.Stop);
+        await PauseDeliveryAsync(service, clock, cancellation.Token);
         var now = clock.GetUtcNow().UtcDateTime;
         table.Rows = [Entry(grain, "old", now.AddSeconds(1))];
         await service.TestOnlyRefresh().WaitAsync(cancellation.Token);
@@ -2414,7 +2395,7 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
         var updated = Entry(grain, "updated", now.AddSeconds(30));
         var independent = Entry(healthy, "healthy", now.AddSeconds(2));
         table.Rows = [updated, independent];
-        await QueueAsync(service.Start);
+        await QueueAsync(service, service.Start, cancellation.Token);
         var tick = observer.WaitForReminderTickAsync(grain, cancellation.Token, "paused");
         await observer.WaitForLocalReminderScheduleAsync(healthy, "paused", cancellation.Token);
         var healthyTick = observer.WaitForReminderTickAsync(healthy, cancellation.Token, "paused");
@@ -2438,13 +2419,91 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
             Period = TimeSpan.FromMinutes(1),
             ETag = tag,
         };
+    }
 
-        Task QueueAsync(Func<Task> action)
+    private static InProcessTestClusterBuilder CreateDeliveryRestartBuilder(NullReturningReminderTable table, RefreshClock clock)
+    {
+        var builder = new InProcessTestClusterBuilder(1);
+        builder.ConfigureSilo((_, silo) =>
         {
-            var task = new Task<Task>(action);
-            service.Scheduler.QueueTask(task);
-            return task.Unwrap().WaitAsync(cancellation.Token);
-        }
+            silo.AddReminders();
+            silo.Services.AddKeyedSingleton<TimeProvider>(ReminderTimeProviderNames.Reminders, clock);
+            silo.Services.AddSingleton<IReminderTable>(table);
+            silo.AddOutgoingGrainCallFilter(context =>
+            {
+                if (context.InterfaceMethod.DeclaringType != typeof(IRemindable))
+                {
+                    return context.Invoke();
+                }
+
+                context.Response = Response.Completed;
+                return Task.CompletedTask;
+            });
+        });
+        return builder;
+    }
+
+    private static async Task PauseDeliveryAsync(LocalReminderService service, RefreshClock clock, CancellationToken cancellationToken)
+    {
+        await clock.FirstTimer.Task.WaitAsync(cancellationToken);
+        clock.Advance(TimeSpan.FromSeconds(31));
+        await clock.WaitForPeriodicTimerAsync(cancellationToken);
+        await QueueAsync(service, service.Stop, cancellationToken);
+    }
+
+    private static Task QueueAsync(LocalReminderService service, Func<Task> action, CancellationToken cancellationToken)
+    {
+        var task = new Task<Task>(action);
+        service.Scheduler.QueueTask(task);
+        return task.Unwrap().WaitAsync(cancellationToken);
+    }
+
+    [TestSuite("BVT")]
+    [TestProvider("None")]
+    [Fact, TestCategory("BVT")]
+    public async Task DeliveryRestart_DiscardsPausedSnapshotWithUnchangedOwnership()
+    {
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        cancellation.CancelAfter(TestConstants.InitTimeout);
+        var table = new NullReturningReminderTable();
+        var clock = new RefreshClock();
+        var grain = GrainId.Create("test", "restart");
+        var builder = CreateDeliveryRestartBuilder(table, clock);
+        using var observer = ReminderDiagnosticObserver.Create(builder);
+        await using var cluster = builder.Build();
+        await cluster.DeployAsync(cancellation.Token);
+        var service = Assert.Single(cluster.Silos).ServiceProvider.GetRequiredService<LocalReminderService>();
+        await PauseDeliveryAsync(service, clock, cancellation.Token);
+        var now = clock.GetUtcNow().UtcDateTime;
+        using var paused = table.BlockNextRangeRead(cancellation.Token);
+        var refresh = service.TestOnlyRefresh();
+        await paused.WaitUntilBlockedAsync(cancellation.Token);
+        using var fresh = table.BlockNextRangeRead(cancellation.Token);
+        await QueueAsync(service, service.Start, cancellation.Token);
+        paused.Release(new ReminderTableData([Entry("updated", 1), Entry("deleted", 1)]));
+        await fresh.WaitUntilBlockedAsync(cancellation.Token);
+        clock.Advance(TimeSpan.FromSeconds(2));
+        await DrainSchedulerAsync(service);
+        Assert.Equal((0, 0), (observer.GetLocalStartCount(grain, "updated"), observer.GetLocalStartCount(grain, "deleted")));
+
+        var updated = Entry("updated", 10);
+        fresh.Release(new ReminderTableData(updated));
+        await refresh.WaitAsync(cancellation.Token);
+        await observer.WaitForLocalReminderScheduleAsync(grain, "updated", cancellation.Token);
+        var tick = observer.WaitForReminderTickAsync(grain, cancellation.Token, "updated");
+        clock.Advance(TimeSpan.FromSeconds(8));
+        Assert.Equal(updated.StartAt, (await tick).Status.CurrentTickTime);
+        Assert.Equal(1, observer.GetTickCount(grain, "updated"));
+        Assert.Equal(0, observer.GetLocalStartCount(grain, "deleted"));
+
+        ReminderEntry Entry(string name, int seconds) => new()
+        {
+            GrainId = grain,
+            ReminderName = name,
+            StartAt = now.AddSeconds(seconds),
+            Period = TimeSpan.FromMinutes(1),
+            ETag = $"{name}-{seconds}",
+        };
     }
 
     [TestSuite("BVT")]
