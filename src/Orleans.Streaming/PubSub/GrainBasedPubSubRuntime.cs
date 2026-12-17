@@ -7,7 +7,12 @@ using Orleans.Streams.Core;
 
 namespace Orleans.Streams
 {
-    internal class GrainBasedPubSubRuntime : IStreamPubSub
+    internal interface IExplicitSubscriptionRecovery
+    {
+        Task ResumeConsumer(GuidId subscriptionId, QualifiedStreamId streamId, GrainId streamConsumer, bool hasResumeToken);
+    }
+
+    internal class GrainBasedPubSubRuntime : IStreamPubSub, IExplicitSubscriptionRecovery
     {
         private readonly IGrainFactory grainFactory;
         private readonly IClusterMembershipService? clusterMembershipService;
@@ -104,6 +109,10 @@ namespace Orleans.Streams
         {
             return grainFactory.GetGrain<IPubSubRendezvousGrain>(streamId.ToString());
         }
+
+        public Task ResumeConsumer(GuidId subscriptionId, QualifiedStreamId streamId, GrainId streamConsumer, bool hasResumeToken)
+            => GetRendezvousGrain(streamId).AsReference<IPubSubSubscriptionRecovery>()
+                .ResumeConsumer(subscriptionId, streamConsumer, hasResumeToken);
 
         public GuidId CreateSubscriptionId(QualifiedStreamId streamId, GrainId streamConsumer)
         {

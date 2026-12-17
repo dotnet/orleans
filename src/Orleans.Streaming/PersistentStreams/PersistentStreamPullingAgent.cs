@@ -322,6 +322,51 @@ namespace Orleans.Streams
             pubSubCache.Clear();
         }
 
+        public Task ResumeSubscriber(
+            GuidId subscriptionId,
+            QualifiedStreamId streamId,
+            GrainId streamConsumer,
+            string? filterData,
+            bool hasResumeToken,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!pubSubCache.TryGetValue(streamId, out var stream))
+            {
+                // The next event registers this stream with the rendezvous.
+                return Task.CompletedTask;
+            }
+
+            if (!stream.StreamRegistered)
+            {
+                // The rendezvous can notify us before its RegisterProducer reply arrives. Attach
+                // these consumers as part of that reply so the registration pin covers them too.
+                stream.QueueRecovery(new(subscriptionId, streamId, streamConsumer) { FilterData = filterData });
+                return Task.CompletedTask;
+            }
+
+            if (stream.TryGetConsumer(subscriptionId, out var consumer))
+            {
+                if (consumer.HandshakeState is StreamHandshakeState.Pending or StreamHandshakeState.RefreshRequested)
+                {
+                    // The current handshake owns the registration pin until it attaches a cursor.
+                    if (hasResumeToken)
+                    {
+                        consumer.HandshakeState = StreamHandshakeState.RefreshRequested;
+                    }
+
+                    return Task.CompletedTask;
+                }
+
+                if (consumer.IsRegistered && !consumer.HasUnresolvedHandshake && !hasResumeToken)
+                {
+                    return Task.CompletedTask;
+                }
+            }
+
+            return AddSubscriber(subscriptionId, streamId, streamConsumer, filterData, cancellationToken);
+        }
+
         public Task AddSubscriber(
             GuidId subscriptionId,
             QualifiedStreamId streamId,
@@ -367,11 +412,16 @@ namespace Orleans.Streams
 
             data.PendingHandshakes++;
             var handshakeRequestId = ++data.HandshakeRequestId;
-            data.HasUnresolvedHandshake = true;
             var handshakeSucceeded = false;
             try
             {
-                handshakeSucceeded = await DoHandshakeWithConsumer(data, cacheToken, handshakeRequestId);
+                do
+                {
+                    data.HandshakeState = StreamHandshakeState.Pending;
+                    handshakeSucceeded = await DoHandshakeWithConsumer(data, cacheToken, handshakeRequestId);
+                }
+                while (handshakeRequestId == data.HandshakeRequestId && data.HandshakeState == StreamHandshakeState.RefreshRequested);
+
                 if (handshakeSucceeded && handshakeRequestId == data.HandshakeRequestId)
                 {
                     data.LastProcessedToken = GetInitialDeliveryProgress(data.LastToken, data.LastProcessedToken);
@@ -386,7 +436,7 @@ namespace Orleans.Streams
             {
                 if (handshakeRequestId == data.HandshakeRequestId)
                 {
-                    data.HasUnresolvedHandshake = !handshakeSucceeded;
+                    data.HandshakeState = handshakeSucceeded ? StreamHandshakeState.Resolved : StreamHandshakeState.Unresolved;
                 }
                 data.PendingHandshakes--;
             }
@@ -793,7 +843,6 @@ namespace Orleans.Streams
 
             if (!pubSubCache.TryGetValue(streamId, out var streamData)) return;
 
-            // remove consumer
             bool removed = streamData.RemoveConsumer(subscriptionId, logger);
             if (removed)
             {
@@ -802,7 +851,7 @@ namespace Orleans.Streams
                 LogDebugRemovedConsumer(subscriptionId, streamId);
             }
 
-            if (streamData.Count == 0)
+            if (streamData.Count == 0 && streamData.StreamRegistered)
                 pubSubCache.Remove(streamId);
         }
 
@@ -1132,7 +1181,7 @@ namespace Orleans.Streams
 
                     // Producer registration succeeded; the stream entry is now established.
                     // Subscriber-handshake failures must not tear down the entry from here on.
-                    streamData.StreamRegistered = true;
+                    subscribers = streamData.CompleteRegistration(subscribers);
                     StreamingEvents.EmitPullingAgentStreamRegistered(streamProviderName, Silo, QueueId, streamId.StreamId, GrainId, subscribers.Count);
 
                     LogDebugGotBackSubscribers(subscribers.Count, streamId);

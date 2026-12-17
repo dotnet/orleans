@@ -8,12 +8,12 @@ using Orleans.Streams.Core;
 
 namespace Orleans.Streams
 {
-    internal class StreamPubSubImpl : IStreamPubSub
+    internal class StreamPubSubImpl : IStreamPubSub, IExplicitSubscriptionRecovery
     {
-        private readonly IStreamPubSub explicitPubSub;
+        private readonly GrainBasedPubSubRuntime explicitPubSub;
         private readonly ImplicitStreamPubSub implicitPubSub;
 
-        public StreamPubSubImpl(IStreamPubSub explicitPubSub, ImplicitStreamPubSub implicitPubSub)
+        public StreamPubSubImpl(GrainBasedPubSubRuntime explicitPubSub, ImplicitStreamPubSub implicitPubSub)
         {
             if (explicitPubSub == null)
             {
@@ -60,6 +60,9 @@ namespace Orleans.Streams
 
         public Task UnregisterConsumer(GuidId subscriptionId, QualifiedStreamId streamId)
             => UnregisterConsumer(subscriptionId, streamId, CancellationToken.None);
+
+        public Task ResumeConsumer(GuidId subscriptionId, QualifiedStreamId streamId, GrainId streamConsumer, bool hasResumeToken)
+            => explicitPubSub.ResumeConsumer(subscriptionId, streamId, streamConsumer, hasResumeToken);
 
         public Task UnregisterConsumer(GuidId subscriptionId, QualifiedStreamId streamId, CancellationToken cancellationToken)
         {

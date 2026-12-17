@@ -17,16 +17,44 @@ namespace Orleans.Streams
         private DateTime lastActivityTime;
 
         [Id(2)]
-        public bool StreamRegistered { get; set; }
+        public bool StreamRegistered { get; private set; }
 
         // Not serialized - runtime-only in-flight registration tracking.
         [NonSerialized]
         public Task? RegistrationTask;
 
+        [NonSerialized]
+        private Dictionary<GuidId, PubSubSubscriptionState?>? _pendingSubscriptions;
+
         public StreamConsumerCollection(DateTime now)
         {
             queueData = new Dictionary<GuidId, StreamConsumerData>();
             lastActivityTime = now;
+        }
+
+        public void QueueRecovery(PubSubSubscriptionState subscription)
+        {
+            System.Diagnostics.Debug.Assert(!StreamRegistered);
+            _pendingSubscriptions ??= [];
+            _pendingSubscriptions[subscription.SubscriptionId] = subscription;
+        }
+
+        public ISet<PubSubSubscriptionState> CompleteRegistration(ISet<PubSubSubscriptionState> snapshot)
+        {
+            StreamRegistered = true;
+            if (_pendingSubscriptions is not { } pending)
+            {
+                return snapshot;
+            }
+
+            // Notifications which overtook the reply are newer than the snapshot, including removals.
+            foreach (var subscription in snapshot)
+            {
+                pending.TryAdd(subscription.SubscriptionId, subscription);
+            }
+
+            _pendingSubscriptions = null;
+            return pending.Values.OfType<PubSubSubscriptionState>().ToHashSet();
         }
 
         public StreamConsumerData AddConsumer(GuidId subscriptionId, QualifiedStreamId streamId, IStreamConsumerExtension streamConsumer, string? filterData, DateTime now)
@@ -39,6 +67,12 @@ namespace Orleans.Streams
 
         public bool RemoveConsumer(GuidId subscriptionId, ILogger logger)
         {
+            if (!StreamRegistered)
+            {
+                _pendingSubscriptions ??= [];
+                _pendingSubscriptions[subscriptionId] = null;
+            }
+
             if (!queueData.Remove(subscriptionId, out var consumer)) return false;
 
             consumer.HandshakeRequestId++;

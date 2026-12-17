@@ -9,7 +9,7 @@ namespace Orleans.Providers
 {
     internal class ClientStreamingProviderRuntime : IStreamProviderRuntime, ILifecycleParticipant<IClusterClientLifecycle>
     {
-        private readonly IStreamPubSub grainBasedPubSub;
+        private readonly GrainBasedPubSubRuntime grainBasedPubSub;
         private readonly IStreamPubSub implicitPubSub;
         private readonly IStreamPubSub combinedGrainBasedAndImplicitPubSub;
         private StreamDirectory? streamDirectory;

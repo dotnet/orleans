@@ -3209,7 +3209,7 @@ namespace UnitTests.StreamingTests
             var streams = await scenario.Accessor.GetPubSubCache();
             var idleStream = streams[scenario.Idle.StreamId];
             var busyStream = streams[scenario.Busy.StreamId];
-            scenario.Idle.HasUnresolvedHandshake = true;
+            scenario.Idle.HandshakeState = StreamHandshakeState.Unresolved;
             var inactivityPeriod = new StreamPullingAgentOptions().StreamInactivityPeriod;
 
             timeProvider.Advance(inactivityPeriod + TimeSpan.FromTicks(1));
@@ -3221,7 +3221,7 @@ namespace UnitTests.StreamingTests
             Assert.Same(scenario.Idle, Assert.Single(idleStream.AllConsumers()));
             Assert.NotNull(scenario.Idle.Cursor);
 
-            scenario.Idle.HasUnresolvedHandshake = false;
+            scenario.Idle.HandshakeState = StreamHandshakeState.Resolved;
             timeProvider.Advance(inactivityPeriod + TimeSpan.FromTicks(1));
             busyStream.RefreshActivity(timeProvider.GetUtcNow().UtcDateTime);
             await scenario.Read((scenario.Busy, 202));
@@ -3521,6 +3521,127 @@ namespace UnitTests.StreamingTests
             finally
             {
                 release.TrySetResult(null);
+                await accessor.Shutdown().WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            }
+        }
+
+        [TestSuite("BVT")]
+        [TestProvider("None")]
+        [TestArea("Streaming")]
+        [Fact]
+        public async Task ResumeSubscriber_DoesNotCoalesceWithSupersededHandshake()
+        {
+            var streamId = new QualifiedStreamId("provider", StreamId.Create("namespace", Guid.NewGuid()));
+            var token = new EventSequenceTokenV2(1);
+            var cache = new ShutdownQueueCache();
+            cache.AddToCache([new TestBatchContainer(streamId.StreamId, token)]);
+            var (accessor, _, stream) = await CreateInitializedAgentWithStream(streamId, token, cache, new StreamPullingAgentOptions());
+            var agent = (PersistentStreamPullingAgent)accessor;
+            var obsolete = new TaskCompletionSource<StreamHandshakeToken?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var consumer = new RecordingConsumer { OnHandshake = () => obsolete.Task };
+            var data = stream.AddConsumer(
+                GuidId.GetGuidId(SubscriptionMarker.MarkAsExplicitSubscriptionId(Guid.NewGuid())),
+                streamId, consumer, null, DateTime.UtcNow);
+            var first = accessor.AddSubscriber(data);
+            try
+            {
+                await accessor.GetPubSubCache();
+                Assert.Equal(1, data.PendingHandshakes);
+                consumer.OnHandshake = () => Task.FromResult(StreamHandshakeToken.CreateDeliveyToken(token));
+                await accessor.AddSubscriber(data);
+                Assert.Equal(1, data.PendingHandshakes);
+                consumer.OnHandshake = () => Task.FromResult(StreamHandshakeToken.CreateStartToken(token));
+                await agent.RunOrQueueTask(() => agent.ResumeSubscriber(
+                    data.SubscriptionId, streamId, default, null, hasResumeToken: true, TestContext.Current.CancellationToken));
+                await consumer.Delivered.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+                Assert.Equal(token, Assert.Single(consumer.DeliveredTokens));
+            }
+            finally
+            {
+                obsolete.TrySetResult(null);
+                consumer.ReleaseDelivery();
+                await first.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+                await accessor.Shutdown().WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            }
+        }
+
+        [TestSuite("BVT")]
+        [TestProvider("None")]
+        [TestArea("Streaming")]
+        [Fact]
+        public void RecoveryFilterOvertakingProducerRegistrationWinsOverSnapshot()
+        {
+            var stream = new StreamConsumerCollection(DateTime.UtcNow);
+            var id = new QualifiedStreamId("provider", StreamId.Create("recovery", Guid.NewGuid()));
+            var subscription = GuidId.GetGuidId(Guid.NewGuid());
+            var consumer = GrainId.Create("consumer", "recovery");
+            var snapshot = new HashSet<PubSubSubscriptionState> { new(subscription, id, consumer) { FilterData = "old" } };
+
+            stream.QueueRecovery(new(subscription, id, consumer) { FilterData = "new" });
+
+            Assert.Equal("new", Assert.Single(stream.CompleteRegistration(snapshot)).FilterData);
+        }
+
+        [TestSuite("BVT")]
+        [TestProvider("None")]
+        [TestArea("Streaming")]
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ResumeSubscriber_CoalescesPendingAndAttachedNotificationsAndRetriesUnresolvedHandshakes(bool resumeFromToken)
+        {
+            var streamId = new QualifiedStreamId("provider", StreamId.Create("namespace", Guid.NewGuid()));
+            var token = new EventSequenceTokenV2(1);
+            var cache = new ShutdownQueueCache();
+            cache.AddToCache([new TestBatchContainer(streamId.StreamId, token)]);
+            var (accessor, _, stream) = await CreateInitializedAgentWithStream(streamId, token, cache, new StreamPullingAgentOptions());
+            var agent = (PersistentStreamPullingAgent)accessor;
+            var release = new TaskCompletionSource<StreamHandshakeToken?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var handshakes = 0;
+            var consumer = new RecordingConsumer
+            {
+                OnHandshake = () =>
+                {
+                    handshakes++;
+                    return release.Task;
+                },
+            };
+            var data = stream.AddConsumer(
+                GuidId.GetGuidId(SubscriptionMarker.MarkAsExplicitSubscriptionId(Guid.NewGuid())),
+                streamId, consumer, null, DateTime.UtcNow);
+            Task Notify(bool hasResumeToken = false) => agent.RunOrQueueTask(() => agent.ResumeSubscriber(
+                data.SubscriptionId, streamId, default, null, hasResumeToken, TestContext.Current.CancellationToken));
+
+            try
+            {
+                var attachment = accessor.AddSubscriber(data);
+                await Notify(resumeFromToken);
+                Assert.Equal(1, handshakes);
+                release.SetResult(StreamHandshakeToken.CreateDeliveyToken(token));
+                await attachment.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+                var expectedHandshakes = resumeFromToken ? 2 : 1;
+                Assert.Equal(expectedHandshakes, handshakes);
+                var cursor = data.Cursor;
+                var lastToken = data.LastToken;
+                Assert.NotNull(cursor);
+                Assert.NotNull(lastToken);
+                Assert.Same(token, data.LastProcessedToken);
+
+                await Notify();
+                Assert.Equal(expectedHandshakes, handshakes);
+                Assert.Same(cursor, data.Cursor);
+                Assert.Same(lastToken, data.LastToken);
+                Assert.Same(token, data.LastProcessedToken);
+
+                data.HandshakeState = StreamHandshakeState.Unresolved;
+                await Notify();
+                Assert.Equal(expectedHandshakes + 1, handshakes);
+                Assert.False(data.HasUnresolvedHandshake);
+            }
+            finally
+            {
+                release.TrySetResult(null);
+                consumer.ReleaseDelivery();
                 await accessor.Shutdown().WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
             }
         }

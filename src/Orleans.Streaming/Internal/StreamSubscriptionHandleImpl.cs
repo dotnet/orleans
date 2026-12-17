@@ -27,6 +27,8 @@ namespace Orleans.Streams
 
         [NonSerialized]
         private IAsyncObserver<T>? observer;
+        [field: NonSerialized]
+        internal bool IsDeliveryHandle { get; init; }
         [NonSerialized]
         private IAsyncBatchObserver<T>? batchObserver;
         [NonSerialized]

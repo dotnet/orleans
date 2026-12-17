@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -79,7 +78,7 @@ namespace Orleans.Streams
     }
 
     [GrainType("pubsubrendezvous")]
-    internal sealed partial class PubSubRendezvousGrain : Grain, IPubSubRendezvousGrain, IGrainMigrationParticipant
+    internal sealed partial class PubSubRendezvousGrain : Grain, IPubSubRendezvousGrain, IPubSubSubscriptionRecovery, IGrainMigrationParticipant
     {
         private readonly ILogger _logger;
         private const bool DEBUG_PUB_SUB = false;
@@ -485,7 +484,7 @@ namespace Orleans.Streams
                     State.Consumers.Add(pubSubState);
                 }
 
-                if (!string.IsNullOrWhiteSpace(filterData))
+                if (filterData is not null)
                     pubSubState.AddFilter(filterData);
 
                 LogPubSubCounts("RegisterConsumer {0}", streamConsumer);
@@ -506,56 +505,73 @@ namespace Orleans.Streams
                 throw;
             }
 
-            int numProducers = State.Producers.Count;
-            if (numProducers <= 0)
+            await NotifyProducersOfSubscription(pubSubState, recovering: false, hasResumeToken: false, CancellationToken.None);
+        }
+
+        public Task ResumeConsumer(GuidId subscriptionId, GrainId streamConsumer, bool hasResumeToken, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var subscription = State.Consumers.FirstOrDefault(s => s.Equals(subscriptionId));
+            if (subscription is null || subscription.Consumer != streamConsumer)
+            {
+                throw new InvalidOperationException($"Subscription {subscriptionId} is not registered for consumer {streamConsumer}.");
+            }
+
+            if (subscription.IsFaulted)
+            {
+                throw new FaultedSubscriptionException(subscriptionId, subscription.Stream);
+            }
+
+            // Only the producer knows whether its asynchronous handshake completed.
+            return NotifyProducersOfSubscription(subscription, recovering: true, hasResumeToken, cancellationToken);
+        }
+
+        private async Task NotifyProducersOfSubscription(
+            PubSubSubscriptionState subscription, bool recovering, bool hasResumeToken, CancellationToken cancellationToken)
+        {
+            var numProducers = State.Producers.Count;
+            if (numProducers == 0)
+            {
                 return;
+            }
 
-            LogDebugNotifyProducersOfNewConsumer(numProducers, streamConsumer, new(State.Producers));
+            LogDebugNotifyProducersOfNewConsumer(numProducers, subscription.Consumer, new(State.Producers));
 
-            // Notify producers about a new streamConsumer.
-            var tasks = new List<Task>();
+            var tasks = new List<Task>(numProducers);
             var producers = State.Producers.ToList();
-            int initialProducerCount = producers.Count;
+            foreach (var producer in producers)
+            {
+                tasks.Add(ExecuteProducerTask(producer, p => recovering
+                    ? p.ResumeSubscriber(subscription.SubscriptionId, subscription.Stream, subscription.Consumer, subscription.FilterData, hasResumeToken, cancellationToken)
+                    : p.AddSubscriber(subscription.SubscriptionId, subscription.Stream, subscription.Consumer, subscription.FilterData, cancellationToken)));
+            }
+
             try
             {
-                foreach (PubSubPublisherState producerState in producers)
-                {
-                    tasks.Add(ExecuteProducerTask(producerState, p => p.AddSubscriber(subscriptionId, streamId, streamConsumer, filterData, CancellationToken.None)));
-                }
-
-                Exception? exception = null;
-                try
-                {
-                    await Task.WhenAll(tasks);
-                }
-                catch (Exception exc)
-                {
-                    exception = exc;
-                }
-
-                // if the number of producers has been changed, resave state.
-                if (State.Producers.Count != initialProducerCount)
-                {
-                    await ((IStorage)_storage).WriteStateAsync(CancellationToken.None);
-                    RecordRemovedProducers(producers);
-                }
-
-                if (exception is not null)
-                {
-                    ExceptionDispatchInfo.Capture(exception).Throw();
-                }
+                await Task.WhenAll(tasks);
             }
             catch (Exception exc)
             {
-                LogErrorRegisterConsumerFailed(
-                    streamId,
-                    subscriptionId,
-                    streamConsumer,
-                    exc);
-
-                // Corrupted state, deactivate grain.
-                DeactivateOnIdle();
+                LogErrorNotifyProducersFailed(subscription.Stream, subscription.SubscriptionId, subscription.Consumer, exc);
                 throw;
+            }
+            finally
+            {
+                // Persist defunct producer removal even when a different producer failed.
+                if (State.Producers.Count != numProducers)
+                {
+                    try
+                    {
+                        await ((IStorage)_storage).WriteStateAsync(CancellationToken.None);
+                    }
+                    catch
+                    {
+                        DeactivateOnIdle();
+                        throw;
+                    }
+
+                    RecordRemovedProducers(producers);
+                }
             }
         }
 
@@ -816,17 +832,20 @@ namespace Orleans.Streams
             {
                 RemoveProducer(producer);
             }
-            catch (OrleansMessageRejectionException)
+            catch (OrleansMessageRejectionException) when (SystemTargetGrainId.TryParse(producer.Producer, out var target))
             {
-                // if producer is a system target on and unavailable silo, remove it.
-                if (producer.Producer.IsSystemTarget())
-                {
-                    RemoveProducer(producer);
-                }
-                else // otherwise, throw
+                var silo = target.GetSiloAddress();
+                var validation = await GetSiloStatuses(
+                    _clusterMembershipService.CurrentSnapshot,
+                    new Dictionary<SiloAddress, MembershipVersion> { [silo] = producer.MembershipVersion },
+                    _unknownSiloStatusCache.ValidateSiloStatuses,
+                    CancellationToken.None);
+                if (!validation.Statuses[silo].IsTerminating())
                 {
                     throw;
                 }
+
+                RemoveProducer(producer);
             }
         }
 
@@ -871,9 +890,9 @@ namespace Orleans.Streams
         [LoggerMessage(
             Level = LogLevel.Error,
             EventId = (int)ErrorCode.Stream_RegisterConsumerFailed,
-            Message = "Failed to update producers while registering a stream consumer. Stream: {StreamId}, SubscriptionId {SubscriptionId}, Consumer: {StreamConsumer}"
+            Message = "Failed to notify producers of a stream subscription. Stream: {StreamId}, SubscriptionId {SubscriptionId}, Consumer: {StreamConsumer}"
         )]
-        private partial void LogErrorRegisterConsumerFailed(QualifiedStreamId streamId, GuidId subscriptionId, GrainId streamConsumer, Exception exception);
+        private partial void LogErrorNotifyProducersFailed(QualifiedStreamId streamId, GuidId subscriptionId, GrainId streamConsumer, Exception exception);
 
         [LoggerMessage(
             Level = LogLevel.Warning,

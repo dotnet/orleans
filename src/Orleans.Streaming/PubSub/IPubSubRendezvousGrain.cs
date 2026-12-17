@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using Orleans.CodeGeneration;
 using Orleans.Runtime;
 using Orleans.Streams.Core;
 
@@ -41,5 +42,13 @@ namespace Orleans.Streams
 
         [Alias("2821FCF5")]
         Task FaultSubscription(GuidId subscriptionId, CancellationToken cancellationToken = default);
+    }
+
+    // Route recovery to silos which implement it, including after a rendezvous reactivation.
+    [Version(1)]
+    internal interface IPubSubSubscriptionRecovery : IGrainWithStringKey
+    {
+        [Alias("ResumeConsumer")]
+        Task ResumeConsumer(GuidId subscriptionId, GrainId streamConsumer, bool hasResumeToken, CancellationToken cancellationToken = default);
     }
 }

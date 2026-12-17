@@ -176,20 +176,38 @@ namespace Orleans.Streams
 
             LogDebugResumeRendezvous(pubSub, myGrainReference, token);
 
-            StreamSubscriptionHandle<T> newHandle = myExtension!.SetObserver(
-                oldHandleImpl.SubscriptionId,
-                stream,
-                observer,
-                batchObserver,
-                token,
-                startPosition: null,
-                oldHandleImpl.FilterData,
-                handshakeState: token is null ? oldHandleImpl.SharedHandshake : null);
+            // Detached handles, including handles from earlier versions, carry no proof of producer notification.
+            if (!oldHandleImpl.HasObserver && !oldHandleImpl.IsDeliveryHandle && !SubscriptionMarker.IsImplicitSubscription(oldHandleImpl.HandleId))
+            {
+                if (pubSub is not IExplicitSubscriptionRecovery explicitPubSub)
+                {
+                    throw new NotSupportedException($"Stream provider '{streamProviderName}' does not support explicit subscription recovery.");
+                }
 
-            // On failure caller should be able to retry using the original handle, so invalidate old handle only if everything succeeded.
-            oldHandleImpl.Invalidate();
+                using var recovery = await myExtension!.BeginRecovery(oldHandleImpl.SubscriptionId);
+                CheckHandleValidity(handle);
+                await explicitPubSub.ResumeConsumer(
+                    oldHandleImpl.SubscriptionId, stream.InternalStreamId, myGrainReference!.GetGrainId(), hasResumeToken: token is not null);
+                CheckHandleValidity(handle);
+                return InstallObserver();
+            }
 
-            return newHandle;
+            return InstallObserver();
+
+            StreamSubscriptionHandle<T> InstallObserver()
+            {
+                var newHandle = myExtension!.SetObserver(
+                    oldHandleImpl.SubscriptionId,
+                    stream,
+                    observer,
+                    batchObserver,
+                    token,
+                    startPosition: null,
+                    oldHandleImpl.FilterData,
+                    handshakeState: token is null ? oldHandleImpl.SharedHandshake : null);
+                oldHandleImpl.Invalidate();
+                return newHandle;
+            }
         }
 
         public async Task UnsubscribeAsync(StreamSubscriptionHandle<T> handle)
@@ -202,7 +220,9 @@ namespace Orleans.Streams
 
             LogDebugUnsubscribe(handle);
 
-            myExtension!.RemoveObserver(handleImpl.SubscriptionId);
+            using var removal = await myExtension!.BeginRecovery(handleImpl.SubscriptionId);
+            CheckHandleValidity(handle);
+            removal.RemoveObserver();
             // UnregisterConsumer from pubsub even if does not have this handle locally, to allow UnsubscribeAsync retries.
 
             LogDebugUnsubscribeRendezvous(pubSub, myGrainReference!);

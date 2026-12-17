@@ -4,6 +4,14 @@ using Orleans.Runtime;
 
 namespace Orleans.Streams
 {
+    internal enum StreamHandshakeState : byte
+    {
+        Resolved,
+        Pending,
+        RefreshRequested,
+        Unresolved
+    }
+
     [Serializable]
     internal enum StreamConsumerDataState
     {
@@ -51,7 +59,8 @@ namespace Orleans.Streams
         [NonSerialized]
         public long HandshakeGeneration;
         [NonSerialized]
-        public bool HasUnresolvedHandshake;
+        public StreamHandshakeState HandshakeState;
+        public bool HasUnresolvedHandshake => HandshakeState != StreamHandshakeState.Resolved;
         [NonSerialized]
         public long HandshakeRequestId;
 

@@ -16,7 +16,7 @@ namespace Orleans.Runtime.Providers
     {
         private readonly IConsistentRingProvider consistentRingProvider;
         private readonly InsideRuntimeClient runtimeClient;
-        private readonly IStreamPubSub grainBasedPubSub;
+        private readonly GrainBasedPubSubRuntime grainBasedPubSub;
         private readonly IStreamPubSub implictPubSub;
         private readonly IStreamPubSub combinedGrainBasedAndImplicitPubSub;
         private readonly ILoggerFactory loggerFactory;

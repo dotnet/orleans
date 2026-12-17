@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using System.Diagnostics.Metrics;
 using System.Net;
+using System.Runtime.CompilerServices;
 using Microsoft.Extensions.Logging;
 using Orleans.Runtime;
 using Orleans.Runtime.MembershipService;
@@ -18,6 +19,7 @@ namespace UnitTests.StreamingTests
     [TestArea("Runtime")]
     public class PubSubRendezvousGrainTests : OrleansTestingBase, IClassFixture<PubSubRendezvousGrainTests.Fixture>
     {
+        private const string RejectProducerCalls = nameof(RejectProducerCalls);
         private readonly Fixture fixture;
 
         public class Fixture : BaseTestClusterFixture
@@ -33,6 +35,17 @@ namespace UnitTests.StreamingTests
                 {
                     hostBuilder
                         .AddFaultInjectionMemoryStorage("PubSubStore")
+                        .AddOutgoingGrainCallFilter(context =>
+                        {
+                            if (RequestContext.Get(RejectProducerCalls) is true
+                                && context.Request.GetMethodName() is nameof(IStreamProducerExtension.AddSubscriber)
+                                    or nameof(IStreamProducerExtension.ResumeSubscriber) or nameof(IStreamProducerExtension.RemoveSubscriber))
+                            {
+                                throw (OrleansMessageRejectionException)RuntimeHelpers.GetUninitializedObject(typeof(OrleansMessageRejectionException));
+                            }
+
+                            return context.Invoke();
+                        })
                         .Services.AddSiloStreaming();
                 }
             }
@@ -108,6 +121,75 @@ namespace UnitTests.StreamingTests
             await pubSubGrain.UnregisterConsumer(subscriptionId2, streamId, TestContext.Current.CancellationToken);
             consumers = await pubSubGrain.ConsumerCount(streamId, TestContext.Current.CancellationToken);
             Assert.Equal(0, consumers);
+        }
+
+        [Fact]
+        public async Task ResumeConsumerRequiresActiveSubscriptionOwnedByCaller()
+        {
+            var cancellation = TestContext.Current.CancellationToken;
+            var stream = new QualifiedStreamId("ProviderName", StreamId.Create("recovery", Guid.NewGuid()));
+            var rendezvous = fixture.GrainFactory.GetGrain<IPubSubRendezvousGrain>(stream.ToString());
+            var recovery = rendezvous.AsReference<IPubSubSubscriptionRecovery>();
+            var id = GuidId.GetGuidId(Guid.NewGuid());
+            var owner = GrainId.Create("consumer", "owner");
+
+            await rendezvous.RegisterConsumer(id, stream, owner, null, cancellation);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => recovery.ResumeConsumer(
+                id, GrainId.Create("consumer", "other"), hasResumeToken: false, cancellation));
+            await rendezvous.FaultSubscription(id, cancellation);
+            await Assert.ThrowsAsync<FaultedSubscriptionException>(() => recovery.ResumeConsumer(id, owner, hasResumeToken: false, cancellation));
+        }
+
+        [Fact]
+        public async Task RejectedNotificationsRemoveOnlyDefunctProducersAcrossReactivation()
+        {
+            var cancellation = TestContext.Current.CancellationToken;
+            var cluster = fixture.HostedCluster;
+            var producerSilo = cluster.GetActiveSilos().First(silo => silo != cluster.Primary);
+            var producer = SystemTargetGrainId.Create(Constants.StreamPullingAgentType, producerSilo.SiloAddress, "recovery").GrainId;
+            var management = fixture.GrainFactory.GetGrain<IManagementGrain>(0);
+            var consumer = GrainId.Create("consumer", "recovery");
+            var subscription = GuidId.GetGuidId(Guid.NewGuid());
+            // Keep the rendezvous and its memory storage on the surviving silo.
+            RequestContext.Set(IPlacementDirector.PlacementHintKey, cluster.Primary!.SiloAddress);
+            try
+            {
+                var register = await Prepare("register", addConsumer: false);
+                var resume = await Prepare("resume", addConsumer: true);
+                var unregister = await Prepare("unregister", addConsumer: true);
+                Assert.NotNull(await cluster.RestartSiloAsync(producerSilo));
+                await cluster.WaitForLivenessToStabilizeAsync();
+                await management.DeactivateGrain(resume.Grain.GetGrainId(), cancellation);
+                Assert.Equal(1, await resume.Grain.ProducerCount(resume.Stream, cancellation));
+                RequestContext.Set(RejectProducerCalls, true);
+
+                await register.Grain.RegisterConsumer(subscription, register.Stream, consumer, null, cancellation);
+                await resume.Grain.AsReference<IPubSubSubscriptionRecovery>().ResumeConsumer(subscription, consumer, hasResumeToken: false, cancellation);
+                await unregister.Grain.UnregisterConsumer(subscription, unregister.Stream, cancellation);
+                foreach (var (stream, grain) in new[] { register, resume, unregister })
+                {
+                    await management.DeactivateGrain(grain.GetGrainId(), cancellation);
+                    Assert.Equal(0, await grain.ProducerCount(stream, cancellation));
+                }
+            }
+            finally
+            {
+                RequestContext.Remove(RejectProducerCalls);
+                RequestContext.Remove(IPlacementDirector.PlacementHintKey);
+            }
+
+            async Task<(QualifiedStreamId Stream, IPubSubRendezvousGrain Grain)> Prepare(string name, bool addConsumer)
+            {
+                var stream = new QualifiedStreamId("ProviderName", StreamId.Create(name, Guid.NewGuid()));
+                var grain = fixture.GrainFactory.GetGrain<IPubSubRendezvousGrain>(stream.ToString());
+                if (addConsumer)
+                {
+                    await grain.RegisterConsumer(subscription, stream, consumer, null, cancellation);
+                }
+
+                await grain.RegisterProducer(stream, producer, new MembershipVersion(1), cancellation);
+                return (stream, grain);
+            }
         }
 
         [Fact, TestCategory("BVT"), TestCategory("Streaming"), TestCategory("PubSub")]
@@ -803,6 +885,9 @@ namespace UnitTests.StreamingTests
             {
                 return Task.CompletedTask;
             }
+
+            public Task ResumeSubscriber(GuidId subscriptionId, QualifiedStreamId streamId, GrainId streamConsumer, string? filterData, bool hasResumeToken, CancellationToken cancellationToken)
+                => Task.CompletedTask;
 
             public Task RemoveSubscriber(GuidId subscriptionId, QualifiedStreamId streamId, CancellationToken cancellationToken)
             {
