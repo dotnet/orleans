@@ -27,7 +27,7 @@ Full refresh requests coalesce and subsume queued reads. Membership changes clip
 
 Startup and periodic refreshes advance when table reads finish. Reconciliation callers also wait for stopped deliveries to drain. Failed ranges wait for the next startup attempt during initialization. After startup, each failed range backs off independently from the time its read fails. The worker interleaves eligible retries with ongoing scans. Membership notifications and full refreshes respect each cooldown while newly acquired ranges can load immediately.
 
-When every owned range has failed, the silo waits for all cooldowns to expire and retries one range at a time with shared backoff. A successful read lets the remaining ranges resume independent retries.
+Retry cooldowns use monotonic elapsed time, so adjusting the silo's UTC clock preserves the remaining delay. When every owned range has failed, the silo waits for all cooldowns to expire and retries one range at a time with shared backoff. A successful read lets the remaining ranges resume independent retries.
 
 The service tracks the earliest tick outside the loading window for each range, including local registrations and the next occurrence of recurring reminders. It retains these deadlines for ranges it continues to own. When a tick comes within half a loading window, a timer wakes an idle worker or the running worker revisits the range between ordinary reads. The worker interleaves at most one revisit per ordinary read so the scan keeps progressing. Size the window for the provider's read latency and backlog: an individual slow read or sustained overload can still delay delivery.
 

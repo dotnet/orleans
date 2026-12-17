@@ -410,17 +410,21 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
 
     [TestSuite("BVT")]
     [TestProvider("None")]
-    [Fact, TestCategory("BVT")]
-    public async Task FailedAcquisition_RetriesBeforeNextFullRefresh()
+    [Theory, TestCategory("BVT")]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(1)]
+    public async Task FailedAcquisition_RetriesBeforeNextFullRefresh(int utcAdjustmentHours)
     {
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         cancellation.CancelAfter(TestConstants.InitTimeout);
         var table = new NullReturningReminderTable();
         var clock = new RefreshClock();
+        var time = new AdjustableWallClock(clock);
         var builder = new InProcessTestClusterBuilder(1);
         builder.ConfigureSilo((_, silo) => silo.AddReminders().ConfigureServices(services =>
         {
-            services.AddKeyedSingleton<TimeProvider>(ReminderTimeProviderNames.Reminders, clock);
+            services.AddKeyedSingleton<TimeProvider>(ReminderTimeProviderNames.Reminders, time);
             services.AddSingleton<IReminderTable>(table);
         }));
         await using var cluster = builder.Build();
@@ -440,6 +444,9 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
         await Assert.ThrowsAsync<ControlledRangeReadException>(() => change);
         Assert.Equal(count + 1, table.RangeReadCount);
 
+        // Only nine seconds of the 10-20 second cooldown have elapsed, regardless of the UTC adjustment.
+        clock.Advance(TimeSpan.FromSeconds(9));
+        time.Offset = TimeSpan.FromHours(utcAdjustmentHours);
         var expanded = RangeFactory.CreateRange(0, 20);
         for (var i = 0; i < 10; i++)
         {
@@ -449,10 +456,7 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
         await service.TestOnlyChangeRange(expanded, RangeFactory.CreateRange(0, 30), increased: true);
         Assert.Equal([(10u, 20u), (20u, 30u)], table.RangeReads.Skip(count));
 
-        using var retry = table.BlockNextRangeRead(cancellation.Token);
-        clock.Advance(TimeSpan.FromSeconds(21));
-        await retry.WaitUntilBlockedAsync(cancellation.Token);
-        retry.Release();
+        clock.Advance(TimeSpan.FromSeconds(12));
         await service.TestOnlyWaitForRangeChangeReconciliation(cancellation.Token);
         Assert.Equal([(10u, 20u), (20u, 30u), (10u, 20u)], table.RangeReads.Skip(count));
     }
@@ -2834,6 +2838,16 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
         public void Release() => _release.Set();
 
         public void Dispose() => _release.Dispose();
+    }
+
+    private sealed class AdjustableWallClock(TimeProvider elapsed) : TimeProvider
+    {
+        public TimeSpan Offset { get; set; }
+        public override DateTimeOffset GetUtcNow() => elapsed.GetUtcNow() + Offset;
+        public override long GetTimestamp() => elapsed.GetTimestamp();
+        public override long TimestampFrequency => elapsed.TimestampFrequency;
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+            => elapsed.CreateTimer(callback, state, dueTime, period);
     }
 
     private sealed class RefreshClock : FakeTimeProvider
