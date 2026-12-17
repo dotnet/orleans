@@ -104,6 +104,34 @@ namespace UnitTests.Runtime
             Assert.Equal(now.AddMinutes(5), collector.GetCollectionTicketForTesting(activation));
         }
 
+        [Theory, TestCategory("Activation")]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void TryRescheduleCollection_RetirementDuringRescheduleLeavesNoDestination(bool indefinite)
+        {
+            var now = timeProvider.GetUtcNow();
+            var clock = Substitute.For<TimeProvider>();
+            clock.GetUtcNow().Returns(now);
+            using var subject = new ActivationCollector(clock, Options.Create(new GrainCollectionOptions()),
+                NullLogger<ActivationCollector>.Instance, Substitute.For<IEnvironmentStatisticsProvider>(), CreateCatalogInstruments());
+            var empty = subject.ToString();
+            var age = indefinite ? DateTime.MaxValue - now.UtcDateTime : TimeSpan.FromMinutes(5);
+            var member = PrepareActivation(age, subject);
+            var activation = (ICollectibleGrainContext)member;
+            subject.ScheduleCollection(activation, TimeSpan.FromMinutes(1), now.UtcDateTime);
+
+            // Retire after the old ticket was read, while computing the destination.
+            clock.GetUtcNow().Returns(_ =>
+            {
+                ((IActivationWorkingSetObserver)subject).OnDeactivating(member);
+                return now;
+            }, _ => now);
+
+            Assert.False(subject.TryRescheduleCollection(activation));
+            Assert.False(subject.HasActiveCollectionRegistrationForTesting(activation));
+            Assert.Equal(empty, subject.ToString());
+        }
+
         [Fact, TestCategory("Activation")]
         public void CollectionTicket_FollowsBucketAcrossScheduleCancelAndRetire()
         {
