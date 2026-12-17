@@ -12,6 +12,7 @@ using Orleans.Streaming.EventHubs;
 using Orleans.Streaming.EventHubs.StatisticMonitors;
 using Orleans.Streaming.EventHubs.Testing;
 using Orleans.Streams;
+using ServiceBus.Tests.TestStreamProviders.EventHub;
 using UnitTests.StreamingTests;
 using Xunit;
 
@@ -695,6 +696,27 @@ public class EventHubCheckpointerTests
 
         Assert.Equal(1, checkpointer.FlushCount);
         Assert.Equal("100", checkpointer.FlushedOffset);
+    }
+
+    [TestSuite("BVT")]
+    [Fact]
+    public async Task ActivityToken_PreservesReceiverPartitionWhenAdapterSuppliesOnlyAnOffset()
+    {
+        using var services = new ServiceCollection().AddMetrics().AddSerializer().BuildServiceProvider();
+        var adapter = new StreamPerPartitionDataAdapter(services.GetRequiredService<Serializer>());
+        var factory = new EventHubQueueCacheFactory(
+            new(), new(), new(), adapter, new EventHubMonitorAggregationDimensions("hub"),
+            new OrleansInstruments(services.GetRequiredService<System.Diagnostics.Metrics.IMeterFactory>()));
+        var checkpointer = new TestCheckpointer();
+        var cache = factory.CreateCache(LocalPartition, checkpointer, NullLoggerFactory.Instance);
+        var message = EventHubsModelFactory.EventData(eventBody: new BinaryData("payload"), offsetString: "123", sequenceNumber: 10);
+        var receiver = await CreateReceiver(checkpointer, cache, new TestEventHubReceiver { Messages = [message] });
+
+        // A notification decorator can preserve only the stream ID and token.
+        var notification = Assert.Single(await receiver.GetQueueMessagesAsync(1, TestContext.Current.CancellationToken));
+        await receiver.Shutdown(TimeSpan.FromSeconds(5));
+        var token = Assert.IsType<EventHubSequenceTokenV2>(notification.SequenceToken);
+        Assert.Equal((LocalPartition, "123", 10L), (token.PartitionId, token.EventHubOffset, token.SequenceNumber));
     }
 
     [TestSuite("BVT")]

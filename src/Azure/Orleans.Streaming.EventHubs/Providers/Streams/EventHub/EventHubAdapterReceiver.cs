@@ -436,7 +436,11 @@ namespace Orleans.Streaming.EventHubs
 
             public StreamActivityNotificationBatch(StreamPosition position, string partitionId)
             {
-                this.Position = position;
+                // Decorators can forward only the token. Preserve the adapter's original
+                // position when qualifying a token it may share with its cache.
+                this.Position = position.SequenceToken is EventHubSequenceToken { PartitionId: null } token
+                    ? new StreamPosition(position.StreamId, token.WithPartition(partitionId))
+                    : position;
                 PartitionId = partitionId;
             }
 

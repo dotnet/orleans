@@ -58,6 +58,13 @@ namespace Orleans.Streaming.EventHubs
 
         string? IStreamPartition.PartitionId => PartitionId;
 
+        internal EventHubSequenceToken WithPartition(string partitionId)
+        {
+            var result = (EventHubSequenceToken)MemberwiseClone();
+            result.PartitionId = partitionId;
+            return result;
+        }
+
         /// <summary>
         /// Initializes a new instance of the <see cref="EventHubSequenceToken" /> class.
         /// </summary>
