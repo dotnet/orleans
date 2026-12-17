@@ -570,8 +570,19 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
                 .WaitAsync(TimeSpan.FromSeconds(5), cancellation.Token);
             Assert.False(change.IsCompleted);
             Assert.False(refresh.IsCompleted);
+
+            // Startup has finished reading. A new worker can read the acquisition synchronously,
+            // but neither it nor its reconciliation barrier can finish before the earlier drain.
+            var count = table.RangeReadCount;
+            var expand = new Task<Task>(() => service.OnRangeChange(ranges, RangeFactory.CreateFullRange(), increased: true));
+            service.Scheduler.QueueTask(expand);
+            var expanded = await expand.WaitAsync(cancellation.Token);
+            var barrier = service.TestOnlyWaitForRangeChangeReconciliation(cancellation.Token);
+            Assert.True(table.RangeReadCount > count);
+            Assert.False(expanded.IsCompleted);
+            Assert.False(barrier.IsCompleted);
             release.SetResult();
-            await Task.WhenAll(change, refresh).WaitAsync(cancellation.Token);
+            await Task.WhenAll(change, refresh, expanded, barrier).WaitAsync(cancellation.Token);
         }
         finally
         {
@@ -918,6 +929,64 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
             read.Dispose();
             await change.WaitAsync(TestConstants.InitTimeout, TestContext.Current.CancellationToken);
         }
+    }
+
+    [TestSuite("BVT")]
+    [TestProvider("None")]
+    [Fact, TestCategory("BVT")]
+    public async Task Refresh_RevisitsHealthyPortionWhileAcquisitionBacksOff()
+    {
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        cancellation.CancelAfter(TestConstants.InitTimeout);
+        var table = new NullReturningReminderTable();
+        var clock = new RefreshClock();
+        var builder = new InProcessTestClusterBuilder(1);
+        builder.ConfigureSilo((_, silo) =>
+        {
+            silo.AddReminders().Configure<ReminderOptions>(options => options.ReminderLoadingWindow = TimeSpan.FromMinutes(5));
+            silo.Services.AddKeyedSingleton<TimeProvider>(ReminderTimeProviderNames.Reminders, clock);
+            silo.Services.AddSingleton<IReminderTable>(table);
+        });
+        await using var cluster = builder.Build();
+        await cluster.DeployAsync(cancellation.Token);
+        var service = Assert.Single(cluster.Silos).ServiceProvider.GetRequiredService<LocalReminderService>();
+        await clock.FirstTimer.Task.WaitAsync(cancellation.Token);
+        clock.Advance(TimeSpan.FromSeconds(31));
+        await clock.WaitForPeriodicTimerAsync(cancellation.Token);
+
+        var grain = GrainId.Create("test", "retained");
+        var hash = grain.GetUniformHashCode();
+        var start = unchecked(hash - 1);
+        var end = unchecked(hash + 1);
+        var retained = RangeFactory.CreateRange(start, hash);
+        await service.TestOnlyChangeRange(RangeFactory.CreateFullRange(), retained, increased: false);
+        var before = table.RangeReadCount;
+        using var acquisition = table.BlockNextRangeRead(cancellation.Token);
+        var change = service.TestOnlyChangeRange(retained, RangeFactory.CreateRange(start, end), increased: true);
+        await acquisition.WaitUntilBlockedAsync(cancellation.Token);
+
+        // The write schedules a revisit of the merged range at 6 min minus half the 5 min window.
+        var register = new Task<Task>(() => service.RegisterOrUpdateReminder(
+            grain, "merged", TimeSpan.FromMinutes(6), TimeSpan.FromMinutes(10), cancellation.Token));
+        service.Scheduler.QueueTask(register);
+        await register.Unwrap().WaitAsync(cancellation.Token);
+        clock.Advance(TimeSpan.FromSeconds(209));
+        acquisition.Fail(new ControlledRangeReadException());
+        await Assert.ThrowsAsync<ControlledRangeReadException>(() => change);
+
+        using var revisit = table.BlockNextRangeRead(cancellation.Token);
+        clock.Advance(TimeSpan.FromSeconds(2));
+        await revisit.WaitUntilBlockedAsync(cancellation.Token).WaitAsync(TimeSpan.FromSeconds(5), cancellation.Token);
+        revisit.Release();
+        await service.TestOnlyWaitForRangeChangeReconciliation(cancellation.Token).WaitAsync(TimeSpan.FromSeconds(5), cancellation.Token);
+        Assert.Equal([(hash, end), (start, hash)], table.RangeReads.Skip(before));
+
+        using var retry = table.BlockNextRangeRead(cancellation.Token);
+        clock.Advance(TimeSpan.FromSeconds(21));
+        await retry.WaitUntilBlockedAsync(cancellation.Token);
+        retry.Release();
+        await service.TestOnlyWaitForRangeChangeReconciliation(cancellation.Token);
+        Assert.Equal([(hash, end), (start, hash), (hash, end)], table.RangeReads.Skip(before));
     }
 
     [TestSuite("BVT")]

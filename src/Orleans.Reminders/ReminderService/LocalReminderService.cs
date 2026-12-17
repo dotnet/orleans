@@ -50,6 +50,7 @@ namespace Orleans.Runtime.ReminderService
         // Drivers advance after the reads. Reconciliation callers also wait for stopped deliveries.
         private Task rangeReadTask = Task.CompletedTask;
         private Task rangeReconciliation = Task.CompletedTask;
+        private Task deliveryDrain = Task.CompletedTask;
         private readonly object _deliveryLock = new();
         private bool _isDeliveringReminders;
         private AdmissionGate? _deliveryGate;
@@ -233,7 +234,7 @@ namespace Orleans.Runtime.ReminderService
 
             try
             {
-                await rangeReconciliation;
+                await Task.WhenAll(rangeReconciliation, deliveryDrain);
             }
             catch (Exception exception)
             {
@@ -417,14 +418,13 @@ namespace Orleans.Runtime.ReminderService
             CheckRuntimeContext();
             if (rangeReadTask.IsCompleted)
             {
-                var stops = new List<Task>();
-                rangeReadTask = ReadPendingRanges(stops);
-                rangeReconciliation = CompleteReconciliation(rangeReadTask, stops);
+                rangeReadTask = ReadPendingRanges();
+                rangeReconciliation = CompleteReconciliation(rangeReadTask);
             }
 
             return rangeReconciliation;
 
-            static async Task CompleteReconciliation(Task reads, List<Task> stops)
+            async Task CompleteReconciliation(Task reads)
             {
                 try
                 {
@@ -432,14 +432,27 @@ namespace Orleans.Runtime.ReminderService
                 }
                 finally
                 {
-                    await Task.WhenAll(stops);
+                    await deliveryDrain;
                 }
             }
         }
 
-        private async Task ReadPendingRanges(List<Task> stops)
+        private void TrackDeliveryStops(List<Task> stops)
+        {
+            // Carry only outstanding stops into the next generation, never a previous read failure.
+            if (!deliveryDrain.IsCompleted)
+            {
+                if (stops.Count == 0) return;
+                stops.Add(deliveryDrain);
+            }
+
+            deliveryDrain = Task.WhenAll(stops);
+        }
+
+        private async Task ReadPendingRanges()
         {
             LogTraceRingRange(RingRange, RangeSerialNumber, localReminders.Count);
+            var stops = new List<Task>();
             Exception? failure = null;
             var urgent = false;
             while (!StoppedCancellationTokenSource.IsCancellationRequested)
@@ -527,6 +540,7 @@ namespace Orleans.Runtime.ReminderService
                 }
             }
 
+            TrackDeliveryStops(stops);
             ScheduleRangeTimer();
 
             if (logger.IsEnabled(LogLevel.Trace))
@@ -837,6 +851,10 @@ namespace Orleans.Runtime.ReminderService
 
                 AddPendingRanges(acquired);
                 RemoveOutOfRangeReminders(tasks);
+                if (tasks.Count > 0)
+                {
+                    TrackDeliveryStops(tasks);
+                }
 
                 List<ReminderRange> RetainOwnedRanges(List<ReminderRange> ranges)
                     => ranges.Count == 0 ? ranges : ranges.SelectMany(r => newRanges.SelectMany(r.Intersections)).ToList();
