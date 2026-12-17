@@ -29,6 +29,7 @@ namespace Orleans.Runtime.ReminderService
         private readonly HashSet<ReminderIdentity> drainingReminders = [];
         private readonly IReminderTable reminderTable;
         private TaskCompletionSource initialReadProgress = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private long lastInitialCoverageTimestamp = long.MinValue;
         private List<ReminderRange> loadedInitialRanges = [];
         private readonly IAsyncTimer listRefreshTimer; // timer that refreshes our list of reminders to reflect global reminder table
         private readonly GrainReferenceActivator _referenceActivator;
@@ -567,6 +568,7 @@ namespace Orleans.Runtime.ReminderService
                     if (newlyLoaded.Count > 0)
                     {
                         loadedInitialRanges.AddRange(newlyLoaded);
+                        lastInitialCoverageTimestamp = _timeProvider.GetTimestamp();
                         SignalInitialReadProgress();
                     }
                 }
@@ -1049,7 +1051,7 @@ namespace Orleans.Runtime.ReminderService
                 initialReadCallCount++;
                 // Only the startup timer releases failed initial coverage, not membership notifications.
                 retryRanges.Clear();
-                ReadAndUpdateReminders().Ignore();
+                TrackReconciliation(ReadAndUpdateReminders).Ignore();
                 await rangeReadTask;
             }
             catch (Exception ex)
@@ -1355,11 +1357,16 @@ namespace Orleans.Runtime.ReminderService
             CheckRuntimeContext();
 
             // A healthy sequential load can take longer than the stall timeout across many ranges.
+            long? waitStarted = null;
             while (Status == GrainServiceStatus.Booting && RingRange.InRange(grainId) && !IsLoaded(grainId))
             {
+                // Ownership changes wake released grains, but only newly loaded coverage renews a wait.
+                waitStarted ??= _timeProvider.GetTimestamp();
+                var elapsed = _timeProvider.GetElapsedTime(Math.Max(waitStarted.Value, lastInitialCoverageTimestamp));
+                var remaining = InitialReadMaxWaitTimeForUpdates - elapsed;
                 try
                 {
-                    await initialReadProgress.Task.WaitAsync(InitialReadMaxWaitTimeForUpdates, _timeProvider, cancellationToken);
+                    await initialReadProgress.Task.WaitAsync(remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero, _timeProvider, cancellationToken);
                 }
                 catch (TimeoutException ex)
                 {
