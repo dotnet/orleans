@@ -1641,7 +1641,7 @@ namespace Orleans.Runtime.ReminderService
                 }
             }
 
-            public bool TryStart()
+            public bool TryStart((string? ETag, DateTime TickTime)? previous = null)
             {
                 lock (_shared._deliveryLock)
                 {
@@ -1663,8 +1663,14 @@ namespace Orleans.Runtime.ReminderService
                     var entry = _entry ?? throw new InvalidOperationException($"Reminder {_identity} is a tombstone.");
                     grainId = entry.GrainId;
                     reminderName = entry.ReminderName;
+                    // A reacquired schedule can still be at the exact boundary of the draining tick.
+                    if (previous is { } fired && !StringComparer.Ordinal.Equals(fired.ETag, entry.ETag))
+                    {
+                        previous = null;
+                    }
+
                     using var suppressExecutionContext = new ExecutionContextSuppressor();
-                    _runTask = RunAsync(grainId, reminderName);
+                    _runTask = RunAsync(grainId, reminderName, previous, _scheduleVersion);
                 }
 
                 ReminderEvents.EmitLocalReminderStarted(grainId, reminderName, this, _shared.Silo);
@@ -1760,15 +1766,17 @@ namespace Orleans.Runtime.ReminderService
                 return true;
             }
 
-            private async Task RunAsync(GrainId grainId, string reminderName)
+            private async Task RunAsync(
+                GrainId grainId,
+                string reminderName,
+                (string? ETag, DateTime TickTime)? previous,
+                long previousScheduleVersion)
             {
                 await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ContinueOnCapturedContext | ConfigureAwaitOptions.ForceYielding);
 
-                DateTime? previousTickTime = null;
-                long previousScheduleVersion = -1;
                 try
                 {
-                    while (await WaitForNextTick(previousTickTime, previousScheduleVersion) is { } scheduledTick)
+                    while (await WaitForNextTick(previous?.TickTime, previousScheduleVersion) is { } scheduledTick)
                     {
                         var entry = PrepareTick(scheduledTick.ScheduleVersion);
                         if (entry is null)
@@ -1825,7 +1833,7 @@ namespace Orleans.Runtime.ReminderService
                         {
                             LogWarningFiringReminder(_shared.logger, entry.ReminderName, entry.GrainId, exception);
                         }
-                        previousTickTime = scheduledTick.TickTime;
+                        previous = (entry.ETag, scheduledTick.TickTime);
                         previousScheduleVersion = scheduledTick.ScheduleVersion;
                     }
                 }
@@ -1842,7 +1850,7 @@ namespace Orleans.Runtime.ReminderService
                     if (_shared.drainingReminders.Remove(_identity)
                         && _shared.localReminders.TryGetValue(_identity, out var current))
                     {
-                        current.TryStart();
+                        current.TryStart(previous);
                     }
                 }
             }

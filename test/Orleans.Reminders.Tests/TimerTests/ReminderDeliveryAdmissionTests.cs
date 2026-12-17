@@ -22,6 +22,62 @@ public class ReminderDeliveryAdmissionTests
     private const string LateReminder = "late";
     private static readonly TimeSpan Period = TimeSpan.FromMinutes(1);
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Reacquisition_ResumesAfterTheDrainingOccurrenceUnlessTheScheduleChanged(bool replace)
+    {
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        cancellation.CancelAfter(TestConstants.InitTimeout);
+        await using var test = new DeliveryTest();
+        await test.InitializeAsync(cancellation.Token);
+        var observer = test.Clock.DiagnosticObserver;
+        test.Late.Completion.SetResult();
+        await test.RegisterAsync(AdmittedReminder, TimeSpan.FromSeconds(1), cancellation.Token);
+        await test.Clock.AdvanceAsync(TimeSpan.FromSeconds(1), cancellation.Token);
+        await test.Admitted.Entered.Task.WaitAsync(cancellation.Token);
+
+        // Reacquire at the exact tick boundary and keep the old callback blocked until the
+        // marker proves that the reacquisition snapshot has been applied.
+        var full = RangeFactory.CreateFullRange();
+        var empty = RangeFactory.CreateRange([]);
+        var release = test.Service.TestOnlyChangeRange(full, empty, increased: false);
+        await test.QueueAsync(() => Task.CompletedTask).WaitAsync(cancellation.Token);
+        if (replace)
+        {
+            await test.Table.UpsertRow(new ReminderEntry
+            {
+                GrainId = test.GrainId,
+                ReminderName = AdmittedReminder,
+                StartAt = test.Clock.UtcNow.UtcDateTime,
+                Period = Period,
+            }, cancellation.Token);
+        }
+
+        await test.Table.UpsertRow(new ReminderEntry
+        {
+            GrainId = test.GrainId,
+            ReminderName = LateReminder,
+            StartAt = test.Clock.UtcNow.UtcDateTime.AddSeconds(1),
+            Period = Period,
+        }, cancellation.Token);
+        var reacquire = test.Service.TestOnlyChangeRange(empty, full, increased: true);
+        await observer.WaitForLocalReminderScheduleAsync(test.GrainId, LateReminder, cancellation.Token);
+        Assert.False(release.IsCompleted);
+        test.Admitted.Completion.SetResult();
+        await Task.WhenAll(release, reacquire).WaitAsync(cancellation.Token);
+        await observer.WaitForLocalReminderScheduleAsync(test.GrainId, AdmittedReminder, cancellation.Token);
+
+        await test.Clock.AdvanceAsync(TimeSpan.FromSeconds(1), cancellation.Token);
+        await test.Late.Entered.Task.WaitAsync(cancellation.Token);
+        var expected = replace ? 2 : 1;
+        await observer.WaitForTickCountAsync(test.GrainId, expected, cancellation.Token, AdmittedReminder);
+        Assert.Equal(expected, test.Admitted.CallCount);
+        await test.Clock.AdvanceAsync(Period - TimeSpan.FromSeconds(1), cancellation.Token);
+        await observer.WaitForTickCountAsync(test.GrainId, expected + 1, cancellation.Token, AdmittedReminder);
+        Assert.Equal(expected + 1, test.Admitted.CallCount);
+    }
+
     [Fact]
     public async Task Refresh_DefersEvictedReminderUntilItsPreviousDeliveryFinishes()
     {
