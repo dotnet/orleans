@@ -1015,6 +1015,8 @@ namespace Orleans.Runtime.ReminderService
 
             // Observe the ring before loading so readiness covers the current range, including changes during the read.
             SubscribeToRangeChangeEvents();
+            // Requests routed here before Start can now check whether they belong to this silo.
+            SignalInitialReadProgress();
             await QueueRefreshTick();
             using var suppressExecutionContext = new ExecutionContextSuppressor();
             this.runTask = Task.Run(RunAsync);
@@ -1369,10 +1371,23 @@ namespace Orleans.Runtime.ReminderService
         {
             CheckRuntimeContext();
 
-            // A healthy sequential load can take longer than the stall timeout across many ranges.
+            // Membership can route requests here before GrainService.Start assigns RingRange.
             long? waitStarted = null;
-            while (Status == GrainServiceStatus.Booting && RingRange.InRange(grainId) && !IsLoaded(grainId))
+            while (true)
             {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (Status == GrainServiceStatus.Stopped) return;
+                if (RingRange is { } range)
+                {
+                    if (!range.InRange(grainId))
+                    {
+                        LogWarningNotResponsible(debugInfo, grainId, range);
+                        return;
+                    }
+
+                    if (Status == GrainServiceStatus.Started || IsLoaded(grainId)) return;
+                }
+
                 // Ownership changes wake released grains, but only newly loaded coverage renews a wait.
                 waitStarted ??= _timeProvider.GetTimestamp();
                 var elapsed = _timeProvider.GetElapsedTime(Math.Max(waitStarted.Value, lastInitialCoverageTimestamp));
@@ -1385,12 +1400,6 @@ namespace Orleans.Runtime.ReminderService
                 {
                     throw new OrleansException("Reminder Service is still initializing and it is taking a long time. Please retry again later.", ex);
                 }
-            }
-
-            cancellationToken.ThrowIfCancellationRequested();
-            if (Status != GrainServiceStatus.Stopped && !RingRange.InRange(grainId))
-            {
-                LogWarningNotResponsible(debugInfo, grainId, RingRange);
             }
 
             bool IsLoaded(GrainId id)

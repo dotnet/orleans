@@ -10,6 +10,7 @@ using Orleans.Hosting;
 using Orleans.Reminders;
 using Orleans.Runtime;
 using Orleans.Runtime.ReminderService;
+using Orleans.Runtime.Services;
 using Orleans.Serialization.Invocation;
 using Orleans.Testing.Reminders;
 using Orleans.TestingHost;
@@ -1362,6 +1363,104 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
 
         await change.WaitAsync(cancellation.Token);
         await clock.DiagnosticObserver.WaitForReminderServiceStartedAsync(cancellation.Token, Assert.Single(cluster.Silos).SiloAddress);
+    }
+
+    [TestSuite("BVT")]
+    [TestProvider("None")]
+    [Theory, TestCategory("BVT")]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task JoiningSilo_WaitsForReminderServiceStartBeforeWriting(bool unregister)
+    {
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        cancellation.CancelAfter(TestConstants.InitTimeout);
+        var gate = new BeforeGrainServicesStart();
+        var clock = new RefreshClock();
+        var table = new NullReturningReminderTable();
+        var builder = new InProcessTestClusterBuilder(1);
+        builder.ConfigureSilo((options, silo) =>
+        {
+            silo.AddReminders();
+            if (options.SiloName == "Silo_1")
+            {
+                silo.Services.AddSingleton<ILifecycleParticipant<ISiloLifecycle>>(gate);
+                silo.Services.AddKeyedSingleton<TimeProvider>(ReminderTimeProviderNames.Reminders, clock);
+                silo.Services.AddSingleton<IReminderTable>(table);
+            }
+            else
+            {
+                silo.Services.AddSingleton<IReminderTable, NullReturningReminderTable>();
+            }
+        });
+        await using var cluster = builder.Build();
+        await cluster.DeployAsync(cancellation.Token);
+        var source = Assert.Single(cluster.Silos);
+        var services = source.ServiceProvider;
+        var membership = services.GetRequiredService<IClusterMembershipService>();
+        var join = cluster.StartSilosAsync(1, cancellation.Token);
+        using var initial = table.BlockNextRangeRead(cancellation.Token);
+        try
+        {
+            // Membership becomes visible during BecomeActive, before Active starts grain services.
+            await foreach (var snapshot in membership.MembershipUpdates.WithCancellation(cancellation.Token))
+            {
+                if (snapshot.Members.Values.Count(member => member.Status == SiloStatus.Active) == 2) break;
+            }
+
+            var joining = Assert.Single(membership.CurrentSnapshot.Members.Keys, address => !address.Equals(source.SiloAddress));
+            await services.GetRequiredService<LocalReminderService>().TestOnlyWaitForSiloStatusListeners(cancellation.Token);
+            var client = new ReminderServiceClient(services);
+            var grain = client.FindGrainOwnedBy(joining);
+            var target = client.ForGrain(grain);
+            Task request = unregister
+                ? target.UnregisterReminder(new ReminderData(grain, "old", "etag"), cancellation.Token)
+                : target.RegisterOrUpdateReminder(grain, "new", TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1), cancellation.Token);
+            var first = await Task.WhenAny(request, clock.WaitForStallTimerAsync(cancellation.Token));
+            await first;
+            Assert.False(request.IsCompleted);
+            Assert.Equal(0, table.RangeReadCount);
+            Assert.Null(table.LastUpsertStartAt);
+            Assert.False(table.Removing.Task.IsCompleted);
+
+            gate.Release.TrySetResult();
+            await initial.WaitUntilBlockedAsync(cancellation.Token);
+            Assert.False(request.IsCompleted);
+            Assert.Null(table.LastUpsertStartAt);
+            Assert.False(table.Removing.Task.IsCompleted);
+            initial.Release();
+            table.Removed.TrySetResult(true);
+            await request.WaitAsync(cancellation.Token);
+            Assert.Equal(unregister, table.Removing.Task.IsCompleted);
+            Assert.Equal(!unregister, table.LastUpsertStartAt.HasValue);
+        }
+        finally
+        {
+            gate.Release.TrySetResult();
+            initial.Release();
+            table.Removed.TrySetResult(true);
+            await join.WaitAsync(TestConstants.InitTimeout, TestContext.Current.CancellationToken);
+        }
+    }
+
+    private sealed class BeforeGrainServicesStart : ILifecycleParticipant<ISiloLifecycle>
+    {
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void Participate(ISiloLifecycle lifecycle)
+            => lifecycle.Subscribe(nameof(BeforeGrainServicesStart), ServiceLifecycleStage.BecomeActive,
+                cancellationToken => Release.Task.WaitAsync(cancellationToken));
+    }
+
+    private sealed class ReminderServiceClient(IServiceProvider services) : GrainServiceClient<IReminderService>(services)
+    {
+        public IReminderService ForGrain(GrainId grainId) => GetGrainService(grainId);
+
+        public GrainId FindGrainOwnedBy(SiloAddress address)
+        {
+            var destination = GetGrainService(address).GetGrainId();
+            return Enumerable.Range(0, 1024).Select(i => GrainId.Create("test", $"joining-{i}"))
+                .First(id => GetGrainService(id).GetGrainId() == destination);
+        }
     }
 
     [TestSuite("BVT")]
