@@ -37,6 +37,7 @@ namespace Orleans.Runtime.ReminderService
         private readonly IConsistentRingProvider _ringProvider;
         private readonly SiloStatusListenerManager _siloStatusListenerManager;
         private readonly TimeProvider _timeProvider;
+        private readonly long _retryTimeOrigin;
         private readonly ReminderInstruments _reminderInstruments;
         private long localTableSequence;
         // The test barrier reads this state off-scheduler so it remains observable while the service is busy.
@@ -48,7 +49,7 @@ namespace Orleans.Runtime.ReminderService
         private Task? runTask;
         private List<ReminderRange> pendingRanges = [];
         private List<ReminderRange> retainedReadRanges = [];
-        private readonly Dictionary<ReminderRange, (DateTime Due, int Attempt)> retryRanges = [];
+        private readonly Dictionary<ReminderRange, (TimeSpan Due, int Attempt)> retryRanges = [];
         private readonly Dictionary<ReminderRange, DateTime> revisits = [];
         private ITimer? rangeTimer;
         // Drivers advance after the reads. Reconciliation callers also wait for stopped deliveries.
@@ -83,6 +84,7 @@ namespace Orleans.Runtime.ReminderService
             this.reminderTable = reminderTable;
             _ringProvider = ringProvider;
             _timeProvider = timeProvider;
+            _retryTimeOrigin = timeProvider.GetTimestamp();
             _reminderInstruments = reminderInstruments;
             _reminderInstruments.RegisterActiveRemindersObserve(() => localReminders.Count);
             this.logger = shared.LoggerFactory.CreateLogger<LocalReminderService>();
@@ -532,7 +534,7 @@ namespace Orleans.Runtime.ReminderService
                         // Keep failed coverage separate so membership notifications cannot bypass backoff.
                         if (retainedReadRanges.Count == 0) continue;
 
-                        var due = _timeProvider.GetUtcNow().UtcDateTime.AddClamped(GetRetryDelay(attempt + 1));
+                        var due = _timeProvider.GetElapsedTime(_retryTimeOrigin) + GetRetryDelay(attempt + 1);
                         foreach (var portion in ExceptRanges(retainedReadRanges, retryRanges.Keys))
                         {
                             retryRanges.Add(portion, (due, attempt + 1));
@@ -627,33 +629,33 @@ namespace Orleans.Runtime.ReminderService
         private bool CoversOwnership(IEnumerable<ReminderRange> ranges)
             => ranges.Sum(static r => (long)r.Size) == RangeFactory.GetSubRanges(RingRange).Sum(static r => (long)ToReminderRange(r).Size);
 
-        private (ReminderRange Range, DateTime Due, int Attempt) GetNextRetry()
+        private (ReminderRange Range, TimeSpan Delay, int Attempt) GetNextRetry()
         {
             if (retryRanges.Count == 0 || Status != GrainServiceStatus.Started)
             {
-                return (default, DateTime.MaxValue, 0);
+                return (default, TimeSpan.MaxValue, 0);
             }
 
             var (range, retry) = retryRanges.MinBy(static pair => pair.Value.Due);
             // Probe the oldest failure once per shared backoff. One success restores independent retries.
             if (pendingRanges.Count == 0 && retryRanges.Count > 1 && CoversOwnership(retryRanges.Keys))
             {
-                return (range, retryRanges.Values.Max(static r => r.Due), retryRanges.Values.Max(static r => r.Attempt));
+                retry = (retryRanges.Values.Max(static r => r.Due), retryRanges.Values.Max(static r => r.Attempt));
             }
 
-            return (range, retry.Due, retry.Attempt);
+            // Backoff uses elapsed time. Compare it with UTC reminder deadlines only as relative delays.
+            return (range, retry.Due - _timeProvider.GetElapsedTime(_retryTimeOrigin), retry.Attempt);
         }
 
         private bool TryTakeDueRange(out ReminderRange range, out int attempt)
         {
-            var now = _timeProvider.GetUtcNow().UtcDateTime;
             var retry = GetNextRetry();
-            var retryDue = retry.Attempt > 0 && retry.Due <= now;
             attempt = 0;
             while (revisits.Count > 0)
             {
                 var (candidate, deadline) = revisits.MinBy(static pair => pair.Value);
-                if (deadline > now || (retryDue && retry.Due <= deadline)) break;
+                var revisit = deadline - _timeProvider.GetUtcNow().UtcDateTime;
+                if (revisit > TimeSpan.Zero || retry.Delay <= revisit) break;
 
                 if (retryRanges.Count == 0 || !retryRanges.Keys.Any(candidate.Intersects))
                 {
@@ -668,7 +670,7 @@ namespace Orleans.Runtime.ReminderService
                 }
             }
 
-            if (retryDue)
+            if (retry.Delay <= TimeSpan.Zero)
             {
                 range = retry.Range;
                 attempt = retry.Attempt;
@@ -683,18 +685,20 @@ namespace Orleans.Runtime.ReminderService
         private void ScheduleRangeTimer()
         {
             if (StoppedCancellationTokenSource.IsCancellationRequested) return;
-            var deadline = revisits.Count > 0 ? revisits.Values.Min() : DateTime.MaxValue;
-            var retry = GetNextRetry();
-            if (retry.Due < deadline) deadline = retry.Due;
+            var delay = GetNextRetry().Delay;
+            if (revisits.Count > 0)
+            {
+                var revisit = revisits.Values.Min() - _timeProvider.GetUtcNow().UtcDateTime;
+                if (revisit < delay) delay = revisit;
+            }
 
-            if (deadline == DateTime.MaxValue)
+            if (delay == TimeSpan.MaxValue)
             {
                 rangeTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
                 return;
             }
 
             // Timers accept at most uint.MaxValue - 1 milliseconds. A distant deadline can be rearmed.
-            var delay = deadline - _timeProvider.GetUtcNow().UtcDateTime;
             delay = TimeSpan.FromMilliseconds(Math.Clamp(delay.TotalMilliseconds, 1, uint.MaxValue - 1));
             if (rangeTimer is null)
             {
