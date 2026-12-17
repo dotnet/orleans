@@ -11,7 +11,7 @@ Reminders are durable schedules with volatile local execution. A reminder row is
 
 ## Registration and ownership
 
-`ReminderRegistry` validates names, due times, periods, and the configured minimum period before forwarding the operation to the grain service for the grain's current owner. `LocalReminderService` performs a responsibility check, upserts the row, and reconciles its local entry using the returned ETag. Conditional removal succeeds for the matching ETag and preserves newer registrations.
+`ReminderRegistry` validates names, due times, periods, and the configured minimum period before forwarding the operation to the grain service for the grain's current owner. After the responsibility check and any startup wait, `LocalReminderService` adds the requested due time to the current UTC time to set the first occurrence. It upserts the row and reconciles its local entry using the returned ETag. Conditional removal succeeds for the matching ETag and preserves newer registrations.
 
 The reminder service is a grain service attached to the consistent ring. Ownership changes when membership changes. Each service immediately stops reminders outside its new ownership and queues reads of newly acquired ranges. Notifications which preserve or reduce ownership reuse the already loaded schedules.
 

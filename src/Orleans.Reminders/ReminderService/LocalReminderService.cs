@@ -254,7 +254,10 @@ namespace Orleans.Runtime.ReminderService
             CancellationToken cancellationToken)
         {
             CheckRuntimeContext();
+            cancellationToken.ThrowIfCancellationRequested();
+            await DoResponsibilitySanityCheck(grainId, "RegisterReminder", cancellationToken);
 
+            // Start the due interval after admission so startup cannot consume the first occurrence.
             var entry = new ReminderEntry
             {
                 GrainId = grainId,
@@ -264,8 +267,6 @@ namespace Orleans.Runtime.ReminderService
             };
 
             LogDebugRegisterOrUpdateReminder(entry);
-            cancellationToken.ThrowIfCancellationRequested();
-            await DoResponsibilitySanityCheck(grainId, "RegisterReminder", cancellationToken);
             string? newEtag = await reminderTable.UpsertRow(entry, cancellationToken);
 
             if (newEtag != null)
