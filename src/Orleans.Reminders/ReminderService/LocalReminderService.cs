@@ -611,18 +611,35 @@ namespace Orleans.Runtime.ReminderService
             }
         }
 
+        private (ReminderRange Range, DateTime Due, int Attempt) GetNextRetry()
+        {
+            if (retryRanges.Count == 0 || Status != GrainServiceStatus.Started)
+            {
+                return (default, DateTime.MaxValue, 0);
+            }
+
+            var (range, retry) = retryRanges.MinBy(static pair => pair.Value.Due);
+            // Failed ranges are disjoint and clipped to ownership. If they cover the whole silo,
+            // probe the oldest failure once per shared backoff. One success restores independent retries.
+            if (pendingRanges.Count == 0 && retryRanges.Count > 1
+                && retryRanges.Keys.Sum(static r => (long)r.Size) == RangeFactory.GetSubRanges(RingRange).Sum(static r => (long)ToReminderRange(r).Size))
+            {
+                return (range, retryRanges.Values.Max(static r => r.Due), retryRanges.Values.Max(static r => r.Attempt));
+            }
+
+            return (range, retry.Due, retry.Attempt);
+        }
+
         private bool TryTakeDueRange(out ReminderRange range, out int attempt)
         {
             var now = _timeProvider.GetUtcNow().UtcDateTime;
-            var retry = retryRanges.Count > 0 && Status == GrainServiceStatus.Started
-                ? retryRanges.MinBy(static pair => pair.Value.Due)
-                : default;
-            var retryDue = retry.Value.Attempt > 0 && retry.Value.Due <= now;
+            var retry = GetNextRetry();
+            var retryDue = retry.Attempt > 0 && retry.Due <= now;
             attempt = 0;
             while (revisits.Count > 0)
             {
                 var (candidate, deadline) = revisits.MinBy(static pair => pair.Value);
-                if (deadline > now || (retryDue && retry.Value.Due <= deadline)) break;
+                if (deadline > now || (retryDue && retry.Due <= deadline)) break;
 
                 if (retryRanges.Count == 0 || !retryRanges.Keys.Any(candidate.Intersects))
                 {
@@ -639,8 +656,8 @@ namespace Orleans.Runtime.ReminderService
 
             if (retryDue)
             {
-                range = retry.Key;
-                attempt = retry.Value.Attempt;
+                range = retry.Range;
+                attempt = retry.Attempt;
                 retryRanges.Remove(range);
                 return true;
             }
@@ -653,11 +670,8 @@ namespace Orleans.Runtime.ReminderService
         {
             if (StoppedCancellationTokenSource.IsCancellationRequested) return;
             var deadline = revisits.Count > 0 ? revisits.Values.Min() : DateTime.MaxValue;
-            if (Status == GrainServiceStatus.Started && retryRanges.Count > 0)
-            {
-                var retry = retryRanges.Values.Min(static value => value.Due);
-                if (retry < deadline) deadline = retry;
-            }
+            var retry = GetNextRetry();
+            if (retry.Due < deadline) deadline = retry.Due;
 
             if (deadline == DateTime.MaxValue)
             {
