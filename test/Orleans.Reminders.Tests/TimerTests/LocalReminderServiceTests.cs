@@ -1359,10 +1359,13 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         cancellation.CancelAfter(TestConstants.InitTimeout);
         var table = new NullReturningReminderTable();
+        var clock = new RefreshClock();
         var builder = new InProcessTestClusterBuilder(1);
-        using var clock = builder.AddReminderTestClock();
         builder.ConfigureSilo((_, silo) => silo.AddReminders().ConfigureServices(services =>
-            services.AddSingleton<IReminderTable>(table)));
+        {
+            services.AddKeyedSingleton<TimeProvider>(ReminderTimeProviderNames.Reminders, clock);
+            services.AddSingleton<IReminderTable>(table);
+        }));
         await using var cluster = builder.Build();
         using var initial = table.BlockNextRangeRead(cancellation.Token);
         await cluster.DeployAsync(cancellation.Token);
@@ -1385,25 +1388,26 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
         service.Scheduler.QueueTask(register);
         var registration = await register.WaitAsync(cancellation.Token);
         Assert.False(registration.IsCompleted);
-        await clock.AdvanceAsync(TimeSpan.FromSeconds(10), cancellation.Token);
+        await clock.WaitForStallTimerAsync(cancellation.Token);
+        clock.Advance(TimeSpan.FromSeconds(10));
         using var target = table.BlockNextRangeRead(cancellation.Token);
         first.Release();
         await target.WaitUntilBlockedAsync(cancellation.Token);
-        await DrainSchedulerAsync(service);
-        // Loading the first range at t=10 renews the wait past its original t=20 deadline.
-        await clock.AdvanceAsync(TimeSpan.FromSeconds(11), cancellation.Token);
+        // Wait for the registration to rearm its timeout before crossing the original t=20 deadline.
+        await clock.WaitForStallTimerAsync(cancellation.Token);
+        clock.Advance(TimeSpan.FromSeconds(11));
         Assert.False(registration.IsCompleted);
         using var last = table.BlockNextRangeRead(cancellation.Token);
         target.Release();
         await last.WaitUntilBlockedAsync(cancellation.Token);
         var reminder = await registration.WaitAsync(TimeSpan.FromSeconds(5), cancellation.Token);
         Assert.Equal("early", reminder.ReminderName);
-        Assert.Equal(clock.UtcNow.UtcDateTime + dueTime, table.LastUpsertStartAt);
+        Assert.Equal(clock.GetUtcNow().UtcDateTime + dueTime, table.LastUpsertStartAt);
         Assert.False(service.TestOnlyIsStarted);
         Assert.False(change.IsCompleted);
         last.Release();
         await change.WaitAsync(cancellation.Token);
-        await clock.DiagnosticObserver.WaitForReminderServiceStartedAsync(cancellation.Token, cluster.Silos[0].SiloAddress);
+        Assert.True(service.TestOnlyIsStarted);
     }
 
     [TestSuite("BVT")]
@@ -2500,9 +2504,13 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
         public TaskCompletionSource FirstTimer { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource RetryScheduled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly Channel<bool> _periodicTimers = Channel.CreateUnbounded<bool>();
+        private readonly Channel<bool> _stallTimers = Channel.CreateUnbounded<bool>();
 
         public async Task WaitForPeriodicTimerAsync(CancellationToken cancellationToken)
             => await _periodicTimers.Reader.ReadAsync(cancellationToken);
+
+        public async Task WaitForStallTimerAsync(CancellationToken cancellationToken)
+            => await _stallTimers.Reader.ReadAsync(cancellationToken);
 
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
         {
@@ -2515,6 +2523,10 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
             if (dueTime == TimeSpan.FromMinutes(5))
             {
                 _periodicTimers.Writer.TryWrite(true);
+            }
+            else if (dueTime == TimeSpan.FromSeconds(20))
+            {
+                _stallTimers.Writer.TryWrite(true);
             }
 
             return timer;
