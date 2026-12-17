@@ -27,7 +27,17 @@ namespace Orleans.Streams
             return new DeliveryToken { Token = token };
         }
 
+        private string? PartitionId => (Token as IStreamPartition)?.PartitionId;
+
         public bool Equals(StreamHandshakeToken? other)
+            => HasSamePosition(other) && PartitionId == other?.PartitionId;
+
+        // A legacy peer can echo the position without the partition. This compatibility
+        // rule is deliberately separate from equality, which must be transitive.
+        public bool Matches(StreamHandshakeToken? other)
+            => HasSamePosition(other) && !IStreamPartition.AreDifferent(PartitionId, other?.Token);
+
+        private bool HasSamePosition(StreamHandshakeToken? other)
         {
             if (ReferenceEquals(null, other)) return false;
             if (ReferenceEquals(this, other)) return true;
@@ -47,7 +57,7 @@ namespace Orleans.Streams
 
         public override int GetHashCode() => this is StartPositionToken startPositionToken
             ? HashCode.Combine(GetType(), startPositionToken.StartPosition)
-            : HashCode.Combine(GetType(), Token);
+            : HashCode.Combine(GetType(), Token, PartitionId);
     }
 
     [Serializable]

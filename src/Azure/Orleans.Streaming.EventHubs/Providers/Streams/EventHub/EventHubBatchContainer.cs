@@ -38,6 +38,8 @@ namespace Orleans.Streaming.EventHubs
         /// </summary>
         public StreamSequenceToken SequenceToken => token;
 
+        internal void SetPartition(string partition) => token.PartitionId = partition;
+
         // Payload is local cache of deserialized payloadBytes.  Should never be serialized as part of batch container.  During batch container serialization raw payloadBytes will always be used.
         [NonSerialized]
         private Body? payload;
@@ -78,7 +80,7 @@ namespace Orleans.Streaming.EventHubs
         /// <returns></returns>
         public IEnumerable<Tuple<T, StreamSequenceToken>> GetEvents<T>()
         {
-            return GetPayload().Events.Cast<T>().Select((e, i) => Tuple.Create<T, StreamSequenceToken>(e, new EventHubSequenceTokenV2(token.EventHubOffset, token.SequenceNumber, i)));
+            return GetPayload().Events.Cast<T>().Select((e, i) => Tuple.Create<T, StreamSequenceToken>(e, token.CreateSequenceTokenForEvent(i)));
         }
 
         /// <summary>

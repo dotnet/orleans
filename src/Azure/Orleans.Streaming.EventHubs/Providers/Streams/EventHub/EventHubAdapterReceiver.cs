@@ -39,8 +39,10 @@ namespace Orleans.Streaming.EventHubs
         public string Partition { get; set; } = null!;
     }
 
-    internal partial class EventHubAdapterReceiver : IQueueAdapterReceiver, IQueueCache
+    internal partial class EventHubAdapterReceiver : IQueueAdapterReceiver, IQueueCache, IStreamPartition
     {
+        string IStreamPartition.PartitionId => settings.Partition;
+
         public const int MaxMessagesPerRead = 1000;
         private static readonly TimeSpan ReceiveTimeout = TimeSpan.FromSeconds(5);
 
@@ -229,7 +231,7 @@ namespace Orleans.Streaming.EventHubs
             List<StreamPosition> messageStreamPositions = this.cache!.Add(messages, dequeueTimeUtc);
             foreach (var streamPosition in messageStreamPositions)
             {
-                batches.Add(new StreamActivityNotificationBatch(streamPosition));
+                batches.Add(new StreamActivityNotificationBatch(streamPosition, settings.Partition));
             }
             return batches;
         }
@@ -254,7 +256,7 @@ namespace Orleans.Streaming.EventHubs
         [Obsolete("Use IQueueCache.TryGetCacheCursor instead.")]
         public IQueueCacheCursor GetCacheCursor(StreamId streamId, StreamSequenceToken? token)
         {
-            return new Cursor(this.cache!, streamId, token);
+            return new Cursor(this.cache!, settings.Partition, streamId, token);
         }
 
         QueueCacheCursorResult<IQueueCacheCursor> IQueueCache.TryGetCacheCursor(
@@ -275,7 +277,7 @@ namespace Orleans.Streaming.EventHubs
             => result.Kind switch
             {
 #pragma warning disable CA2000 // The successful result transfers this cursor to the caller for disposal.
-                QueueCacheCursorResultKind.Success => QueueCacheCursorResult<IQueueCacheCursor>.FromCursor(new Cursor(this.cache!, result.Cursor!)),
+                QueueCacheCursorResultKind.Success => QueueCacheCursorResult<IQueueCacheCursor>.FromCursor(new Cursor(this.cache!, settings.Partition, result.Cursor!)),
 #pragma warning restore CA2000
                 QueueCacheCursorResultKind.CacheMiss => QueueCacheCursorResult<IQueueCacheCursor>.FromCacheMiss(result.CacheMiss!.Value),
                 QueueCacheCursorResultKind.NotSupported => QueueCacheCursorResult<IQueueCacheCursor>.NotSupported,
@@ -294,7 +296,10 @@ namespace Orleans.Streaming.EventHubs
 
         public void UpdateDeliveryProgress(StreamSequenceToken? earliestSubscriptionToken, DateTime utcNow)
         {
+            // Locally delivered custom tokens can lack a partition. The pulling agent verifies
+            // consumer acknowledgments before combining them with local progress.
             if (earliestSubscriptionToken is IEventHubPartitionLocation location
+                && !IStreamPartition.AreDifferent(settings.Partition, earliestSubscriptionToken)
                 && long.TryParse(location.EventHubOffset, NumberStyles.Integer, CultureInfo.InvariantCulture, out _))
             {
                 this.checkpointer?.Update(location.EventHubOffset, utcNow, CancellationToken.None);
@@ -418,41 +423,40 @@ namespace Orleans.Streaming.EventHubs
         }
 
         [GenerateSerializer]
-        internal class StreamActivityNotificationBatch : IBatchContainer
+        internal class StreamActivityNotificationBatch : IBatchContainer, IStreamPartition
         {
             [Id(0)]
             public StreamPosition Position { get; }
 
+            [Id(1)]
+            public string PartitionId { get; }
+
             public StreamId StreamId => this.Position.StreamId;
             public StreamSequenceToken SequenceToken => this.Position.SequenceToken;
 
-            public StreamActivityNotificationBatch(StreamPosition position)
+            public StreamActivityNotificationBatch(StreamPosition position, string partitionId)
             {
-                this.Position = position;
+                // Decorators can forward only the token. Preserve the adapter's original
+                // position when qualifying a token it may share with its cache.
+                this.Position = position.SequenceToken is EventHubSequenceToken { PartitionId: null } token
+                    ? new StreamPosition(position.StreamId, token.WithPartition(partitionId))
+                    : position;
+                PartitionId = partitionId;
             }
 
             public IEnumerable<Tuple<T, StreamSequenceToken>> GetEvents<T>() { throw new NotSupportedException(); }
             public bool ImportRequestContext() { throw new NotSupportedException(); }
         }
 
-        private class Cursor : IQueueCacheCursor
+        private class Cursor(IEventHubQueueCache cache, string partition, object cursor) : IQueueCacheCursor
         {
-            private readonly IEventHubQueueCache cache;
-            private readonly object cursor;
             private IBatchContainer? current;
 
-            public Cursor(IEventHubQueueCache cache, StreamId streamId, StreamSequenceToken? token)
-            {
-                this.cache = cache;
+            public Cursor(IEventHubQueueCache cache, string partition, StreamId streamId, StreamSequenceToken? token)
 #pragma warning disable CS0618 // Preserve the exact legacy exception and cursor behavior.
-                this.cursor = cache.GetCursor(streamId, token);
+                : this(cache, partition, cache.GetCursor(streamId, token))
 #pragma warning restore CS0618
-            }
-
-            public Cursor(IEventHubQueueCache cache, object cursor)
             {
-                this.cache = cache;
-                this.cursor = cursor;
             }
 
             public void Dispose()
@@ -469,27 +473,39 @@ namespace Orleans.Streaming.EventHubs
             public bool MoveNext()
             {
 #pragma warning disable CS0618 // Preserve the exact legacy exception and cursor behavior.
-                if (!this.cache.TryGetNextMessage(this.cursor, out var next))
+                if (!cache.TryGetNextMessage(cursor, out var next))
 #pragma warning restore CS0618
                 {
                     this.current = null;
                     return false;
                 }
 
-                this.current = next;
+                SetCurrent(next);
                 return true;
             }
 
             public QueueCacheCursorMoveResult MoveNextWithResult()
             {
-                var result = this.cache.TryGetNextMessageWithResult(this.cursor, out var next);
-                this.current = result.Kind == QueueCacheCursorMoveResultKind.Success ? next : null;
+                var result = cache.TryGetNextMessageWithResult(cursor, out var next);
+                SetCurrent(result.Kind == QueueCacheCursorMoveResultKind.Success ? next : null);
                 return result;
+            }
+
+            private void SetCurrent(IBatchContainer? batch)
+            {
+                // The cache reconstructs a batch separately from the stream activity notification.
+                // Qualify its stored token before the batch is delivered to a consumer.
+                if (batch is EventHubBatchContainer eventHubBatch)
+                {
+                    eventHubBatch.SetPartition(partition);
+                }
+
+                current = batch;
             }
 
             public void Refresh(StreamSequenceToken? token)
             {
-                this.cache.Refresh(this.cursor, token);
+                cache.Refresh(cursor, token);
             }
 
             public void RecordDeliveryFailure()

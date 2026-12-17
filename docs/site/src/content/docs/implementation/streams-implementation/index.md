@@ -79,13 +79,17 @@ The default maximum adapter batch-container batch size is 1 and the empty-poll p
 
 When an agent stops, it closes admission for new background work and stops its polling timer. It waits for receiver initialization, the active queue pump, and accepted producer registrations, subscription handshakes, and deliveries to finish. Accepted work completes its token bookkeeping and releases registration pins and batch protection while the cache and receiver remain available. Outstanding calls retain their existing messaging timeouts and retry limits while accepted work drains.
 
-The agent then reports final delivery progress to the cache, disposes subscription cursors, and shuts down the receiver so provider-specific checkpoint flushing observes the completed progress. Registrations pending when shutdown starts keep the existing checkpoint, since their subscriber positions are still uncertain. Producer unregistration follows receiver cleanup. When the manager reuses an agent for a reassigned queue, initialization waits for that full cleanup and opens admission for the new run.
+The agent reports the earliest processed position to the cache only if no registrations were pending when shutdown began and every active subscription has known progress. The agent then disposes subscription cursors and shuts down the receiver so the provider can flush its checkpoint. Producer unregistration follows receiver cleanup. When the manager reuses an agent for a reassigned queue, initialization waits for that full cleanup and opens admission for the new run.
 
 Explicit subscription notifications receive an immediate acknowledgement while the agent tracks their asynchronous handshake through completion. This lets the subscribing consumer finish its current call and respond to the handshake.
 
 A completed handshake establishes the subscription's current cursor and replay position. The latest requested handshake owns reconciliation; responses from superseded requests preserve that ownership. Delivery completions and error handling from an older handshake generation release their work while preserving the replacement position, so final checkpoint progress reflects the accepted rewind.
 
-A failed re-handshake leaves the subscription's position uncertain even when it was previously registered. The agent retains the stream entry across idle cleanup and keeps the existing checkpoint until a successful handshake reconciles that position.
+For Event Hubs, if a consumer acknowledges a batch from another partition, the agent starts at the local batch that triggered registration or delivery. If that batch is unavailable, the agent requests the earliest retained local batch. An acknowledgement without a partition ID can still position the cursor. In both cases, the subscription's progress remains unknown until the agent delivers or filters a local batch.
+
+If any active subscription has unknown progress, the agent skips the final delivery-based checkpoint update. The Event Hubs cache independently reports the offset of the last batch it purges. The receiver still flushes that checkpoint progress at shutdown.
+
+A failed re-handshake leaves the subscription's position uncertain even when it was previously registered. The agent retains the stream entry across idle cleanup and withholds delivery progress until a successful handshake reconciles that position.
 
 Subscription removal revokes in-flight handshake and delivery ownership. A terminal pub-sub action issued under valid ownership completes cleanup for that subscription identity, including when a cursor reconciliation overlaps its persistence.
 

@@ -79,8 +79,10 @@ namespace Orleans.Streaming.EventHubs
         public virtual StreamPosition GetStreamPosition(string partition, EventData queueMessage)
         {
             StreamId streamId = this.GetStreamIdentity(queueMessage);
-            StreamSequenceToken token =
-                new EventHubSequenceTokenV2(queueMessage.OffsetString, queueMessage.SequenceNumber, 0);
+            var token = new EventHubSequenceTokenV2(queueMessage.OffsetString, queueMessage.SequenceNumber, 0)
+            {
+                PartitionId = partition,
+            };
             return new StreamPosition(streamId, token);
         }
 

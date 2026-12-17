@@ -2,6 +2,24 @@ using System;
 
 namespace Orleans.Streams
 {
+    // A logical stream can move between physical sequence-number spaces. A null
+    // partition means that the token predates partition tracking or has no provenance.
+    internal interface IStreamPartition
+    {
+        string? PartitionId { get; }
+
+        // An owner with a known partition requires positive evidence before it can
+        // count an acknowledgment or suppress a delivery as a duplicate.
+        static bool OwnsPosition(string? ownerId, StreamSequenceToken? token)
+            => ownerId is null || token is IStreamPartition partition && ownerId == partition.PartitionId;
+
+        // Legacy positioning and handshake echoes remain compatible unless both
+        // partitions are known and different.
+        static bool AreDifferent(string? leftId, StreamSequenceToken? right)
+            => leftId is not null && right is IStreamPartition { PartitionId: { } rightId }
+                && leftId != rightId;
+    }
+
     /// <summary>
     /// Handle representing stream sequence number/token.
     /// Consumer may subscribe to the stream while specifying the start of the subscription sequence token.
