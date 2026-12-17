@@ -559,7 +559,7 @@ public class ActivationStateMachineTests(ActivationStateMachineTests.Fixture fix
                     startEntered,
                     startRelease));
             silo.Services.AddSingleton<ILifecycleParticipant<ISiloLifecycle>>(
-                new SiloShutdownStageProbe(ServiceLifecycleStage.GrainDeactivation + 2, migrationStageReached));
+                new SiloShutdownStageProbe(ServiceLifecycleStage.GrainDeactivation + 1, migrationStageReached));
         });
 
         await using var cluster = builder.Build();
@@ -567,6 +567,7 @@ public class ActivationStateMachineTests(ActivationStateMachineTests.Fixture fix
 
         var silo = cluster.Silos[0];
         var catalog = silo.ServiceProvider.GetRequiredService<Catalog>();
+        var monitor = silo.ServiceProvider.GetRequiredService<Orleans.Runtime.Placement.Rebalancing.ActivationRebalancerMonitor>();
         var rebalancerId = silo.ServiceProvider.GetRequiredService<IGrainFactory>().GetGrain<Orleans.Placement.Rebalancing.IActivationRebalancerWorker>(0).GetGrainId();
         var workerActivation = Assert.IsType<ActivationData>(catalog.GetOrCreateActivation(rebalancerId, requestContextData: null));
 
@@ -574,9 +575,11 @@ public class ActivationStateMachineTests(ActivationStateMachineTests.Fixture fix
         await startEntered.Task.WaitAsync(Timeout, Cancellation);
         Assert.Equal(ActivationState.Starting, workerActivation.State);
 
-        // Start silo shutdown while the worker is still in setup, and wait until shutdown reaches the rebalancer migration stage.
+        // The probe runs after the monitor queues its migration turn in the same stage. Queue behind that
+        // turn so the monitor observes Starting and waits for setup before we release the worker.
         var stopTask = cluster.StopSiloAsync(silo, Cancellation);
         await migrationStageReached.Task.WaitAsync(Timeout, Cancellation);
+        await monitor.QueueTask(static () => Task.CompletedTask).WaitAsync(Timeout, Cancellation);
 
         // Release setup (succeeding or failing) and ensure shutdown finishes promptly without hanging on Deactivated.
         if (setupSucceeds)
