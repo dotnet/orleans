@@ -1267,16 +1267,19 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
         using var first = table.BlockNextRangeRead(cancellation.Token);
         initial.Release();
         await first.WaitUntilBlockedAsync(cancellation.Token);
+        var dueTime = TimeSpan.FromSeconds(5);
         var register = new Task<Task<IGrainReminder>>(() => service.RegisterOrUpdateReminder(
-            grainId, "early", TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1), cancellation.Token));
+            grainId, "early", dueTime, TimeSpan.FromHours(1), cancellation.Token));
         service.Scheduler.QueueTask(register);
         var registration = await register.WaitAsync(cancellation.Token);
         Assert.False(registration.IsCompleted);
+        await clock.AdvanceAsync(TimeSpan.FromSeconds(10), cancellation.Token);
         using var second = table.BlockNextRangeRead(cancellation.Token);
         first.Release();
         await second.WaitUntilBlockedAsync(cancellation.Token);
         var reminder = await registration.WaitAsync(TimeSpan.FromSeconds(5), cancellation.Token);
         Assert.Equal("early", reminder.ReminderName);
+        Assert.Equal(clock.UtcNow.UtcDateTime + dueTime, table.LastUpsertStartAt);
         Assert.False(service.TestOnlyIsStarted);
         Assert.False(change.IsCompleted);
         second.Release();
@@ -2369,7 +2372,13 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
 
         public Task<ReminderEntry?> ReadRow(GrainId grainId, string reminderName) => throw new NotSupportedException();
 
-        public Task<string?> UpsertRow(ReminderEntry entry) => Task.FromResult<string?>("etag");
+        public DateTime? LastUpsertStartAt { get; private set; }
+
+        public Task<string?> UpsertRow(ReminderEntry entry)
+        {
+            LastUpsertStartAt = entry.StartAt;
+            return Task.FromResult<string?>("etag");
+        }
 
         public TaskCompletionSource Removing { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource<bool> Removed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
