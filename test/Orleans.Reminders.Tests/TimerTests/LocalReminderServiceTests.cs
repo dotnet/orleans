@@ -2089,6 +2089,59 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
     [TestSuite("BVT")]
     [TestProvider("None")]
     [Fact, TestCategory("BVT")]
+    public async Task PeriodicRefresh_QueuedBeforeAcquisitionPreservesTheAcquisitionBarrier()
+    {
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        cancellation.CancelAfter(TestConstants.InitTimeout);
+        var table = new NullReturningReminderTable();
+        var clock = new RefreshClock();
+        var builder = new InProcessTestClusterBuilder(1);
+        builder.ConfigureSilo((_, silo) => silo.AddReminders().ConfigureServices(services =>
+        {
+            services.AddKeyedSingleton<TimeProvider>(ReminderTimeProviderNames.Reminders, clock);
+            services.AddSingleton<IReminderTable>(table);
+        }));
+        await using var cluster = builder.Build();
+        await cluster.DeployAsync(cancellation.Token);
+        var service = Assert.Single(cluster.Silos).ServiceProvider.GetRequiredService<LocalReminderService>();
+        await clock.FirstTimer.Task.WaitAsync(cancellation.Token);
+        clock.Advance(TimeSpan.FromSeconds(31));
+        await clock.WaitForPeriodicTimerAsync(cancellation.Token);
+        var empty = RangeFactory.CreateRange([]);
+        await service.TestOnlyChangeRange(RangeFactory.CreateFullRange(), empty, increased: false);
+        using var acquisition = table.BlockNextRangeRead(cancellation.Token);
+        using var release = new ManualResetEventSlim();
+        var blocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var blocker = new Task(() =>
+        {
+            blocked.SetResult();
+            release.Wait(cancellation.Token);
+        });
+        service.Scheduler.QueueTask(blocker);
+        await blocked.Task.WaitAsync(cancellation.Token);
+        try
+        {
+            // The tick has no ranges to read. Queue the acquisition behind it before either can execute.
+            await Task.Run(() => clock.Advance(TimeSpan.FromMinutes(5)), cancellation.Token);
+            var change = service.TestOnlyChangeRange(empty, RangeFactory.CreateFullRange(), increased: true);
+            release.Set();
+            await acquisition.WaitUntilBlockedAsync(cancellation.Token);
+            await clock.WaitForPeriodicTimerAsync(cancellation.Token).WaitAsync(TimeSpan.FromSeconds(5), cancellation.Token);
+            var barrier = service.TestOnlyWaitForRangeChangeReconciliation(cancellation.Token);
+            Assert.False(barrier.IsCompleted);
+            acquisition.Release();
+            await Task.WhenAll(change, barrier).WaitAsync(cancellation.Token);
+        }
+        finally
+        {
+            release.Set();
+            await blocker.WaitAsync(cancellation.Token);
+        }
+    }
+
+    [TestSuite("BVT")]
+    [TestProvider("None")]
+    [Fact, TestCategory("BVT")]
     public async Task RefreshStartBarrier_CompletesBeforeReconciliation()
     {
         var silo = Assert.Single(fixture.HostedCluster.Silos);
