@@ -183,13 +183,9 @@ namespace Orleans.Runtime.ReminderService
                     return;
                 }
 
-                // Stop pauses delivery, not ownership tracking. Reconcile the provider snapshot
-                // before resuming schedules without resetting the range or starting another driver.
+                // Entries cached while paused can be stale. Resume each schedule from its range's
+                // refresh, including ranges still waiting for a retry.
                 TrackReconciliation(() => ApplyRangeChange(_ringProvider.GetMyRange(), refresh: true)).Ignore();
-                foreach (var reminderData in localReminders.Values)
-                {
-                    reminderData.TryStart();
-                }
             }
             catch (Exception exception)
             {
@@ -1242,16 +1238,10 @@ namespace Orleans.Runtime.ReminderService
                 return;
             }
 
-            if (state is LocalReminderState.Tombstone)
+            if (state is not LocalReminderState.Running)
             {
                 LogTraceInTableInLocalOldNotTicking(localReminder);
                 AddOrUpdateLocalReminder(entry, tableSequence);
-                return;
-            }
-
-            if (state is not LocalReminderState.Running && !drainingReminders.Contains(key))
-            {
-                LogTraceInTableInLocalOldNotTicking(localReminder);
                 return;
             }
 

@@ -2361,6 +2361,94 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
 
     [TestSuite("BVT")]
     [TestProvider("None")]
+    [Theory, TestCategory("BVT")]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DeliveryRestart_UsesLatestScheduleAfterPausedRead(bool failedRefresh)
+    {
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        cancellation.CancelAfter(TestConstants.InitTimeout);
+        var table = new NullReturningReminderTable();
+        var clock = new RefreshClock();
+        var grain = GrainId.Create("test", "paused");
+        var healthy = GrainId.Create("test", "healthy");
+        var builder = new InProcessTestClusterBuilder(1);
+        using var observer = ReminderDiagnosticObserver.Create(builder);
+        builder.ConfigureSilo((_, silo) =>
+        {
+            silo.AddReminders();
+            silo.Services.AddKeyedSingleton<TimeProvider>(ReminderTimeProviderNames.Reminders, clock);
+            silo.Services.AddSingleton<IReminderTable>(table);
+            silo.AddOutgoingGrainCallFilter(context =>
+            {
+                if (context.InterfaceMethod.DeclaringType != typeof(IRemindable))
+                {
+                    return context.Invoke();
+                }
+
+                context.Response = Response.Completed;
+                return Task.CompletedTask;
+            });
+        });
+        await using var cluster = builder.Build();
+        await cluster.DeployAsync(cancellation.Token);
+        var service = Assert.Single(cluster.Silos).ServiceProvider.GetRequiredService<LocalReminderService>();
+        await clock.FirstTimer.Task.WaitAsync(cancellation.Token);
+        clock.Advance(TimeSpan.FromSeconds(31));
+        await clock.WaitForPeriodicTimerAsync(cancellation.Token);
+        await QueueAsync(service.Stop);
+        var now = clock.GetUtcNow().UtcDateTime;
+        table.Rows = [Entry(grain, "old", now.AddSeconds(1))];
+        await service.TestOnlyRefresh().WaitAsync(cancellation.Token);
+        Assert.Equal(0, observer.GetLocalStartCount(grain, "paused"));
+        if (failedRefresh)
+        {
+            // Only the cached grain's range is on cooldown when restart restores full ownership.
+            var hash = grain.GetUniformHashCode();
+            await service.TestOnlyChangeRange(RangeFactory.CreateFullRange(), RangeFactory.CreateRange(unchecked(hash - 1), hash), increased: false);
+            table.FailReads = true;
+            await Assert.ThrowsAsync<ControlledRangeReadException>(() => service.TestOnlyRefresh());
+            table.FailReads = false;
+        }
+
+        var updated = Entry(grain, "updated", now.AddSeconds(30));
+        var independent = Entry(healthy, "healthy", now.AddSeconds(2));
+        table.Rows = [updated, independent];
+        await QueueAsync(service.Start);
+        var tick = observer.WaitForReminderTickAsync(grain, cancellation.Token, "paused");
+        await observer.WaitForLocalReminderScheduleAsync(healthy, "paused", cancellation.Token);
+        var healthyTick = observer.WaitForReminderTickAsync(healthy, cancellation.Token, "paused");
+        clock.Advance(TimeSpan.FromSeconds(2));
+        Assert.Equal(independent.StartAt, (await healthyTick.WaitAsync(TimeSpan.FromSeconds(5), cancellation.Token)).Status.CurrentTickTime);
+
+        // By t=21 the failed range's 10-20 second cooldown has elapsed.
+        clock.Advance(TimeSpan.FromSeconds(19));
+        await observer.WaitForLocalReminderScheduleAsync(grain, "paused", cancellation.Token);
+        clock.Advance(TimeSpan.FromSeconds(9));
+        var delivered = await tick.WaitAsync(TimeSpan.FromSeconds(5), cancellation.Token);
+        Assert.Equal(updated.StartAt, delivered.Status.FirstTickTime);
+        Assert.Equal(updated.StartAt, delivered.Status.CurrentTickTime);
+        Assert.Equal(1, observer.GetTickCount(grain, "paused"));
+
+        static ReminderEntry Entry(GrainId id, string tag, DateTime startAt) => new()
+        {
+            GrainId = id,
+            ReminderName = "paused",
+            StartAt = startAt,
+            Period = TimeSpan.FromMinutes(1),
+            ETag = tag,
+        };
+
+        Task QueueAsync(Func<Task> action)
+        {
+            var task = new Task<Task>(action);
+            service.Scheduler.QueueTask(task);
+            return task.Unwrap().WaitAsync(cancellation.Token);
+        }
+    }
+
+    [TestSuite("BVT")]
+    [TestProvider("None")]
     [Fact, TestCategory("BVT")]
     public async Task DeliveryRestart_ReconcilesContractionBeforeApplyingAnOlderRead()
     {
@@ -2951,6 +3039,7 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
 
         public int RangeReadCount => Volatile.Read(ref rangeReadCount);
         public bool FailReads { get; set; }
+        public ReminderEntry[]? Rows { get; set; }
         public int MaximumConcurrentRangeReads { get; private set; }
         public (uint Begin, uint End)[] RangeReads
         {
@@ -2999,6 +3088,12 @@ public class LocalReminderServiceCompatibilityTests : IClassFixture<LocalReminde
                 }
 
                 if (FailReads) throw new ControlledRangeReadException();
+
+                if (Rows is { } rows)
+                {
+                    var range = RangeFactory.CreateRange(begin, end);
+                    return new ReminderTableData(rows.Where(row => range.InRange(row.GrainId)));
+                }
 
                 // Simulate a provider binary compiled before the return value was annotated as non-null.
                 return null!;
