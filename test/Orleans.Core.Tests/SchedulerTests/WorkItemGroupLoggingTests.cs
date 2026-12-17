@@ -39,6 +39,15 @@ public class WorkItemGroupLoggingTests
     }
 
     [Fact]
+    public async Task NullTaskStateStringLogsRuntimeTypeName()
+    {
+        var state = new NullStringTaskState();
+        var task = new Task<int>(_ => 42, state);
+
+        await RunAndCaptureLogs(task, state.GetType().ToString());
+    }
+
+    [Fact]
     public async Task DisabledWarningsDoNotFormatTaskState()
     {
         var state = new ThrowingTaskState();
@@ -50,27 +59,29 @@ public class WorkItemGroupLoggingTests
     }
 
     [Theory]
-    [InlineData(0)] // Format the async state in the long-turn warning.
+    [InlineData(0, null, true)] // Format the async state in the long-turn warning.
 #if DEBUG
-    [InlineData(1)] // Enqueue
-    [InlineData(2)] // Add to run queue
-    [InlineData(3)] // Start execution
+    [InlineData(1, "EnqueueWorkItem ", false)]
+    [InlineData(2, "Add to RunQueue ", false)]
+    [InlineData(2, "About to execute task ", true)] // An already running group skips the run-queue trace.
 #endif
-    public async Task FormattingFailureDoesNotInterruptQueuedWork(int throwOnTrace)
+    public async Task FormattingFailureDoesNotInterruptQueuedWork(int throwOnTrace, string? expectedTrace, bool queueTogether)
     {
         var task = throwOnTrace == 0 ? new Task<int>(_ => 42, new ThrowingTaskState()) : new ThrowingTask(throwOnTrace);
 
         var failedType = task.AsyncState?.GetType() ?? task.GetType();
         var failure = $"{failedType} (ToString threw InvalidOperationException)";
-        var values = await RunAndCaptureLogs(task, throwOnTrace == 0 ? failure : "custom task");
+        var values = await RunAndCaptureLogs(task, throwOnTrace == 0 ? failure : "custom task", queueTogether);
 
-        if (throwOnTrace != 0)
+        if (expectedTrace is not null)
         {
-            Assert.Contains(values, value => Equals(value.Value, failure));
+            Assert.Contains(values, value => value.Template.StartsWith(expectedTrace, StringComparison.Ordinal)
+                && Equals(value.Value, failure));
         }
     }
 
-    private static async Task<(EventId EventId, string Template, object? Value)[]> RunAndCaptureLogs(Task<int> task, string? expectedWarning)
+    private static async Task<(EventId EventId, string Template, object? Value)[]> RunAndCaptureLogs(
+        Task<int> task, string? expectedWarning, bool queueTogether = false)
     {
         // The following turn can still log after its task completes, so keep its logger independent of service disposal.
         var logger = new TaskValueLogger(warningsEnabled: expectedWarning is not null);
@@ -80,10 +91,22 @@ public class WorkItemGroupLoggingTests
         using var lifetime = (IDisposable)services;
         services.GetRequiredService<IOptions<SchedulingOptions>>().Value.TurnWarningLengthThreshold = TimeSpan.FromMilliseconds(-1);
 
-        group.QueueTask(task);
-        var followingTurn = Task.Factory.StartNew(logger.TaskValues.ToArray, TestContext.Current.CancellationToken,
-            TaskCreationOptions.RunContinuationsAsynchronously, group.TaskScheduler);
-        var values = await followingTurn.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var factory = new TaskFactory(cancellationToken, TaskCreationOptions.RunContinuationsAsynchronously,
+            TaskContinuationOptions.None, group.TaskScheduler);
+        var queueTurns = () =>
+        {
+            group.QueueTask(task);
+            return factory.StartNew(logger.TaskValues.ToArray);
+        };
+
+        // Queue both tasks in one turn so the follower is pending at task start and during the long-turn warning.
+        // Queue directly for synchronous trace failures so the group transitions from idle to runnable.
+        const string SetupTurn = "setup";
+        var followingTurn = queueTogether
+            ? factory.StartNew(_ => queueTurns(), SetupTurn).Unwrap()
+            : queueTurns();
+        var values = await followingTurn.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
 
         Assert.True(task.IsCompletedSuccessfully, task.Status.ToString());
         Assert.Equal(42, await task);
@@ -93,12 +116,21 @@ public class WorkItemGroupLoggingTests
         {
             Assert.Empty(warnings);
         }
+        else if (queueTogether)
+        {
+            Assert.Equal([SetupTurn, expectedWarning], warnings.Select(value => value.Value));
+        }
         else
         {
             Assert.Equal(expectedWarning, Assert.Single(warnings).Value);
         }
 
         return values;
+    }
+
+    private sealed class NullStringTaskState
+    {
+        public override string? ToString() => null;
     }
 
     private sealed class ThrowingTask(int throwOnCall) : Task<int>(() => 42)
