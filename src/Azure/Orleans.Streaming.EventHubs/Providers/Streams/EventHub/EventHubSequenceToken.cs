@@ -50,6 +50,9 @@ namespace Orleans.Streaming.EventHubs
         [JsonProperty]
         public string EventHubOffset { get; } = null!;
 
+        [Id(1)]
+        internal DateTimeOffset? EnqueuedTimeUtc { get; }
+
         /// <summary>
         /// Initializes a new instance of the <see cref="EventHubSequenceToken" /> class.
         /// </summary>
@@ -57,9 +60,15 @@ namespace Orleans.Streaming.EventHubs
         /// <param name="sequenceNumber">EventHub sequenceNumber for this message.</param>
         /// <param name="eventIndex">Index into a batch of events, if multiple events were delivered within a single EventHub message.</param>
         public EventHubSequenceToken(string eventHubOffset, long sequenceNumber, int eventIndex)
+            : this(eventHubOffset, sequenceNumber, eventIndex, enqueuedTimeUtc: null)
+        {
+        }
+
+        internal EventHubSequenceToken(string eventHubOffset, long sequenceNumber, int eventIndex, DateTimeOffset? enqueuedTimeUtc)
             : base(sequenceNumber, eventIndex)
         {
             EventHubOffset = eventHubOffset;
+            EnqueuedTimeUtc = enqueuedTimeUtc;
         }
 
         /// <summary>

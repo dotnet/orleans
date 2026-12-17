@@ -50,6 +50,10 @@ interface [GrainInterfaceType("Orleans.Streams.IStreamCheckpointerGrain")] Orlea
   DE3727A1: Load(System.Threading.CancellationToken) -> ValueTask<string>
   7AB50A87: Update(string, string, System.Threading.CancellationToken) -> ValueTask<string>
 
+interface [GrainInterfaceType("Orleans.Streams.IWatermarkStreamCheckpointerGrain")] Orleans.Streams.IWatermarkStreamCheckpointerGrain [Version(0)]
+  2C7F73AA: LoadWithWatermark(System.Threading.CancellationToken) -> ValueTask<Orleans.Streams.StreamCheckpointWatermark>
+  ADEB8A1A: UpdateWithWatermark(string, long?, System.DateTimeOffset?, string, System.Threading.CancellationToken) -> ValueTask<Orleans.Streams.StreamCheckpointWatermark>
+
 interface [GrainInterfaceType("Orleans.Streams.IStreamConsumerExtension")] Orleans.Streams.IStreamConsumerExtension [Version(0)]
   49F94A48: CompleteStream(Orleans.Runtime.GuidId, System.Threading.CancellationToken) -> Task
   B9CFF2C9: DeliverBatch(Orleans.Runtime.GuidId, Orleans.Runtime.QualifiedStreamId, Orleans.Streams.IBatchContainer, Orleans.Streams.StreamHandshakeToken?, System.Threading.CancellationToken) -> Task<Orleans.Streams.StreamHandshakeToken?>

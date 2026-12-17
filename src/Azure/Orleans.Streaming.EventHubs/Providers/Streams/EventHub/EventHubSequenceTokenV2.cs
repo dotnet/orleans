@@ -26,6 +26,11 @@ namespace Orleans.Streaming.EventHubs
         {
         }
 
+        internal EventHubSequenceTokenV2(string eventHubOffset, long sequenceNumber, int eventIndex, DateTimeOffset? enqueuedTimeUtc)
+            : base(eventHubOffset, sequenceNumber, eventIndex, enqueuedTimeUtc)
+        {
+        }
+
         /// <summary>
         /// Initializes a new instance of the <see cref="EventHubSequenceTokenV2" /> class.
         /// </summary>

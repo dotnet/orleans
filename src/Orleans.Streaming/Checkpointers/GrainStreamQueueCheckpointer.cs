@@ -1,8 +1,10 @@
 using System;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using Orleans.Configuration;
 using Orleans.Providers;
+using Orleans.Runtime;
 
 namespace Orleans.Streams
 {
@@ -183,11 +185,28 @@ namespace Orleans.Streams
             => _inner.Update(offset, utcNow, cancellationToken);
 
         /// <inheritdoc />
+        public void Update(
+            string offset,
+            long? sequenceNumber,
+            DateTimeOffset? enqueuedTimeUtc,
+            DateTime utcNow,
+            CancellationToken cancellationToken)
+            => _inner.Update(
+                offset,
+                sequenceNumber,
+                enqueuedTimeUtc,
+                utcNow,
+                cancellationToken);
+
+        /// <inheritdoc />
         public Task FlushAsync(CancellationToken cancellationToken)
             => _inner.FlushAsync(cancellationToken);
 
-        private sealed class StreamCheckpointStoreAdapter(IStreamCheckpointerGrain grain) : IStreamCheckpointStore
+        private sealed class StreamCheckpointStoreAdapter(IStreamCheckpointerGrain grain) : IWatermarkStreamCheckpointStore
         {
+            private readonly IWatermarkStreamCheckpointerGrain? _watermarkGrain = grain as IWatermarkStreamCheckpointerGrain
+                ?? (grain is GrainReference grainReference ? grainReference.AsReference<IWatermarkStreamCheckpointerGrain>() : null);
+
             public async ValueTask<StreamCheckpointStoreState> Load(CancellationToken cancellationToken)
             {
                 var checkpoint = await grain.Load(cancellationToken).ConfigureAwait(false);
@@ -204,6 +223,41 @@ namespace Orleans.Streams
                     expectedVersion,
                     cancellationToken).ConfigureAwait(false);
                 return new(persistedCheckpoint, persistedCheckpoint);
+            }
+
+            public async ValueTask<(StreamCheckpointStoreState State, long? SequenceNumber, DateTimeOffset? EnqueuedTimeUtc)> LoadWithWatermark(
+                CancellationToken cancellationToken)
+            {
+                if (_watermarkGrain is not null)
+                {
+                    var watermark = await _watermarkGrain.LoadWithWatermark(cancellationToken).ConfigureAwait(false);
+                    return (new(watermark.Checkpoint, watermark.Checkpoint), watermark.SequenceNumber, watermark.EnqueuedTimeUtc);
+                }
+
+                var legacyState = await Load(cancellationToken).ConfigureAwait(false);
+                return (legacyState, null, null);
+            }
+
+            public async ValueTask<(StreamCheckpointStoreState State, long? SequenceNumber, DateTimeOffset? EnqueuedTimeUtc)> UpdateWithWatermark(
+                string checkpoint,
+                long? sequenceNumber,
+                DateTimeOffset? enqueuedTimeUtc,
+                string expectedVersion,
+                CancellationToken cancellationToken)
+            {
+                if (_watermarkGrain is not null)
+                {
+                    var watermark = await _watermarkGrain.UpdateWithWatermark(
+                        checkpoint,
+                        sequenceNumber,
+                        enqueuedTimeUtc,
+                        expectedVersion,
+                        cancellationToken).ConfigureAwait(false);
+                    return (new(watermark.Checkpoint, watermark.Checkpoint), watermark.SequenceNumber, watermark.EnqueuedTimeUtc);
+                }
+
+                var legacyState = await Update(checkpoint, expectedVersion, cancellationToken).ConfigureAwait(false);
+                return (legacyState, null, null);
             }
         }
     }

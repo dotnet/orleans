@@ -28,6 +28,8 @@ public class EventHubCheckpointerTests
         public bool CheckpointExists { get; init; } = true;
         public string LoadedOffset { get; init; } = EventHubConstants.StartOfStream;
         public string? LastOffset { get; private set; }
+        public long? LastSequenceNumber { get; private set; }
+        public DateTimeOffset? LastEnqueuedTimeUtc { get; private set; }
         public int UpdateCount { get; private set; }
         public string? FlushedOffset { get; private set; }
         public int FlushCount { get; private set; }
@@ -35,14 +37,47 @@ public class EventHubCheckpointerTests
         public Task<string> Load() => Task.FromResult(LoadedOffset);
 
         public void Update(string offset, DateTime utcNow)
+            => Update(offset, sequenceNumber: null, enqueuedTimeUtc: null, utcNow, CancellationToken.None);
+
+        public void Update(
+            string offset,
+            long? sequenceNumber,
+            DateTimeOffset? enqueuedTimeUtc,
+            DateTime utcNow,
+            CancellationToken cancellationToken)
         {
-            if (LastOffset is not null
-                && long.Parse(offset, CultureInfo.InvariantCulture) <= long.Parse(LastOffset, CultureInfo.InvariantCulture))
+            if (string.IsNullOrWhiteSpace(offset)
+                || string.Equals(offset, EventHubConstants.StartOfStream, StringComparison.Ordinal))
             {
                 return;
             }
 
+            if (LastOffset is not null)
+            {
+                if (sequenceNumber.HasValue && LastSequenceNumber.HasValue)
+                {
+                    if (enqueuedTimeUtc.HasValue && LastEnqueuedTimeUtc.HasValue)
+                    {
+                        var timeComparison = enqueuedTimeUtc.Value.CompareTo(LastEnqueuedTimeUtc.Value);
+                        if (timeComparison < 0 || (timeComparison == 0 && sequenceNumber.Value <= LastSequenceNumber.Value))
+                        {
+                            return;
+                        }
+                    }
+                    else if (sequenceNumber.Value <= LastSequenceNumber.Value)
+                    {
+                        return;
+                    }
+                }
+                else if (StreamCheckpointComparers.Numeric.Compare(offset, LastOffset) <= 0)
+                {
+                    return;
+                }
+            }
+
             LastOffset = offset;
+            LastSequenceNumber = sequenceNumber;
+            LastEnqueuedTimeUtc = enqueuedTimeUtc;
             UpdateCount++;
         }
 
@@ -335,9 +370,17 @@ public class EventHubCheckpointerTests
         }
     }
 
-    private static EventHubSequenceToken MakeToken(long offset, long sequenceNumber = 0)
+    private static EventHubSequenceToken MakeToken(long offset, long? sequenceNumber = null)
     {
-        return new EventHubSequenceToken(offset.ToString(), sequenceNumber, 0);
+        return new EventHubSequenceToken(offset.ToString(CultureInfo.InvariantCulture), sequenceNumber ?? offset, 0);
+    }
+
+    private static EventHubSequenceToken MakeToken(
+        string offset,
+        long sequenceNumber,
+        DateTimeOffset? enqueuedTimeUtc = null)
+    {
+        return new EventHubSequenceToken(offset, sequenceNumber, 0, enqueuedTimeUtc);
     }
 
     private static void UpdateDeliveryProgress(EventHubAdapterReceiver receiver, StreamSequenceToken token)
@@ -802,6 +845,142 @@ public class EventHubCheckpointerTests
 
         UpdateDeliveryProgress(receiver, MakeToken(75));
         Assert.Equal("75", checkpointer.LastOffset);
+    }
+
+    [TestSuite("BVT")]
+    [Fact, TestCategory("BVT")]
+    public async Task Receiver_OpaqueAndCompoundOffsets_OrderByEnqueuedTimeAndSequenceNumber()
+    {
+        var checkpointer = new TestCheckpointer();
+        var receiver = await CreateReceiver(checkpointer);
+        var t0 = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
+        // Compound OffsetString advances checkpoint and captures watermark.
+        UpdateDeliveryProgress(receiver, MakeToken("2:0:100", sequenceNumber: 10, t0));
+        Assert.Equal("2:0:100", checkpointer.LastOffset);
+        Assert.Equal(10, checkpointer.LastSequenceNumber);
+        Assert.Equal(t0, checkpointer.LastEnqueuedTimeUtc);
+
+        // Same EnqueuedTimeUtc, higher SequenceNumber advances even when OffsetString is lexicographically smaller.
+        UpdateDeliveryProgress(receiver, MakeToken("1:0:50", sequenceNumber: 20, t0));
+        Assert.Equal("1:0:50", checkpointer.LastOffset);
+
+        // Older SequenceNumber at same EnqueuedTimeUtc is rejected.
+        UpdateDeliveryProgress(receiver, MakeToken("9:9:999", sequenceNumber: 5, t0));
+        Assert.Equal("1:0:50", checkpointer.LastOffset);
+
+        // Geo-replication failover: SequenceNumber resets to 0, but EnqueuedTimeUtc is newer, so checkpoint advances.
+        var t1 = t0.AddSeconds(5);
+        UpdateDeliveryProgress(receiver, MakeToken("opaque-failover-0", sequenceNumber: 0, t1));
+        Assert.Equal("opaque-failover-0", checkpointer.LastOffset);
+        Assert.Equal(0, checkpointer.LastSequenceNumber);
+        Assert.Equal(t1, checkpointer.LastEnqueuedTimeUtc);
+
+        // Older EnqueuedTimeUtc from pre-failover replay is rejected even with higher SequenceNumber.
+        UpdateDeliveryProgress(receiver, MakeToken("9:9:9999", sequenceNumber: 500, t0));
+        Assert.Equal("opaque-failover-0", checkpointer.LastOffset);
+
+        // Invalid/sentinel offsets are ignored.
+        UpdateDeliveryProgress(receiver, MakeToken("", sequenceNumber: 30, t1.AddSeconds(1)));
+        UpdateDeliveryProgress(receiver, MakeToken(EventHubConstants.StartOfStream, sequenceNumber: 31, t1.AddSeconds(2)));
+        Assert.Equal("opaque-failover-0", checkpointer.LastOffset);
+    }
+
+    [TestSuite("BVT")]
+    [Fact, TestCategory("BVT")]
+    public void AzureTableCheckpointer_PersistsWatermarkAndSupportsLegacyFallback()
+    {
+        var checkpointer = CreateUninitializedCheckpointer();
+        var now = DateTime.UtcNow;
+        var t0 = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
+        // Legacy integer checkpoint persisted without SequenceNumber / EnqueuedTimeUtc.
+        SetPersistedOffset(checkpointer, "100");
+        Assert.Equal("100", GetLatestOffset(checkpointer));
+
+        // Legacy integer regression is blocked via numeric fallback.
+        checkpointer.Update("50", now);
+        Assert.Equal("100", GetLatestOffset(checkpointer));
+
+        // Upgrading from legacy numeric row to opaque OffsetString with watermark succeeds.
+        checkpointer.Update("2:0:100", sequenceNumber: 42, t0, now.AddMinutes(2), CancellationToken.None);
+        Assert.Equal("2:0:100", GetLatestOffset(checkpointer));
+        var entity = (StreamQueueCheckpointEntity)GetField(checkpointer, "_entity");
+        Assert.Equal("2:0:100", entity.Offset);
+        Assert.Equal(42, entity.SequenceNumber);
+        Assert.Equal(t0, entity.EnqueuedTimeUtc);
+
+        // Legacy integer cannot overwrite an opaque watermarked checkpoint.
+        checkpointer.Update("999999", now.AddMinutes(4));
+        Assert.Equal("2:0:100", GetLatestOffset(checkpointer));
+
+        // Geo-replication failover: SequenceNumber resets to 0 with newer EnqueuedTimeUtc.
+        var t1 = t0.AddSeconds(10);
+        checkpointer.Update("3:0:0", sequenceNumber: 0, t1, now.AddMinutes(6), CancellationToken.None);
+        Assert.Equal("3:0:0", GetLatestOffset(checkpointer));
+        Assert.Equal(0, entity.SequenceNumber);
+        Assert.Equal(t1, entity.EnqueuedTimeUtc);
+    }
+
+    [TestSuite("BVT")]
+    [Fact, TestCategory("BVT")]
+    public async Task GrainCheckpointer_PersistsWatermarkAndHandlesFailoverAndLegacyFallback()
+    {
+        var state = new TestPersistentState<StreamCheckpointerGrainState>(new StreamCheckpointerGrainState
+        {
+            Checkpoint = "100",
+        });
+        var grain = new StreamCheckpointGrain(state);
+        var checkpointer = new GrainStreamQueueCheckpointer(
+            grain,
+            new Orleans.Configuration.GrainStreamQueueCheckpointerOptions
+            {
+                CheckpointComparer = StreamCheckpointComparers.Numeric,
+                PersistInterval = TimeSpan.FromMinutes(1),
+            });
+
+        // Legacy grain state loads with null watermark and blocks numeric regression.
+        Assert.Equal("100", await checkpointer.Load(CancellationToken.None));
+        var now = DateTime.UtcNow;
+        checkpointer.Update("50", now, CancellationToken.None);
+        Assert.Equal("100", state.State.Checkpoint);
+
+        // Upgrading to opaque OffsetString persists Offset, SequenceNumber, and EnqueuedTimeUtc.
+        var t0 = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        checkpointer.Update("2:0:100", sequenceNumber: 42, t0, now.AddMinutes(2), CancellationToken.None);
+        await checkpointer.FlushAsync(CancellationToken.None);
+
+        Assert.Equal("2:0:100", state.State.Checkpoint);
+        Assert.Equal(42, state.State.SequenceNumber);
+        Assert.Equal(t0, state.State.EnqueuedTimeUtc);
+
+        // Reloading restores persisted watermark and handles geo-replication failover.
+        var reloaded = new GrainStreamQueueCheckpointer(
+            grain,
+            new Orleans.Configuration.GrainStreamQueueCheckpointerOptions
+            {
+                CheckpointComparer = StreamCheckpointComparers.Numeric,
+                PersistInterval = TimeSpan.FromMinutes(1),
+            });
+        Assert.Equal("2:0:100", await reloaded.Load(CancellationToken.None));
+
+        var t1 = t0.AddSeconds(10);
+        reloaded.Update("opaque-failover-0", sequenceNumber: 0, t1, now.AddMinutes(4), CancellationToken.None);
+        await reloaded.FlushAsync(CancellationToken.None);
+
+        Assert.Equal("opaque-failover-0", state.State.Checkpoint);
+        Assert.Equal(0, state.State.SequenceNumber);
+        Assert.Equal(t1, state.State.EnqueuedTimeUtc);
+    }
+
+    private sealed class TestPersistentState<T>(T initialState) : IPersistentState<T>
+    {
+        public T State { get; set; } = initialState;
+        public string Etag => "etag";
+        public bool RecordExists => true;
+        public Task ClearStateAsync() => Task.CompletedTask;
+        public Task ReadStateAsync() => Task.CompletedTask;
+        public Task WriteStateAsync() => Task.CompletedTask;
     }
 
     private static AzureTableStreamQueueCheckpointer CreateUninitializedCheckpointer(

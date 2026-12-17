@@ -1,3 +1,4 @@
+using System;
 using System.Threading;
 using System.Threading.Tasks;
 using Orleans.Metadata;
@@ -29,6 +30,25 @@ namespace Orleans.Streams
             string expectedCheckpoint,
             CancellationToken cancellationToken);
     }
+
+    internal interface IWatermarkStreamCheckpointerGrain : IGrainWithStringKey
+    {
+        ValueTask<StreamCheckpointWatermark> LoadWithWatermark(
+            CancellationToken cancellationToken);
+
+        ValueTask<StreamCheckpointWatermark> UpdateWithWatermark(
+            string offset,
+            long? sequenceNumber,
+            DateTimeOffset? enqueuedTimeUtc,
+            string expectedCheckpoint,
+            CancellationToken cancellationToken);
+    }
+
+    [GenerateSerializer]
+    internal readonly record struct StreamCheckpointWatermark(
+        [property: Id(0)] string Checkpoint,
+        [property: Id(1)] long? SequenceNumber,
+        [property: Id(2)] DateTimeOffset? EnqueuedTimeUtc);
 
     [DefaultGrainType("stream.checkpoint.configured")]
     internal interface IConfiguredStreamCheckpointerGrain : IStreamCheckpointerGrain

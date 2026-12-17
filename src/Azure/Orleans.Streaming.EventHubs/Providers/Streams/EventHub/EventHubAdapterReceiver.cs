@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
-using System.Globalization;
 using System.Linq;
 using System.Runtime.ExceptionServices;
 using System.Threading;
@@ -295,9 +294,16 @@ namespace Orleans.Streaming.EventHubs
         public void UpdateDeliveryProgress(StreamSequenceToken? earliestSubscriptionToken, DateTime utcNow)
         {
             if (earliestSubscriptionToken is IEventHubPartitionLocation location
-                && long.TryParse(location.EventHubOffset, NumberStyles.Integer, CultureInfo.InvariantCulture, out _))
+                && !string.IsNullOrWhiteSpace(location.EventHubOffset)
+                && !string.Equals(location.EventHubOffset, EventHubConstants.StartOfStream, StringComparison.Ordinal))
             {
-                this.checkpointer?.Update(location.EventHubOffset, utcNow, CancellationToken.None);
+                var enqueuedTimeUtc = (earliestSubscriptionToken as EventHubSequenceToken)?.EnqueuedTimeUtc;
+                this.checkpointer?.Update(
+                    location.EventHubOffset,
+                    location.SequenceNumber,
+                    enqueuedTimeUtc,
+                    utcNow,
+                    CancellationToken.None);
             }
         }
 
