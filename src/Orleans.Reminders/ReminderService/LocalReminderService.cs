@@ -449,6 +449,11 @@ namespace Orleans.Runtime.ReminderService
                 var attempt = 0;
                 if (!urgent && TryTakeDueRange(out range, out attempt))
                 {
+                    if (pendingRanges.Count > 0)
+                    {
+                        pendingRanges = ExceptRanges(pendingRanges, [range]);
+                    }
+
                     urgent = true;
                 }
                 else if (pendingRanges.Count > 0)
@@ -462,8 +467,7 @@ namespace Orleans.Runtime.ReminderService
                     break;
                 }
 
-                // A write during the read can contribute a new, earlier deadline.
-                revisits.Remove(range);
+                var covered = TakeCoveredRevisits(range);
                 var rangeSerialNumber = RangeSerialNumber;
                 // Local mutations use the following odd value and win over this snapshot.
                 var sequence = localTableSequence += 2;
@@ -482,6 +486,8 @@ namespace Orleans.Runtime.ReminderService
                     {
                         // Keep failed coverage separate so membership notifications cannot bypass backoff.
                         var owned = GetRanges(RingRange).SelectMany(range.Intersections).ToList();
+                        if (owned.Count == 0) continue;
+
                         // Startup releases failures on its next attempt. Running ranges back off independently.
                         var due = Status == GrainServiceStatus.Booting
                             ? DateTime.MaxValue
@@ -501,7 +507,9 @@ namespace Orleans.Runtime.ReminderService
                 if (rangeSerialNumber != RangeSerialNumber)
                 {
                     // The snapshot was discarded. Preserve coverage even across loss and reacquisition.
-                    RequeueOwnedRange(range);
+                    var owned = GetRanges(RingRange).SelectMany(range.Intersections).ToList();
+                    AddPendingRanges(owned);
+                    RestoreOwnedRevisits(covered, owned);
                     continue;
                 }
 
@@ -582,13 +590,13 @@ namespace Orleans.Runtime.ReminderService
                 var (candidate, deadline) = revisits.MinBy(static pair => pair.Value);
                 if (deadline > now || (retryDue && retry.Value.Due <= deadline)) break;
 
-                revisits.Remove(candidate);
                 if (retryRanges.Count == 0 || !retryRanges.Keys.Any(candidate.Intersects))
                 {
                     range = candidate;
                     return true;
                 }
 
+                revisits.Remove(candidate);
                 foreach (var available in ExceptRanges([candidate], retryRanges.Keys))
                 {
                     RecordRevisit(available, deadline);
@@ -645,10 +653,37 @@ namespace Orleans.Runtime.ReminderService
             baseMax: TimeSpan.FromSeconds(20),
             cap: TimeSpan.FromSeconds(80));
 
-        private void RequeueOwnedRange(ReminderRange range)
+        private KeyValuePair<ReminderRange, DateTime>[] TakeCoveredRevisits(ReminderRange range)
         {
-            var owned = GetRanges(RingRange).SelectMany(range.Intersections).ToList();
-            AddPendingRanges(owned);
+            // Retire only pre-read deadlines. Writes during I/O can schedule earlier ticks.
+            if (revisits.Count == 0) return [];
+
+            var covered = revisits.Where(pair => range.Intersects(pair.Key)).ToArray();
+            foreach (var (hint, _) in covered)
+            {
+                revisits.Remove(hint);
+            }
+
+            foreach (var (hint, deadline) in covered)
+            {
+                foreach (var remaining in hint.Difference(range))
+                {
+                    RecordRevisit(remaining, deadline);
+                }
+            }
+
+            return covered;
+        }
+
+        private void RestoreOwnedRevisits(KeyValuePair<ReminderRange, DateTime>[] previous, List<ReminderRange> owned)
+        {
+            foreach (var (hint, deadline) in previous)
+            {
+                foreach (var retained in owned.SelectMany(hint.Intersections))
+                {
+                    RecordRevisit(retained, deadline);
+                }
+            }
         }
 
         private void AddPendingRanges(List<ReminderRange> ranges)
@@ -797,13 +832,7 @@ namespace Orleans.Runtime.ReminderService
                 {
                     var previous = revisits.ToArray();
                     revisits.Clear();
-                    foreach (var (range, deadline) in previous)
-                    {
-                        foreach (var retained in newRanges.SelectMany(range.Intersections))
-                        {
-                            RecordRevisit(retained, deadline);
-                        }
-                    }
+                    RestoreOwnedRevisits(previous, newRanges);
                 }
 
                 AddPendingRanges(acquired);
