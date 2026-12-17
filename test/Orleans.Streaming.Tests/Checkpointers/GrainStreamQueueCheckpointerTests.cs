@@ -436,6 +436,127 @@ public sealed class GrainStreamQueueCheckpointerTests : StreamQueueCheckpointerT
         IPersistentState<StreamCheckpointerGrainState> storage)
         => new(storage);
 
+    [Fact]
+    public async Task CustomLegacyGrain_WithoutWatermarkInterface_LoadsAndCheckpoints()
+    {
+        var builder = new Orleans.TestingHost.TestClusterBuilder(1);
+        await using var cluster = builder.Build();
+        await cluster.DeployAsync(TestContext.Current.CancellationToken);
+
+        var grain = cluster.GrainFactory.GetGrain<IStreamCheckpointerGrain>(
+            GrainId.Create("test.legacy.checkpointer", "partition-0"));
+        var checkpointer = new GrainStreamQueueCheckpointer(
+            grain,
+            new GrainStreamQueueCheckpointerOptions
+            {
+                CheckpointComparer = StreamCheckpointComparers.Numeric,
+                PersistInterval = TimeSpan.FromMinutes(1),
+            });
+
+        Assert.Equal("initial", await checkpointer.Load(CancellationToken.None));
+
+        var now = DateTime.UtcNow;
+        var enqueuedTimeUtc = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        checkpointer.Update("2:0:100", sequenceNumber: 42, enqueuedTimeUtc, now, CancellationToken.None);
+        await checkpointer.FlushAsync(CancellationToken.None);
+
+        Assert.Equal("2:0:100", await grain.Load(CancellationToken.None));
+        Assert.Equal("2:0:100", await checkpointer.Load(CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task WatermarkUnsupported_CachesFallbackAfterFirstFailure()
+    {
+        var grain = new WatermarkThrowingLegacyGrain("10");
+
+        var checkpointer = new GrainStreamQueueCheckpointer(
+            grain,
+            new GrainStreamQueueCheckpointerOptions
+            {
+                CheckpointComparer = StreamCheckpointComparers.Numeric,
+                PersistInterval = TimeSpan.FromMinutes(1),
+            });
+
+        Assert.Equal("10", await checkpointer.Load(CancellationToken.None));
+
+        var enqueuedTimeUtc = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        checkpointer.Update("2:0:100", sequenceNumber: 42, enqueuedTimeUtc, DateTime.UtcNow, CancellationToken.None);
+        await checkpointer.FlushAsync(CancellationToken.None);
+
+        Assert.Equal(1, grain.WatermarkLoadCalls);
+        Assert.Equal(0, grain.WatermarkUpdateCalls);
+        Assert.Equal(1, grain.LegacyLoadCalls);
+        Assert.Equal(1, grain.LegacyUpdateCalls);
+        Assert.Equal("2:0:100", await checkpointer.Load(CancellationToken.None));
+        Assert.Equal(1, grain.WatermarkLoadCalls);
+        Assert.Equal(2, grain.LegacyLoadCalls);
+    }
+
+    private sealed class WatermarkThrowingLegacyGrain(string initialCheckpoint)
+        : IStreamCheckpointerGrain, IWatermarkStreamCheckpointerGrain
+    {
+        private string _checkpoint = initialCheckpoint;
+        public int WatermarkLoadCalls { get; private set; }
+        public int WatermarkUpdateCalls { get; private set; }
+        public int LegacyLoadCalls { get; private set; }
+        public int LegacyUpdateCalls { get; private set; }
+
+        public ValueTask<string> Load(CancellationToken cancellationToken)
+        {
+            LegacyLoadCalls++;
+            return ValueTask.FromResult(_checkpoint);
+        }
+
+        public ValueTask<string> Update(string offset, string expectedCheckpoint, CancellationToken cancellationToken)
+        {
+            LegacyUpdateCalls++;
+            if (string.Equals(_checkpoint, expectedCheckpoint, StringComparison.Ordinal))
+            {
+                _checkpoint = offset;
+            }
+
+            return ValueTask.FromResult(_checkpoint);
+        }
+
+        public ValueTask<StreamCheckpointWatermark> LoadWithWatermark(CancellationToken cancellationToken)
+        {
+            WatermarkLoadCalls++;
+            return ValueTask.FromException<StreamCheckpointWatermark>(
+                new InvalidOperationException("does not implement interface"));
+        }
+
+        public ValueTask<StreamCheckpointWatermark> UpdateWithWatermark(
+            string offset,
+            long? sequenceNumber,
+            DateTimeOffset? enqueuedTimeUtc,
+            string expectedCheckpoint,
+            CancellationToken cancellationToken)
+        {
+            WatermarkUpdateCalls++;
+            return ValueTask.FromException<StreamCheckpointWatermark>(
+                new InvalidOperationException("does not implement interface"));
+        }
+    }
+
+    [GrainType("test.legacy.checkpointer")]
+    public sealed class LegacyOnlyStreamCheckpointerGrain : Grain, IStreamCheckpointerGrain
+    {
+        private string _checkpoint = "initial";
+
+        public ValueTask<string> Load(CancellationToken cancellationToken)
+            => ValueTask.FromResult(_checkpoint);
+
+        public ValueTask<string> Update(string offset, string expectedCheckpoint, CancellationToken cancellationToken)
+        {
+            if (string.Equals(_checkpoint, expectedCheckpoint, StringComparison.Ordinal))
+            {
+                _checkpoint = offset;
+            }
+
+            return ValueTask.FromResult(_checkpoint);
+        }
+    }
+
 }
 
 [TestSuite("BVT")]
