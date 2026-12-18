@@ -46,11 +46,42 @@ internal sealed class ResourceOptimizedPlacementDirector : IPlacementDirector, I
 
     public Task<SiloAddress> OnAddActivation(PlacementStrategy strategy, PlacementTarget target, IPlacementContext context)
     {
-        var compatibleSilos = context.GetCompatibleSilos(target);
+        var compatibleSilosTask = context.GetCompatibleSilosAsync(target);
+        if (compatibleSilosTask.IsCompletedSuccessfully)
+        {
+            return SelectSiloTask(target, context, compatibleSilosTask.Result);
+        }
 
+        return AwaitAndSelectSiloAsync(compatibleSilosTask, target, context);
+
+        async Task<SiloAddress> AwaitAndSelectSiloAsync(
+            Task<SiloAddress[]> pendingCompatibleSilos,
+            PlacementTarget placementTarget,
+            IPlacementContext placementContext)
+        {
+            var compatibleSilos = await pendingCompatibleSilos.ConfigureAwait(false);
+            return SelectSilo(placementTarget, placementContext, compatibleSilos);
+        }
+    }
+
+    private Task<SiloAddress> SelectSiloTask(PlacementTarget target, IPlacementContext context, SiloAddress[] compatibleSilos)
+    {
+        try
+        {
+            var selected = SelectSilo(target, context, compatibleSilos);
+            return ReferenceEquals(selected, _localSilo) ? _cachedLocalSilo : Task.FromResult(selected);
+        }
+        catch (Exception ex)
+        {
+            return Task.FromException<SiloAddress>(ex);
+        }
+    }
+
+    private SiloAddress SelectSilo(PlacementTarget target, IPlacementContext context, SiloAddress[] compatibleSilos)
+    {
         if (IPlacementDirector.GetPlacementHint(target.RequestContextData, compatibleSilos) is { } placementHint)
         {
-            return Task.FromResult(placementHint);
+            return placementHint;
         }
 
         if (compatibleSilos.Length == 0)
@@ -60,12 +91,12 @@ internal sealed class ResourceOptimizedPlacementDirector : IPlacementDirector, I
 
         if (compatibleSilos.Length == 1)
         {
-            return Task.FromResult(compatibleSilos[0]);
+            return compatibleSilos[0];
         }
 
         if (_siloStatistics.IsEmpty)
         {
-            return Task.FromResult(compatibleSilos[Random.Shared.Next(compatibleSilos.Length)]);
+            return compatibleSilos[Random.Shared.Next(compatibleSilos.Length)];
         }
 
         // It is good practice not to allocate more than 1[KB] on the stack
@@ -88,10 +119,10 @@ internal sealed class ResourceOptimizedPlacementDirector : IPlacementDirector, I
         if (!localSiloScore.HasValue || context.LocalSiloStatus != SiloStatus.Active || localSiloScore.Value - _localSiloPreferenceMargin > pick.Score)
         {
             var bestCandidate = compatibleSilos[pick.Index];
-            return Task.FromResult(bestCandidate);
+            return bestCandidate;
         }
 
-        return _cachedLocalSilo;
+        return _localSilo;
 
         (int PickIndex, float PickScore, float? LocalSiloScore) MakePick(scoped Span<(int, ResourceStatistics)> relevantSilos)
         {
