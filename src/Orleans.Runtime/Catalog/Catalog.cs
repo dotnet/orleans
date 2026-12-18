@@ -191,7 +191,7 @@ namespace Orleans.Runtime
                         {
                             activationActivity.SetTag(ActivityTagKeys.ActivationId, act.ActivationId.ToString());
                             act.SetActivationActivity(activationActivity);
-                            activationActivity.AddEvent(new ActivityEvent("creating"));
+                            activationActivity.AddEvent(new ActivityEvent("constructing"));
                         }
                     }
 

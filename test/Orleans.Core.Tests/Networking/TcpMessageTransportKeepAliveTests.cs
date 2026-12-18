@@ -203,7 +203,8 @@ public class TcpMessageTransportKeepAliveTests
 
     private static void AssertKeepAlive(Socket socket, bool enabled, int timeSeconds, int intervalSeconds, int retryCount)
     {
-        Assert.Equal(enabled ? 1 : 0, (int)socket.GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive)!);
+        // macOS returns the SO_KEEPALIVE flag (8) when enabled.
+        Assert.Equal(enabled, (int)socket.GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive)! != 0);
         if (enabled)
         {
             Assert.Equal(timeSeconds, (int)socket.GetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime)!);

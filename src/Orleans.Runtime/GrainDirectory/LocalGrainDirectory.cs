@@ -398,7 +398,14 @@ namespace Orleans.Runtime.GrainDirectory
             {
                 try
                 {
-                    activation.Deactivate(reason, CancellationToken.None);
+                    if (activation is ActivationData activationData)
+                    {
+                        activationData.DeactivateForDirectoryPartitionLoss(reason);
+                    }
+                    else
+                    {
+                        activation.Deactivate(reason, CancellationToken.None);
+                    }
                 }
                 catch (Exception exception)
                 {

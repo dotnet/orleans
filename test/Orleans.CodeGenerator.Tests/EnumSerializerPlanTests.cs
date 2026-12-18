@@ -135,7 +135,7 @@ public sealed class EnumSerializerPlanTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public async Task ImplicitFieldIdOption_PreservesDiagnosticAndRecovers()
+    public async Task ImplicitFieldIdOption_EmitsEnumCodecAndRecovers()
     {
         var compilation = await TestCompilationHelper.CreateCompilation("[Orleans.GenerateSerializer] public enum First { One }");
         var (driver, first) = Run(CreateDriver(), compilation);
@@ -143,14 +143,65 @@ public sealed class EnumSerializerPlanTests(ITestOutputHelper output)
         {
             ["build_property.orleans_generatefieldids"] = "PublicProperties",
         });
-        driver = driver.WithUpdatedAnalyzerConfigOptions(options).RunGenerators(compilation, TestContext.Current.CancellationToken);
-        var diagnostic = Assert.Single(driver.GetRunResult().Diagnostics);
-        Assert.Equal("ORLEANS0106", diagnostic.Id);
-        Assert.Same(compilation.SyntaxTrees.Single(), diagnostic.Location.SourceTree);
-        Assert.Empty(GetSerializerEntries(Assert.Single(driver.GetRunResult().Results)));
-        var (_, recovered) = Run(driver.WithUpdatedAnalyzerConfigOptions(TestCompilationHelper.CreateOptionsProvider()), compilation);
+        var (implicitDriver, implicitResult) = Run(driver.WithUpdatedAnalyzerConfigOptions(options), compilation);
+        Assert.Single(AssertCachedEmitters(implicitResult));
+        Assert.Equal(GetSources(first), GetSources(implicitResult));
+        AssertFreshParity(compilation, implicitResult, options);
+        var (_, recovered) = Run(implicitDriver.WithUpdatedAnalyzerConfigOptions(TestCompilationHelper.CreateOptionsProvider()), compilation);
+        Assert.Single(AssertCachedEmitters(recovered));
         Assert.Equal(GetSources(first), GetSources(recovered));
         AssertFreshParity(compilation, recovered);
+    }
+
+    [Fact]
+    public async Task ImplicitFieldIdAttribute_EmitsEnumCodec()
+    {
+        var compilation = await TestCompilationHelper.CreateCompilation(
+            "[Orleans.GenerateSerializer(GenerateFieldIds = Orleans.GenerateFieldIds.PublicProperties)] public enum First { One }");
+        var (_, result) = Run(CreateDriver(), compilation);
+        var entry = Assert.Single(GetSerializerEntries(result));
+        Assert.Equal(Assert.Single(GenerateLegacy(compilation, "First")).SourceEntry, entry);
+        Assert.Contains("sealed class Codec_First", entry.Source, StringComparison.Ordinal);
+        AssertFreshParity(compilation, result);
+    }
+
+    [Fact]
+    public async Task ImplicitFieldIdOption_EmitsEnumCodecAlongsideClassAndGenericAndReferencedEnums()
+    {
+        var producer = await TestCompilationHelper.CreateCompilation("""
+            namespace External;
+            [Orleans.GenerateSerializer]
+            public enum ReferencedEnum : byte { Ready = 1 }
+            """, "Producer");
+        var reference = EmitReference(producer);
+        var compilation = await TestCompilationHelper.CreateCompilation("""
+            [assembly: Orleans.GenerateCodeForDeclaringAssembly(typeof(External.ReferencedEnum))]
+            [Orleans.GenerateSerializer] public enum LocalEnum : short { One = 1 }
+            public class Outer<T> where T : class, new()
+            {
+                [Orleans.GenerateSerializer] public enum NestedEnum : long { One = 1 }
+            }
+            [Orleans.GenerateSerializer]
+            public sealed class Holder
+            {
+                public LocalEnum Local { get; set; }
+                public External.ReferencedEnum ExternalValue { get; set; }
+            }
+            """, "Consumer", reference);
+        var options = TestCompilationHelper.CreateOptionsProvider(new Dictionary<string, string>
+        {
+            ["build_property.orleans_generatefieldids"] = "PublicProperties",
+        });
+
+        var (_, result) = Run(CreateDriver(options), compilation);
+        var entries = GetSerializerEntries(result);
+        Assert.Contains(entries, static entry => entry.Source.Contains("sealed class Codec_LocalEnum", StringComparison.Ordinal));
+        Assert.Contains(entries, static entry => entry.Source.Contains("sealed class Codec_NestedEnum", StringComparison.Ordinal));
+        Assert.Contains(entries, static entry => entry.Source.Contains("sealed class Codec_ReferencedEnum", StringComparison.Ordinal));
+        var holder = Assert.Single(entries, static entry => entry.Source.Contains("sealed class Codec_Holder", StringComparison.Ordinal));
+        Assert.Contains("Local", holder.Source, StringComparison.Ordinal);
+        Assert.Contains("ExternalValue", holder.Source, StringComparison.Ordinal);
+        AssertFreshParity(compilation, result, options);
     }
 
     [Fact]
