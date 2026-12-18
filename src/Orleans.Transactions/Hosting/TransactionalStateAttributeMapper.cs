@@ -1,6 +1,5 @@
 using System.Reflection;
 using Microsoft.Extensions.DependencyInjection;
-using Orleans.Runtime;
 using Orleans.Transactions.Abstractions;
 
 namespace Orleans.Transactions
@@ -15,6 +14,14 @@ namespace Orleans.Transactions
         {
             return new TransactionalStateConfiguration(attribute);
         }
+
+        internal static readonly MethodInfo CreateMethodInfo = typeof(TransactionalStateAttributeMapper).GetMethod(nameof(Create), BindingFlags.Static | BindingFlags.NonPublic)!;
+
+        private static ITransactionalState<TState> Create<TState>(TransactionalStateConfiguration config, IGrainContext context) where TState : class, new()
+        {
+            var factory = context.ActivationServices.GetRequiredService<ITransactionalStateFactory>();
+            return factory.Create<TState>(config);
+        }
     }
 
     /// <summary>
@@ -24,22 +31,12 @@ namespace Orleans.Transactions
     public abstract class TransactionalStateAttributeMapper<TAttribute> : IAttributeToFactoryMapper<TAttribute>
         where TAttribute : IFacetMetadata, ITransactionalStateConfiguration
     {
-        private static readonly MethodInfo create = typeof(ITransactionalStateFactory).GetMethod("Create")!;
-
         /// <inheritdoc/>
         public Factory<IGrainContext, object> GetFactory(ParameterInfo parameter, TAttribute attribute)
         {
-            TransactionalStateConfiguration config = AttributeToConfig(attribute);
-            // use generic type args to define collection type.
-            MethodInfo genericCreate = create.MakeGenericMethod(parameter.ParameterType.GetGenericArguments());
-            object[] args = new object[] { config };
-            return context => Create(context, genericCreate, args);
-        }
-
-        private object Create(IGrainContext context, MethodInfo genericCreate, object[] args)
-        {
-            ITransactionalStateFactory factory = context.ActivationServices.GetRequiredService<ITransactionalStateFactory>();
-            return genericCreate.Invoke(factory, args)!;
+            var config = AttributeToConfig(attribute);
+            var genericCreate = TransactionalStateAttributeMapper.CreateMethodInfo.MakeGenericMethod(parameter.ParameterType.GetGenericArguments());
+            return genericCreate.CreateDelegate<Factory<IGrainContext, object>>(config);
         }
 
         /// <summary>
