@@ -277,7 +277,12 @@ namespace Orleans.Streams
 
             private static bool IsWatermarkUnsupportedException(Exception ex, CancellationToken cancellationToken)
                 => !cancellationToken.IsCancellationRequested
-                && ex is InvalidCastException or NotSupportedException or InvalidOperationException or OrleansException;
+                && (ex is InvalidCastException or NotSupportedException
+                    || (ex is InvalidOperationException && ex.Message.Contains("does not implement", StringComparison.Ordinal))
+                    || (ex is OrleansException
+                        && (ex.Message.Contains("No active nodes are compatible with grain", StringComparison.Ordinal)
+                            || ex.Message.Contains("does not implement", StringComparison.Ordinal)
+                            || ex.Message.Contains(nameof(IWatermarkStreamCheckpointerGrain), StringComparison.Ordinal))));
         }
     }
 }

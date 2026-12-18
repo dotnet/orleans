@@ -492,6 +492,96 @@ public sealed class GrainStreamQueueCheckpointerTests : StreamQueueCheckpointerT
         Assert.Equal(2, grain.LegacyLoadCalls);
     }
 
+    [Fact]
+    public async Task TransientStorageOrleansException_PropagatesWithoutLegacyFallback()
+    {
+        var storageFailure = new OrleansException("Transient storage write failure");
+        var grain = new TransientStorageErrorGrain("10", storageFailure);
+        var checkpointer = new GrainStreamQueueCheckpointer(
+            grain,
+            new GrainStreamQueueCheckpointerOptions
+            {
+                CheckpointComparer = StreamCheckpointComparers.Numeric,
+                PersistInterval = TimeSpan.FromMinutes(1),
+            });
+
+        Assert.Equal("10", await checkpointer.Load(CancellationToken.None));
+
+        var enqueuedTimeUtc = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        checkpointer.Update("2:0:100", sequenceNumber: 42, enqueuedTimeUtc, DateTime.UtcNow, CancellationToken.None);
+
+        var actual = await Assert.ThrowsAsync<OrleansException>(
+            () => checkpointer.FlushAsync(CancellationToken.None));
+
+        Assert.Same(storageFailure, actual);
+        Assert.Equal(0, grain.LegacyUpdateCalls);
+        Assert.Equal(2, grain.WatermarkUpdateCalls);
+    }
+
+    [Fact]
+    public async Task Update_SameOffset_EnrichesAndPersistsWatermarkMetadata()
+    {
+        var state = new StreamCheckpointerGrainState { Checkpoint = "10" };
+        var storage = Substitute.For<IPersistentState<StreamCheckpointerGrainState>>();
+        storage.State.Returns(state);
+        var grain = CreateGrain(storage);
+        var checkpointer = new GrainStreamQueueCheckpointer(
+            grain,
+            new GrainStreamQueueCheckpointerOptions
+            {
+                CheckpointComparer = StreamCheckpointComparers.Numeric,
+                PersistInterval = TimeSpan.FromMinutes(1),
+            });
+
+        Assert.Equal("10", await checkpointer.Load(CancellationToken.None));
+
+        var t0 = DateTime.UtcNow;
+        checkpointer.Update("20", t0, CancellationToken.None);
+        await checkpointer.FlushAsync(CancellationToken.None);
+        Assert.Equal("20", state.Checkpoint);
+        Assert.Null(state.SequenceNumber);
+        Assert.Null(state.EnqueuedTimeUtc);
+
+        var enqueuedTimeUtc = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        checkpointer.Update("20", sequenceNumber: 42, enqueuedTimeUtc, t0.AddSeconds(5), CancellationToken.None);
+        await checkpointer.FlushAsync(CancellationToken.None);
+
+        Assert.Equal("20", state.Checkpoint);
+        Assert.Equal(42, state.SequenceNumber);
+        Assert.Equal(enqueuedTimeUtc, state.EnqueuedTimeUtc);
+        await storage.Received(2).WriteStateAsync(Arg.Any<CancellationToken>());
+    }
+
+    private sealed class TransientStorageErrorGrain(string initialCheckpoint, OrleansException failure)
+        : IStreamCheckpointerGrain, IWatermarkStreamCheckpointerGrain
+    {
+        public int LegacyUpdateCalls { get; private set; }
+        public int WatermarkUpdateCalls { get; private set; }
+
+        public ValueTask<string> Load(CancellationToken cancellationToken)
+            => ValueTask.FromResult(initialCheckpoint);
+
+        public ValueTask<string> Update(string offset, string expectedCheckpoint, CancellationToken cancellationToken)
+        {
+            LegacyUpdateCalls++;
+            return ValueTask.FromResult(offset);
+        }
+
+        public ValueTask<StreamCheckpointWatermark> LoadWithWatermark(CancellationToken cancellationToken)
+            => ValueTask.FromResult(new StreamCheckpointWatermark(initialCheckpoint, null, null));
+
+        public ValueTask<StreamCheckpointWatermark> UpdateWithWatermark(
+            string offset,
+            long? sequenceNumber,
+            DateTimeOffset? enqueuedTimeUtc,
+            string expectedCheckpoint,
+            CancellationToken cancellationToken)
+        {
+            WatermarkUpdateCalls++;
+            return ValueTask.FromException<StreamCheckpointWatermark>(failure);
+        }
+    }
+
     private sealed class WatermarkThrowingLegacyGrain(string initialCheckpoint)
         : IStreamCheckpointerGrain, IWatermarkStreamCheckpointerGrain
     {

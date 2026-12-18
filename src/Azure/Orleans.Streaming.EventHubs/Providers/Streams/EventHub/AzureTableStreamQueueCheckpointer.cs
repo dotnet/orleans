@@ -154,17 +154,36 @@ namespace Orleans.Streams
 
             lock (_lock)
             {
-                if (string.Equals(_latestCheckpoint, offset, StringComparison.Ordinal)
-                    || ((_checkpointComparer is not null || sequenceNumber.HasValue || _latestSequenceNumber.HasValue)
-                        && !string.IsNullOrEmpty(_latestCheckpoint)
-                        && StreamCheckpointWatermarkComparer.Compare(
-                            offset,
-                            sequenceNumber,
-                            enqueuedTimeUtc,
-                            _latestCheckpoint,
-                            _latestSequenceNumber,
-                            _latestEnqueuedTimeUtc,
-                            _checkpointComparer) <= 0))
+                if (string.Equals(_latestCheckpoint, offset, StringComparison.Ordinal))
+                {
+                    _latestSequenceNumber ??= sequenceNumber;
+                    _latestEnqueuedTimeUtc ??= enqueuedTimeUtc;
+
+                    if ((string.Equals(_persistedCheckpoint, offset, StringComparison.Ordinal)
+                            && _persistedSequenceNumber == _latestSequenceNumber
+                            && _persistedEnqueuedTimeUtc == _latestEnqueuedTimeUtc)
+                        || (_throttleSavesUntilUtc.HasValue
+                            && (_throttleSavesUntilUtc.Value > utcNow || !_inProgressSave.IsCompleted)))
+                    {
+                        return;
+                    }
+
+                    _throttleSavesUntilUtc = utcNow + _persistInterval;
+                    _inProgressSave = Save(offset, _latestSequenceNumber, _latestEnqueuedTimeUtc);
+                    _inProgressSave.Ignore();
+                    return;
+                }
+
+                if ((_checkpointComparer is not null || sequenceNumber.HasValue || _latestSequenceNumber.HasValue)
+                    && !string.IsNullOrEmpty(_latestCheckpoint)
+                    && StreamCheckpointWatermarkComparer.Compare(
+                        offset,
+                        sequenceNumber,
+                        enqueuedTimeUtc,
+                        _latestCheckpoint,
+                        _latestSequenceNumber,
+                        _latestEnqueuedTimeUtc,
+                        _checkpointComparer) <= 0)
                 {
                     return;
                 }

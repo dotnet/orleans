@@ -32,6 +32,7 @@ public sealed class StreamQueueCheckpointer : IStreamQueueCheckpointer<string>
     private StreamCheckpointStoreState _persistedState = new(string.Empty, string.Empty);
     private long? _persistedSequenceNumber;
     private DateTimeOffset? _persistedEnqueuedTimeUtc;
+    private bool _persistsWatermark;
     private Task _inProgressSave = Task.CompletedTask;
     private DateTime? _throttleSavesUntilUtc;
 
@@ -95,6 +96,7 @@ public sealed class StreamQueueCheckpointer : IStreamQueueCheckpointer<string>
             _persistedState = state;
             _persistedSequenceNumber = sequenceNumber;
             _persistedEnqueuedTimeUtc = enqueuedTimeUtc;
+            _persistsWatermark = _store is IWatermarkStreamCheckpointStore;
         }
 
         return state.Checkpoint;
@@ -124,7 +126,13 @@ public sealed class StreamQueueCheckpointer : IStreamQueueCheckpointer<string>
         {
             if (string.Equals(_latestCheckpoint, offset, StringComparison.Ordinal))
             {
-                if (string.Equals(_persistedState.Checkpoint, offset, StringComparison.Ordinal)
+                _latestSequenceNumber ??= sequenceNumber;
+                _latestEnqueuedTimeUtc ??= enqueuedTimeUtc;
+
+                if ((string.Equals(_persistedState.Checkpoint, offset, StringComparison.Ordinal)
+                        && (!_persistsWatermark
+                            || (_persistedSequenceNumber == _latestSequenceNumber
+                                && _persistedEnqueuedTimeUtc == _latestEnqueuedTimeUtc)))
                     || !_inProgressSave.IsCompleted
                     || (_throttleSavesUntilUtc.HasValue && _throttleSavesUntilUtc.Value > utcNow))
                 {
@@ -203,7 +211,10 @@ public sealed class StreamQueueCheckpointer : IStreamQueueCheckpointer<string>
                     continue;
                 }
 
-                if (string.Equals(_persistedState.Checkpoint, _latestCheckpoint, StringComparison.Ordinal))
+                if (string.Equals(_persistedState.Checkpoint, _latestCheckpoint, StringComparison.Ordinal)
+                    && (!_persistsWatermark
+                        || (_persistedSequenceNumber == _latestSequenceNumber
+                            && _persistedEnqueuedTimeUtc == _latestEnqueuedTimeUtc)))
                 {
                     return;
                 }
@@ -253,6 +264,12 @@ public sealed class StreamQueueCheckpointer : IStreamQueueCheckpointer<string>
                 _persistedEnqueuedTimeUtc = persistedEnqueuedTimeUtc;
                 if (string.Equals(persistedState.Checkpoint, checkpoint, StringComparison.Ordinal))
                 {
+                    if ((sequenceNumber.HasValue && !persistedSequenceNumber.HasValue)
+                        || (enqueuedTimeUtc.HasValue && !persistedEnqueuedTimeUtc.HasValue))
+                    {
+                        _persistsWatermark = false;
+                    }
+
                     return;
                 }
 
