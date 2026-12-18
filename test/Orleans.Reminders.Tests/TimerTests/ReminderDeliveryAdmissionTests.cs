@@ -23,6 +23,156 @@ public class ReminderDeliveryAdmissionTests
     private static readonly TimeSpan Period = TimeSpan.FromMinutes(1);
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Reacquisition_ResumesAfterTheDrainingOccurrenceUnlessTheScheduleChanged(bool replace)
+    {
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        cancellation.CancelAfter(TestConstants.InitTimeout);
+        await using var test = new DeliveryTest();
+        await test.InitializeAsync(cancellation.Token);
+        var observer = test.Clock.DiagnosticObserver;
+        test.Late.Completion.SetResult();
+        await test.RegisterAsync(AdmittedReminder, TimeSpan.FromSeconds(1), cancellation.Token);
+        await test.Clock.AdvanceAsync(TimeSpan.FromSeconds(1), cancellation.Token);
+        await test.Admitted.Entered.Task.WaitAsync(cancellation.Token);
+
+        // Reacquire at the exact tick boundary and keep the old callback blocked until the
+        // marker proves that the reacquisition snapshot has been applied.
+        var full = RangeFactory.CreateFullRange();
+        var empty = RangeFactory.CreateRange([]);
+        var release = test.Service.TestOnlyChangeRange(full, empty, increased: false);
+        await test.QueueAsync(() => Task.CompletedTask).WaitAsync(cancellation.Token);
+        if (replace)
+        {
+            await test.Table.UpsertRow(new ReminderEntry
+            {
+                GrainId = test.GrainId,
+                ReminderName = AdmittedReminder,
+                StartAt = test.Clock.UtcNow.UtcDateTime,
+                Period = Period,
+            }, cancellation.Token);
+        }
+
+        await test.Table.UpsertRow(new ReminderEntry
+        {
+            GrainId = test.GrainId,
+            ReminderName = LateReminder,
+            StartAt = test.Clock.UtcNow.UtcDateTime.AddSeconds(1),
+            Period = Period,
+        }, cancellation.Token);
+        var reacquire = test.Service.TestOnlyChangeRange(empty, full, increased: true);
+        await observer.WaitForLocalReminderScheduleAsync(test.GrainId, LateReminder, cancellation.Token);
+        Assert.False(release.IsCompleted);
+        test.Admitted.Completion.SetResult();
+        await Task.WhenAll(release, reacquire).WaitAsync(cancellation.Token);
+        await observer.WaitForLocalReminderScheduleAsync(test.GrainId, AdmittedReminder, cancellation.Token);
+
+        await test.Clock.AdvanceAsync(TimeSpan.FromSeconds(1), cancellation.Token);
+        await test.Late.Entered.Task.WaitAsync(cancellation.Token);
+        var expected = replace ? 2 : 1;
+        await observer.WaitForTickCountAsync(test.GrainId, expected, cancellation.Token, AdmittedReminder);
+        Assert.Equal(expected, test.Admitted.CallCount);
+        await test.Clock.AdvanceAsync(Period - TimeSpan.FromSeconds(1), cancellation.Token);
+        await observer.WaitForTickCountAsync(test.GrainId, expected + 1, cancellation.Token, AdmittedReminder);
+        Assert.Equal(expected + 1, test.Admitted.CallCount);
+    }
+
+    [Fact]
+    public async Task Refresh_DefersEvictedReminderUntilItsPreviousDeliveryFinishes()
+    {
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        cancellation.CancelAfter(TestConstants.InitTimeout);
+        await using var test = new DeliveryTest(loadingWindow: TimeSpan.FromSeconds(40));
+        await test.InitializeAsync(cancellation.Token);
+        var observer = test.Clock.DiagnosticObserver;
+        test.Late.Completion.SetResult();
+        await test.RegisterAsync(AdmittedReminder, TimeSpan.FromSeconds(1), cancellation.Token);
+        await test.Clock.AdvanceAsync(TimeSpan.FromSeconds(1), cancellation.Token);
+        await test.Admitted.Entered.Task.WaitAsync(cancellation.Token);
+
+        // At t=2 the next tick at t=61 is outside the loading window. A second name
+        // in the same snapshot lets us observe the read without waiting for the drain.
+        await test.Clock.AdvanceAsync(TimeSpan.FromSeconds(1), cancellation.Token);
+        var eviction = await RefreshWithMarkerAsync("eviction", TimeSpan.FromSeconds(30));
+        Assert.False(eviction.IsCompleted);
+
+        await test.Clock.AdvanceAsync(TimeSpan.FromSeconds(39), cancellation.Token);
+        var reload = await RefreshWithMarkerAsync("reload", TimeSpan.FromSeconds(21));
+        await test.Clock.AdvanceAsync(TimeSpan.FromSeconds(21), cancellation.Token);
+        await observer.WaitForTickCountAsync(test.GrainId, 1, cancellation.Token, "reload");
+        Assert.Equal(1, test.Admitted.CallCount);
+        Assert.Equal(1, observer.GetLocalStartCount(test.GrainId, AdmittedReminder));
+
+        // At t=82 the next occurrence at t=121 is in the window again. Release the first
+        // callback only after the read, so it must resume the pending schedule itself.
+        await test.Clock.AdvanceAsync(TimeSpan.FromSeconds(20), cancellation.Token);
+        var following = await RefreshWithMarkerAsync("following", TimeSpan.FromSeconds(10));
+        Assert.Equal(1, observer.GetLocalStartCount(test.GrainId, AdmittedReminder));
+        test.Admitted.Completion.SetResult();
+        await Task.WhenAll(eviction, reload, following).WaitAsync(cancellation.Token);
+        Assert.Equal(2, observer.GetLocalStartCount(test.GrainId, AdmittedReminder));
+        await observer.WaitForLocalReminderScheduleAsync(test.GrainId, AdmittedReminder, cancellation.Token);
+        await test.Clock.AdvanceAsync(TimeSpan.FromSeconds(38), cancellation.Token);
+        Assert.Equal(1, test.Admitted.CallCount);
+        await test.Clock.AdvanceAsync(TimeSpan.FromSeconds(1), cancellation.Token);
+        await observer.WaitForTickCountAsync(test.GrainId, 2, cancellation.Token, AdmittedReminder);
+        Assert.Equal(2, test.Admitted.CallCount);
+
+        async Task<Task> RefreshWithMarkerAsync(string name, TimeSpan dueTime)
+        {
+            await test.Table.UpsertRow(new ReminderEntry
+            {
+                GrainId = test.GrainId,
+                ReminderName = name,
+                StartAt = test.Clock.UtcNow.UtcDateTime.Add(dueTime),
+                Period = Period,
+            }, cancellation.Token);
+            var refresh = test.Service.TestOnlyRefresh();
+            await observer.WaitForLocalReminderScheduleAsync(test.GrainId, name, cancellation.Token);
+            return refresh;
+        }
+    }
+
+    [Fact]
+    public async Task Refresh_DrainsRemovedDeliveryWithoutBlockingNextRange()
+    {
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        cancellation.CancelAfter(TestConstants.InitTimeout);
+        await using var test = new DeliveryTest();
+        await test.InitializeAsync(cancellation.Token);
+        var hash = test.GrainId.GetUniformHashCode();
+        var other = GrainId.Create("test", "new-owner");
+        var otherHash = other.GetUniformHashCode();
+        var ranges = RangeFactory.CreateRange([
+            RangeFactory.CreateRange(unchecked(hash - 1), hash),
+            RangeFactory.CreateRange(unchecked(otherHash - 1), otherHash)]);
+        await test.Service.TestOnlyChangeRange(RangeFactory.CreateFullRange(), ranges, increased: false);
+        await test.RegisterAsync(AdmittedReminder, TimeSpan.FromSeconds(1), cancellation.Token);
+        await test.Clock.AdvanceAsync(TimeSpan.FromSeconds(1), cancellation.Token);
+        await test.Admitted.Entered.Task.WaitAsync(cancellation.Token);
+        await test.Service.TestOnlyRefresh().WaitAsync(cancellation.Token);
+
+        var existing = Assert.Single((await test.Table.ReadRows(test.GrainId, cancellation.Token)).Reminders);
+        Assert.True(await test.Table.RemoveRow(test.GrainId, AdmittedReminder, existing.ETag!, cancellation.Token));
+        await test.Table.UpsertRow(new ReminderEntry
+        {
+            GrainId = other,
+            ReminderName = LateReminder,
+            StartAt = test.Clock.UtcNow.UtcDateTime.Add(Period),
+            Period = Period,
+        }, cancellation.Token);
+
+        var refresh = test.Service.TestOnlyRefresh();
+        await test.Clock.DiagnosticObserver.WaitForLocalReminderScheduleAsync(other, LateReminder, cancellation.Token)
+            .WaitAsync(TimeSpan.FromSeconds(5), cancellation.Token);
+        Assert.False(refresh.IsCompleted);
+        test.Admitted.Completion.SetResult();
+        await refresh.WaitAsync(cancellation.Token);
+        Assert.Equal(0, test.Clock.DiagnosticObserver.GetActiveReminderCount(test.GrainId, AdmittedReminder));
+    }
+
+    [Theory]
     [InlineData(DeliveryOutcome.Success)]
     [InlineData(DeliveryOutcome.Failure)]
     [InlineData(DeliveryOutcome.Canceled)]
@@ -236,13 +386,18 @@ public class ReminderDeliveryAdmissionTests
     {
         private readonly InProcessTestCluster _cluster;
 
-        public DeliveryTest()
+        public DeliveryTest(TimeSpan? loadingWindow = null)
         {
             var builder = new InProcessTestClusterBuilder(1);
             Clock = builder.AddReminderTestClock();
             builder.ConfigureSilo((_, siloBuilder) =>
             {
                 siloBuilder.UseInMemoryReminderService();
+                if (loadingWindow is { } window)
+                {
+                    siloBuilder.Configure<ReminderOptions>(options => options.ReminderLoadingWindow = window);
+                }
+
                 siloBuilder.AddOutgoingGrainCallFilter(async context =>
                 {
                     if (context.TargetId == GrainId && context.InterfaceMethod.DeclaringType == typeof(IRemindable))
@@ -265,6 +420,7 @@ public class ReminderDeliveryAdmissionTests
         public ReminderTestClock Clock { get; }
         public DiagnosticEventCollector Diagnostics { get; } = new(ReminderEvents.ListenerName);
         public LocalReminderService Service { get; private set; } = null!;
+        public IReminderTable Table => Assert.Single(_cluster.Silos).ServiceProvider.GetRequiredService<IReminderTable>();
 
         public async Task InitializeAsync(CancellationToken cancellationToken)
         {
