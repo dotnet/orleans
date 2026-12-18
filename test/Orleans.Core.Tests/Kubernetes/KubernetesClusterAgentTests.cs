@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.IO.Pipelines;
 using System.Net;
 using System.Net.Http;
 using System.Runtime.CompilerServices;
@@ -141,20 +142,127 @@ public class KubernetesClusterAgentTests
         Assert.Equal(0, fixture.Accessor.PauseMonitoringSemaphore.CurrentCount);
     }
 
+    [Fact]
+    public async Task StartupPublishesMonitoringTaskBeforeReturning()
+    {
+        await using var fixture = new Fixture(startDirectMonitor: false);
+        var startupContext = new AsyncLocal<object> { Value = new object() };
+        object? monitorContext = startupContext.Value;
+        fixture.MonitoringStarted = () => monitorContext = startupContext.Value;
+
+        await fixture.Accessor.Start(TestContext.Current.CancellationToken);
+
+        var monitoring = Assert.IsAssignableFrom<Task>(fixture.Accessor.MonitoringTask);
+        await fixture.Publish((LocalSilo, SiloStatus.Active));
+        await fixture.WatchStarted.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        Assert.Null(monitorContext);
+        Assert.False(monitoring.IsCompleted);
+        await fixture.Agent.OnStop(TestContext.Current.CancellationToken);
+        Assert.True(monitoring.IsCompletedSuccessfully);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task ShutdownCancelsInlineThenObservesMonitoringDrain(bool deadlineExpired, bool releasePodsLast)
+    {
+        await using var fixture = new Fixture(startDirectMonitor: false);
+        await fixture.Accessor.Start(TestContext.Current.CancellationToken);
+        var membership = new MonitorDrain();
+        var pods = new MonitorDrain();
+        fixture.MembershipDrain = membership;
+        var callbackCount = 0;
+        var callbackThread = 0;
+        var monitoringDuringCancellation = false;
+        fixture.CancellationCallback = () =>
+        {
+            callbackCount++;
+            callbackThread = Environment.CurrentManagedThreadId;
+            monitoringDuringCancellation = fixture.Accessor.IsMonitoringEnabled;
+        };
+        try
+        {
+            await fixture.Publish((LocalSilo, SiloStatus.Active), (OtherSilo, SiloStatus.Active));
+            await fixture.DeleteOtherPod(pods);
+
+            var callingThread = Environment.CurrentManagedThreadId;
+            var stop = fixture.Agent.OnStop(deadlineExpired
+                ? new CancellationToken(canceled: true)
+                : TestContext.Current.CancellationToken);
+
+            Assert.Equal(1, callbackCount);
+            Assert.Equal(callingThread, callbackThread);
+            Assert.True(monitoringDuringCancellation);
+            Assert.False(fixture.Accessor.IsMonitoringEnabled);
+            await membership.Started.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+
+            if (deadlineExpired)
+            {
+                await stop.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+                stop = fixture.Agent.OnStop(TestContext.Current.CancellationToken);
+            }
+
+            var (first, last) = releasePodsLast ? (membership, pods) : (pods, membership);
+            await first.ReleaseAsync();
+            Assert.False(fixture.Accessor.MonitoringTask.IsCompleted);
+            Assert.False(stop.IsCompleted);
+
+            await last.ReleaseAsync();
+            await stop.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            Assert.True(fixture.Accessor.MonitoringTask.IsCompletedSuccessfully);
+            Assert.Equal(1, callbackCount);
+        }
+        finally
+        {
+            membership.Release();
+            pods.Release();
+        }
+    }
+
+    private sealed class MonitorDrain
+    {
+        private readonly TaskCompletionSource _started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Let the monitor resume inline before the test checks the join.
+        private readonly TaskCompletionSource _release = new();
+        private readonly TaskCompletionSource _drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task Started => _started.Task;
+
+        public async Task WaitAsync()
+        {
+            _started.SetResult();
+            await _release.Task;
+            _drained.SetResult();
+        }
+
+        public void Release() => _release.TrySetResult();
+
+        public Task ReleaseAsync()
+        {
+            Release();
+            return _drained.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        }
+    }
+
     private sealed class Fixture : IAsyncDisposable
     {
         private readonly Channel<(ClusterMembershipSnapshot Snapshot, TaskCompletionSource Processed)> _updates =
             Channel.CreateUnbounded<(ClusterMembershipSnapshot, TaskCompletionSource)>();
         private readonly Task _monitor;
         private readonly IClusterMembershipService _membership = Substitute.For<IClusterMembershipService>();
-        private readonly PodDeletionHandler _handler = new();
+        private readonly PodHandler _handler = new();
         private long _version;
 
         public KubernetesClusterAgent Agent { get; }
         public KubernetesClusterAgent.TestAccessor Accessor { get; }
         public List<string> DeletedPods => _handler.DeletedPods;
+        public Task WatchStarted => _handler.WatchStarted.Task;
+        public Action? MonitoringStarted { get; set; }
+        public Action? CancellationCallback { get; set; }
+        public MonitorDrain? MembershipDrain { get; set; }
 
-        public Fixture(SiloAddress? localSilo = null, int maxAgents = 2, bool deleteDefunctPods = false)
+        public Fixture(SiloAddress? localSilo = null, int maxAgents = 2, bool deleteDefunctPods = false, bool startDirectMonitor = true)
         {
             _membership.CurrentSnapshot.Returns(Snapshot());
             _membership.MembershipUpdates.Returns(GetMembershipUpdates());
@@ -177,7 +285,21 @@ public class KubernetesClusterAgentTests
                 localDetails,
                 [_handler]);
             Accessor = new KubernetesClusterAgent.TestAccessor(Agent);
-            _monitor = Accessor.MonitorOrleansClustering();
+            _monitor = startDirectMonitor ? Accessor.MonitorOrleansClustering() : Task.CompletedTask;
+        }
+
+        public async Task DeleteOtherPod(MonitorDrain drain)
+        {
+            // Hold the pod monitor in its own work, since canceling the watch can detach the HTTP request.
+            _membership.TryKill(OtherSilo).Returns(async _ =>
+            {
+                await drain.WaitAsync();
+                return true;
+            });
+            await _handler.Watch.Writer.WriteAsync(
+                "{\"type\":\"DELETED\",\"object\":{\"metadata\":{\"name\":\"other\"}}}\n"u8.ToArray(),
+                TestContext.Current.CancellationToken);
+            await drain.Started.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
         }
 
         public async Task Publish(params (SiloAddress Silo, SiloStatus Status)[] members)
@@ -198,10 +320,22 @@ public class KubernetesClusterAgentTests
         private async IAsyncEnumerable<ClusterMembershipSnapshot> GetMembershipUpdates(
             [EnumeratorCancellation] CancellationToken cancellationToken = default)
         {
-            await foreach (var (snapshot, processed) in _updates.Reader.ReadAllAsync(cancellationToken))
+            MonitoringStarted?.Invoke();
+            using var registration = cancellationToken.Register(() => CancellationCallback?.Invoke());
+            try
             {
-                yield return snapshot;
-                processed.SetResult();
+                await foreach (var (snapshot, processed) in _updates.Reader.ReadAllAsync(cancellationToken))
+                {
+                    yield return snapshot;
+                    processed.SetResult();
+                }
+            }
+            finally
+            {
+                if (MembershipDrain is { } drain)
+                {
+                    await drain.WaitAsync();
+                }
             }
         }
 
@@ -209,16 +343,42 @@ public class KubernetesClusterAgentTests
         {
             await Agent.OnStop(TestContext.Current.CancellationToken);
             await _monitor.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            await _handler.Watch.Writer.CompleteAsync();
             _handler.Dispose();
         }
     }
 
-    private sealed class PodDeletionHandler : DelegatingHandler
+    private sealed class PodHandler : DelegatingHandler
     {
         public List<string> DeletedPods { get; } = [];
+        public TaskCompletionSource WatchStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Pipe Watch { get; } = new();
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            if (request.Method == HttpMethod.Get)
+            {
+                if (request.RequestUri!.Query.Contains("watch=true", StringComparison.OrdinalIgnoreCase))
+                {
+                    WatchStarted.SetResult();
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        RequestMessage = request,
+                        Content = new StreamContent(Watch.Reader.AsStream())
+                    });
+                }
+
+                var content = request.RequestUri.AbsolutePath.EndsWith("/pods", StringComparison.Ordinal)
+                    ? """{"items":[]}"""
+                    : """{"metadata":{"name":"local","labels":{}}}""";
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { RequestMessage = request, Content = new StringContent(content) });
+            }
+
+            if (request.Method == HttpMethod.Patch)
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { RequestMessage = request, Content = new StringContent("{}") });
+            }
+
             Assert.Equal(HttpMethod.Delete, request.Method);
             DeletedPods.Add(request.RequestUri!.AbsolutePath);
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}") });
