@@ -24,6 +24,7 @@ public sealed class ProducerSerializerContextTests
                 [Orleans.Id(0)] public System.Collections.Generic.List<int> Values { get; set; }
             }
             [Orleans.GeneratedContextType<Payload>]
+            [Orleans.GeneratedContextType<System.Collections.Generic.List<int>>]
             public partial class ExportedContext : Orleans.Serialization.GeneratedContext { }
             """, $"ContextProducer{Guid.NewGuid():N}");
         var (producerOutput, producerResult) = Generate(producer);

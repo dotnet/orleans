@@ -33,6 +33,7 @@ public sealed class LinkedSerializerContextTests
         }
         [Orleans.GeneratedContextType<Payload<int>>]
         [Orleans.GeneratedContextType<Identified>]
+        [Orleans.GeneratedContextType<System.Collections.Generic.List<int>>]
         public partial class ExportedContext : Orleans.Serialization.GeneratedContext { }
         """;
 
@@ -46,6 +47,7 @@ public sealed class LinkedSerializerContextTests
             [Orleans.Id(3)] public Producer.Identified Identified { get; set; }
         }
         [Orleans.GeneratedContextType<Envelope>]
+        [Orleans.GeneratedContextType<System.Collections.Generic.List<System.Collections.Generic.Dictionary<string, Producer.Payload<int>[]>>>]
         [Orleans.GeneratedContextImport<Producer.ExportedContext>]
         public partial class ConsumerContext : Orleans.Serialization.GeneratedContext { }
         """;
@@ -487,6 +489,7 @@ public sealed class LinkedSerializerContextTests
             public sealed class Local
             { [Orleans.Id(0)] public Producer.Payload<{{argument}}> Value { get; set; } }
             [Orleans.GeneratedContextType<Local>]
+            [Orleans.GeneratedContextType<Producer.Payload<{{argument}}>>]
             {{included}}
             public partial class ConsumerContext : Orleans.Serialization.GeneratedContext { }
             """, Reference(producer, "ref")));
@@ -513,6 +516,8 @@ public sealed class LinkedSerializerContextTests
                 [field: Orleans.Id(3)] public Node[][] Nested { get; set; }
             }
             [Orleans.GeneratedContextType<Node>]
+            [Orleans.GeneratedContextType<System.Collections.Generic.List<Node>>]
+            [Orleans.GeneratedContextType<Node[][]>]
             public partial class NodeContext : Orleans.Serialization.GeneratedContext { }
             """);
         var (output, result) = Generate(await Compile(RuntimeUsings + $$"""
@@ -525,6 +530,7 @@ public sealed class LinkedSerializerContextTests
             }
             [Orleans.GeneratedContextType<System.Collections.Generic.List<Producer.Node>>]
             [Orleans.GeneratedContextType<Box<Producer.Node>>]
+            [Orleans.GeneratedContextType<Producer.Node[][]>]
             [Orleans.GeneratedContextImport<Producer.NodeContext>]
             public partial class ConsumerContext : Orleans.Serialization.GeneratedContext { }
             public static class RuntimeProof

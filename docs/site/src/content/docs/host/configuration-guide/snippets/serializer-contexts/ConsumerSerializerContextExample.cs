@@ -7,6 +7,7 @@ namespace Documentation.SerializerContexts;
 #region serializer_context_link
 [GeneratedContextImport<ApplicationSerializerContext>]
 [GeneratedContextType<ApplicationEnvelope>]
+[GeneratedContextType<List<DocumentationPayload<int>>>]
 public partial class ConsumerSerializerContext : GeneratedContext;
 
 [GenerateSerializer]

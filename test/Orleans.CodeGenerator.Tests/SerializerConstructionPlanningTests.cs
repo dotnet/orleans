@@ -115,27 +115,19 @@ public sealed class SerializerConstructionPlanningTests
     }
 
     [Theory]
-    [InlineData(1024, true)]
-    [InlineData(1025, false)]
-    public async Task ConstructionPlanningPreservesClosedGraphBound(int typeCount, bool accepted)
+    [InlineData(1024)]
+    [InlineData(1025)]
+    public async Task ConstructionPlanningRegistersLargeDeclaredGraphs(int typeCount)
     {
         var source = string.Join("\n", Enumerable.Range(0, typeCount)
             .Select(static index => $"[Orleans.GenerateSerializer] public sealed class Payload{index} {{ }}"));
         var compilation = await TestCompilationHelper.CreateCompilation(source);
         var services = new GeneratorServices(compilation, new CodeGeneratorOptions());
         var roots = compilation.Assembly.GlobalNamespace.GetTypeMembers();
-        Assert.Equal(accepted, SerializerFactoryGenerator.TryCreate(services, roots, [], TestContext.Current.CancellationToken, out var graph, out var failure));
-        if (accepted)
-        {
-            Assert.Null(failure);
-            Assert.Equal(typeCount, graph!.Registrations.Count);
-            Assert.Equal(typeCount, graph.ConfigurationStatements.Split("options.AddSerializer<", StringSplitOptions.None).Length - 1);
-        }
-        else
-        {
-            Assert.Null(graph);
-            Assert.Equal("the dependency graph exceeds 1024 closed types; declare a finite serialization graph", failure!.Reason);
-        }
+        Assert.True(SerializerFactoryGenerator.TryCreate(services, roots, [], TestContext.Current.CancellationToken, out var graph, out var failure));
+        Assert.Null(failure);
+        Assert.Equal(typeCount, graph!.Registrations.Count);
+        Assert.Equal(typeCount, graph.ConfigurationStatements.Split("options.AddSerializer<", StringSplitOptions.None).Length - 1);
     }
 
     private static ClassDeclarationSyntax? ParseClass(string? declaration)

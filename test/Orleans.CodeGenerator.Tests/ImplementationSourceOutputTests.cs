@@ -200,8 +200,8 @@ public sealed class ImplementationSourceOutputTests
         Assert.Empty(producerResult.GeneratedSources);
 
         var attributes = unsupportedRootFirst
-            ? $"[Orleans.GeneratedContextType<{unsupportedRoot}>][Orleans.GeneratedContextType<Producer.Payload>]"
-            : $"[Orleans.GeneratedContextType<Producer.Payload>][Orleans.GeneratedContextType<{unsupportedRoot}>]";
+            ? $"[Orleans.GeneratedContextType<{unsupportedRoot}>][Orleans.GeneratedContextType<Producer.Payload>][Orleans.GeneratedContextType<System.IO.Stream>]"
+            : $"[Orleans.GeneratedContextType<Producer.Payload>][Orleans.GeneratedContextType<{unsupportedRoot}>][Orleans.GeneratedContextType<System.IO.Stream>]";
         var consumer = await TestCompilationHelper.CreateCompilation(
             $$"""
             [Orleans.GenerateSerializer]
@@ -244,6 +244,7 @@ public sealed class ImplementationSourceOutputTests
         var consumer = await TestCompilationHelper.CreateCompilation(
             """
             [Orleans.GeneratedContextType<Producer.Payload>]
+            [Orleans.GeneratedContextType<System.IO.Stream>]
             public partial class ConsumerContext : Orleans.Serialization.GeneratedContext { }
             """,
             "Consumer",
