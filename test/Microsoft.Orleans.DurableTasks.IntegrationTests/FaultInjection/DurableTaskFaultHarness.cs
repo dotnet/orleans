@@ -238,7 +238,7 @@ internal sealed class DurableTaskFaultHarness : IAsyncLifetime
         {
             _listener = new()
             {
-                ShouldListenTo = static source => source.Name == ActivitySources.DurableJobsActivitySourceName,
+                ShouldListenTo = static source => source.Name == ActivitySources.DurableActivitySourceName,
                 Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
                 ActivityStopped = OnActivityStopped,
             };

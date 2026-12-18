@@ -1118,6 +1118,7 @@ namespace UnitTests.General
                 (ActivitySources.RuntimeGrainSource, "Microsoft.Orleans.Runtime"),
                 (ActivitySources.LifecycleGrainSource, "Microsoft.Orleans.Lifecycle"),
                 (ActivitySources.StorageGrainSource, "Microsoft.Orleans.Storage"),
+                (ActivitySources.DurableSource, "Microsoft.Orleans.Durable"),
             };
 
             foreach (var (source, name) in sourcesToTest)

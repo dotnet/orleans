@@ -38,6 +38,22 @@ public class ActivityPropagationGrainCallFilterTests
         Assert.Empty(activity.TagObjects);
     }
 
+    [Theory, TestCategory("BVT")]
+    [InlineData("Orleans.Durable", true)]
+    [InlineData("Orleans.Durable.Jobs", true)]
+    [InlineData("Orleans.Durable.Messaging", true)]
+    [InlineData("Orleans.Durable.Tasks.Protocol", true)]
+    [InlineData("Orleans.Durable.Http", true)]
+    [InlineData("Orleans.DurableJobs", false)]
+    [InlineData("Orleans", false)]
+    [InlineData("Orleans.Runtime", false)]
+    [InlineData("MyApp.Orleans.Durable", false)]
+    [InlineData(null, false)]
+    public void IsDurableNamespace_MatchesOnlyTheDurableNamespaceAndItsChildren(string? interfaceNamespace, bool expected)
+    {
+        Assert.Equal(expected, ActivityPropagationGrainCallFilter.IsDurableNamespace(interfaceNamespace));
+    }
+
     private static IGrainCallContext CreateContext()
     {
         var request = Substitute.For<IInvokable>();

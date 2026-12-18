@@ -1578,7 +1578,10 @@ namespace Orleans.Diagnostics
     {
         public const string AllActivitySourceName = "Microsoft.Orleans.*";
         public const string ApplicationGrainActivitySourceName = "Microsoft.Orleans.Application";
-        public const string DurableJobsActivitySourceName = "Microsoft.Orleans.DurableJobs";
+        public const string DurableActivitySourceName = "Microsoft.Orleans.Durable";
+        [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+        [System.Obsolete("Durable jobs spans are emitted by DurableActivitySourceName. This constant now has the same value.")]
+        public const string DurableJobsActivitySourceName = "Microsoft.Orleans.Durable";
         public const string LifecycleActivitySourceName = "Microsoft.Orleans.Lifecycle";
         public const string RuntimeActivitySourceName = "Microsoft.Orleans.Runtime";
         public const string StorageActivitySourceName = "Microsoft.Orleans.Storage";

@@ -103,7 +103,7 @@ public static class Extensions
                     .AddSource("Microsoft.Orleans.Lifecycle")
                     .AddSource("Microsoft.Orleans.Runtime")
                     .AddSource("Microsoft.Orleans.Storage")
-                    .AddSource("Microsoft.Orleans.DurableJobs")
+                    .AddSource("Microsoft.Orleans.Durable")
                     .AddSource("Azure.*")
                     .AddAspNetCoreInstrumentation(options =>
                     {

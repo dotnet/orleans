@@ -10,6 +10,7 @@ namespace Orleans.Runtime
     {
         internal const string RpcSystem = "orleans";
         internal const string OrleansNamespacePrefix = "Orleans";
+        internal const string DurableNamespace = "Orleans.Durable";
 
         protected static ActivitySource GetActivitySource(IGrainCallContext context)
         {
@@ -33,11 +34,23 @@ namespace Orleans.Runtime
                     return ActivitySources.ApplicationGrainSource;
 
                 default:
-                    return interfaceType.Namespace?.StartsWith(OrleansNamespacePrefix, StringComparison.Ordinal) == true
+                    var interfaceNamespace = interfaceType.Namespace;
+                    if (IsDurableNamespace(interfaceNamespace))
+                    {
+                        // Durable jobs, tasks, and messaging calls carry trace context from one durable step to the next.
+                        return ActivitySources.DurableSource;
+                    }
+
+                    return interfaceNamespace?.StartsWith(OrleansNamespacePrefix, StringComparison.Ordinal) == true
                         ? ActivitySources.RuntimeGrainSource
                         : ActivitySources.ApplicationGrainSource;
             }
         }
+
+        internal static bool IsDurableNamespace(string? interfaceNamespace) =>
+            interfaceNamespace is not null
+            && interfaceNamespace.StartsWith(DurableNamespace, StringComparison.Ordinal)
+            && (interfaceNamespace.Length == DurableNamespace.Length || interfaceNamespace[DurableNamespace.Length] == '.');
 
         protected static void GetRequestContextValue(object? carrier, string fieldName, out string? fieldValue, out IEnumerable<string>? fieldValues)
         {
