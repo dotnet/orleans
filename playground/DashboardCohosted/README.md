@@ -97,5 +97,5 @@ siloBuilder.AddDashboard(options =>
 
 ## Learn More
 
-- [Orleans Dashboard Documentation](../../../src/Dashboard/Orleans.Dashboard/README.md)
+- [Orleans Dashboard Documentation](../../src/Dashboard/Orleans.Dashboard/README.md)
 - [Microsoft Orleans Documentation](https://learn.microsoft.com/dotnet/orleans/)

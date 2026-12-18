@@ -31,7 +31,7 @@ The application will:
 2. Start the dashboard web application
 3. Generate test grain activity automatically
 
-Once running, open your browser to the default ports (typically https://localhost:5001 or http://localhost:5000).
+Once running, open https://localhost:55355/ (or http://localhost:55356/).
 
 ## Code Walkthrough
 
@@ -88,7 +88,7 @@ await app.RunAsync();
 ┌────────┴────────┐
 │  Dashboard      │
 │  Web App        │
-│  (Port 5000)    │
+│  55355 / 55356  │
 └─────────────────┘
 ```
 
@@ -133,6 +133,6 @@ app.MapOrleansDashboard().RequireAuthorization();
 
 ## Learn More
 
-- [Orleans Dashboard Documentation](../../../src/Dashboard/Orleans.Dashboard/README.md)
+- [Orleans Dashboard Documentation](../../src/Dashboard/Orleans.Dashboard/README.md)
 - [Orleans Client Configuration](https://learn.microsoft.com/dotnet/orleans/host/configuration-guide/client-configuration)
 - [Microsoft Orleans Documentation](https://learn.microsoft.com/dotnet/orleans/)
