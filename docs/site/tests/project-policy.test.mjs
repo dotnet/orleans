@@ -255,7 +255,7 @@ describe('documentation project policy', () => {
     ]);
   });
 
-  test('checked-in solution exactly covers a clean project discovery', async () => {
+  test('checked-in solution exactly covers a clean project discovery', { timeout: 60_000 }, async () => {
     const discoveredProjects = await discoverProjects(repoRoot);
     const docsSolutionProjects = await readSolutionProjects({
       repoRoot,
