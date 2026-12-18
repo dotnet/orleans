@@ -154,6 +154,21 @@ namespace Orleans.Runtime
             return TryRescheduleCollection(registration, item.CollectionAgeLimit);
         }
 
+        // Keep-alive deadlines and collection tickets share the activation management clock.
+        internal DateTime UtcNow => _timeProvider.GetUtcNow().UtcDateTime;
+
+        internal void AdvanceCollection(ICollectibleGrainContext item, DateTime keepAliveUntil)
+        {
+            if (item.IsExemptFromCollection || GetCollectionRegistration(item) is not { } registration)
+            {
+                return;
+            }
+
+            var now = UtcNow;
+            var timeout = TimeSpan.FromTicks(Math.Max((keepAliveUntil - now).Ticks, item.CollectionAgeLimit.Ticks));
+            TryScheduleCollection(registration, timeout, now, throwIfExpired: false, advanceOnly: true);
+        }
+
         private bool TryRescheduleCollection(CollectionRegistration registration, TimeSpan timeout)
         {
             while (registration.TryGetScheduledTicket(out var oldTicket))
@@ -563,9 +578,9 @@ namespace Orleans.Runtime
             return (CollectionRegistration)item.GetOrSetCollectionRegistration(candidate);
         }
 
-        private bool TryScheduleCollection(CollectionRegistration registration, TimeSpan timeout, DateTime now, bool throwIfExpired)
+        private bool TryScheduleCollection(CollectionRegistration registration, TimeSpan timeout, DateTime now, bool throwIfExpired, bool advanceOnly = false)
         {
-            while (!registration.IsScheduled && !registration.IsRetired)
+            while ((advanceOnly || !registration.IsScheduled) && !registration.IsRetired)
             {
                 if (!TryMakeTicketFromTimeSpan(timeout, now, out var ticket))
                 {
@@ -578,15 +593,20 @@ namespace Orleans.Runtime
                     continue;
                 }
 
+                if (advanceOnly && registration.TryGetScheduledTicket(out var currentTicket) && currentTicket <= ticket)
+                {
+                    return false;
+                }
+
                 var bucket = GetOrCreateBucket(ticket);
-                if (registration.TrySchedule(bucket))
+                if (registration.TrySchedule(bucket, advanceOnly))
                 {
                     if (!IsExpired(ticket))
                     {
                         return true;
                     }
 
-                    registration.TryCancel();
+                    registration.TryCancel(bucket);
                     bucket.CloseForCleanup();
                 }
 
@@ -931,18 +951,25 @@ namespace Orleans.Runtime
                 }
             }
 
-            public bool TrySchedule(Bucket bucket)
+            public bool TrySchedule(Bucket bucket, bool advanceOnly)
             {
                 lock (_lock)
                 {
-                    if (_state is CollectionRegistrationState.Scheduled or CollectionRegistrationState.Retired)
+                    if (_state is CollectionRegistrationState.Retired
+                        || (_state is CollectionRegistrationState.Scheduled && (!advanceOnly || _bucket!.Ticket <= bucket.Ticket)))
                     {
+                        bucket.TryCloseIfEmpty();
                         return false;
                     }
 
                     if (!bucket.TryAdd(this))
                     {
                         return false;
+                    }
+
+                    if (_state is CollectionRegistrationState.Scheduled)
+                    {
+                        _bucket!.TryRemove(this);
                     }
 
                     _bucket = bucket;
@@ -972,6 +999,7 @@ namespace Orleans.Runtime
                 {
                     if (_state is not CollectionRegistrationState.Scheduled)
                     {
+                        bucket.TryCloseIfEmpty();
                         return false;
                     }
 
@@ -991,11 +1019,12 @@ namespace Orleans.Runtime
                 }
             }
 
-            public bool TryCancel()
+            public bool TryCancel(Bucket? expectedBucket = null)
             {
                 lock (_lock)
                 {
-                    if (_state is CollectionRegistrationState.None or CollectionRegistrationState.Retired)
+                    if (_state is CollectionRegistrationState.None or CollectionRegistrationState.Retired
+                        || (expectedBucket is not null && !ReferenceEquals(_bucket, expectedBucket)))
                     {
                         return false;
                     }
@@ -1084,6 +1113,7 @@ namespace Orleans.Runtime
                 {
                     if (_state is not CollectionRegistrationState.Claimed || !ReferenceEquals(_bucket, sourceBucket))
                     {
+                        bucket.TryCloseIfEmpty();
                         return false;
                     }
 
@@ -1101,11 +1131,14 @@ namespace Orleans.Runtime
 
         private sealed class Bucket(ActivationCollector owner, DateTime ticket)
         {
+            // The low bits count entries, including reservations by in-flight adders.
+            // Setting the sign bit permanently closes admission without losing the count.
+            private const int Closed = int.MinValue;
             private readonly ActivationCollector _owner = owner;
             private readonly DateTime _ticket = ticket;
             private ConcurrentDictionary<CollectionRegistration, byte>? _items;
             private int _activeAdders;
-            private int _closed;
+            private int _membership;
 
             public int Count => Volatile.Read(ref _items)?.Count ?? 0;
 
@@ -1116,9 +1149,10 @@ namespace Orleans.Runtime
             public bool TryAdd(CollectionRegistration registration)
             {
                 Interlocked.Increment(ref _activeAdders);
+                var added = false;
                 try
                 {
-                    if (Volatile.Read(ref _closed) != 0)
+                    if (Interlocked.Increment(ref _membership) < 0)
                     {
                         return false;
                     }
@@ -1131,8 +1165,9 @@ namespace Orleans.Runtime
                         return false;
                     }
 
-                    if (Volatile.Read(ref _closed) == 0)
+                    if (Volatile.Read(ref _membership) >= 0)
                     {
+                        added = true;
                         return true;
                     }
 
@@ -1141,28 +1176,57 @@ namespace Orleans.Runtime
                 }
                 finally
                 {
-                    if (Interlocked.Decrement(ref _activeAdders) == 0)
+                    if (!added)
                     {
-                        RemoveIfClosedAndEmpty();
+                        ReleaseMembership();
                     }
+
+                    Interlocked.Decrement(ref _activeAdders);
                 }
             }
 
             public void TryRemove(CollectionRegistration registration)
             {
-                Volatile.Read(ref _items)?.TryRemove(registration, out _);
-                RemoveIfClosedAndEmpty();
+                if (Volatile.Read(ref _items)?.TryRemove(registration, out _) == true)
+                {
+                    ReleaseMembership();
+                }
+            }
+
+            private void ReleaseMembership()
+            {
+                var remaining = Interlocked.Decrement(ref _membership);
+                if (remaining == Closed)
+                {
+                    _owner.RemoveClosedBucket(_ticket, this);
+                }
+                else if (remaining == 0)
+                {
+                    TryCloseIfEmpty();
+                }
+            }
+
+            public void TryCloseIfEmpty()
+            {
+                // A registration can reject a newly indexed bucket before TryAdd reserves membership.
+                // A racing adder either reserves the open bucket first or retries in a new one.
+                if (Interlocked.CompareExchange(ref _membership, Closed, 0) == 0)
+                {
+                    _owner.RemoveClosedBucket(_ticket, this);
+                }
             }
 
             public void CloseForCleanup()
             {
-                Interlocked.Exchange(ref _closed, 1);
-                RemoveIfClosedAndEmpty();
+                if (Interlocked.Or(ref _membership, Closed) == 0)
+                {
+                    _owner.RemoveClosedBucket(_ticket, this);
+                }
             }
 
             public IReadOnlyList<CollectionClaim> CloseAndClaimAll()
             {
-                Interlocked.Exchange(ref _closed, 1);
+                Interlocked.Or(ref _membership, Closed);
                 WaitForAdders();
                 var items = Volatile.Read(ref _items);
                 if (items is null)
@@ -1185,16 +1249,6 @@ namespace Orleans.Runtime
                 // A closed bucket keeps no dictionary storage after its claims have been extracted.
                 Volatile.Write(ref _items, null);
                 return result ?? NoClaims;
-            }
-
-            private void RemoveIfClosedAndEmpty()
-            {
-                if (Volatile.Read(ref _closed) != 0
-                    && Volatile.Read(ref _activeAdders) == 0
-                    && Volatile.Read(ref _items) is not { IsEmpty: false })
-                {
-                    _owner.RemoveClosedBucket(_ticket, this);
-                }
             }
 
             private void WaitForAdders()

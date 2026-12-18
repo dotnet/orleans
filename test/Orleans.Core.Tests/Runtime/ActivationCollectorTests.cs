@@ -104,6 +104,34 @@ namespace UnitTests.Runtime
             Assert.Equal(now.AddMinutes(5), collector.GetCollectionTicketForTesting(activation));
         }
 
+        [Theory, TestCategory("Activation")]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void TryRescheduleCollection_RetirementDuringRescheduleLeavesNoDestination(bool indefinite)
+        {
+            var now = timeProvider.GetUtcNow();
+            var clock = Substitute.For<TimeProvider>();
+            clock.GetUtcNow().Returns(now);
+            using var subject = new ActivationCollector(clock, Options.Create(new GrainCollectionOptions()),
+                NullLogger<ActivationCollector>.Instance, Substitute.For<IEnvironmentStatisticsProvider>(), CreateCatalogInstruments());
+            var empty = subject.ToString();
+            var age = indefinite ? DateTime.MaxValue - now.UtcDateTime : TimeSpan.FromMinutes(5);
+            var member = PrepareActivation(age, subject);
+            var activation = (ICollectibleGrainContext)member;
+            subject.ScheduleCollection(activation, TimeSpan.FromMinutes(1), now.UtcDateTime);
+
+            // Retire after the old ticket was read, while computing the destination.
+            clock.GetUtcNow().Returns(_ =>
+            {
+                ((IActivationWorkingSetObserver)subject).OnDeactivating(member);
+                return now;
+            }, _ => now);
+
+            Assert.False(subject.TryRescheduleCollection(activation));
+            Assert.False(subject.HasActiveCollectionRegistrationForTesting(activation));
+            Assert.Equal(empty, subject.ToString());
+        }
+
         [Fact, TestCategory("Activation")]
         public void CollectionTicket_FollowsBucketAcrossScheduleCancelAndRetire()
         {
@@ -245,6 +273,132 @@ namespace UnitTests.Runtime
                 releaseFirstClaim.Set();
                 releaseSecondClaim.Set();
                 await Task.WhenAll(firstScan, secondScan).WaitAsync(timeout, CancellationToken.None);
+            }
+        }
+
+        [Fact, TestCategory("Activation")]
+        public void AdvanceCollection_ReleasesVacatedBuckets()
+        {
+            var observer = (IActivationWorkingSetObserver)collector;
+            var member = PrepareActivation(1, collector);
+            var activation = (ICollectibleGrainContext)member;
+            var now = timeProvider.GetUtcNow().UtcDateTime;
+            var empty = collector.ToString();
+            observer.OnAdded(member);
+            var singleBucket = collector.ToString();
+            Assert.True(collector.TryCancelCollection(activation));
+            collector.ScheduleCollection(activation, DateTime.MaxValue - now, now);
+
+            for (var minutes = 64; minutes > 0; minutes--)
+            {
+                collector.AdvanceCollection(activation, now.AddMinutes(minutes));
+            }
+
+            Assert.Equal(now.AddMinutes(1), collector.GetCollectionTicketForTesting(activation));
+            Assert.Equal(singleBucket, collector.ToString());
+            Assert.Equal(1, collector._activationCount);
+            observer.OnDeactivating(member);
+            observer.OnDeactivated(member);
+            Assert.Equal(empty, collector.ToString());
+            Assert.Equal(0, collector._activationCount);
+        }
+
+        [Theory, TestCategory("Activation")]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AdvanceCollection_PreservesOtherRegistrationsAtSourceTicket(bool hasPeer)
+        {
+            var cancellationToken = TestContext.Current.CancellationToken;
+            var observer = (IActivationWorkingSetObserver)collector;
+            var now = timeProvider.GetUtcNow().UtcDateTime;
+            var moving = PrepareActivation(1, collector);
+            var activation = (ICollectibleGrainContext)moving;
+            observer.OnAdded(moving);
+            Assert.True(collector.TryCancelCollection(activation));
+            collector.ScheduleCollection(activation, TimeSpan.FromMinutes(3), now);
+            if (hasPeer)
+            {
+                observer.OnAdded(PrepareActivation(3, collector));
+            }
+
+            var arriving = PrepareActivation(3, collector);
+            var later = PrepareActivation(3, collector);
+            var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var advance = Race(() => collector.AdvanceCollection(activation, now.AddMinutes(2)));
+            var add = Race(() => observer.OnAdded(arriving));
+            start.SetResult();
+            var timeout = TimeSpan.FromSeconds(10);
+            await Task.WhenAll(advance, add).WaitAsync(timeout, cancellationToken);
+
+            // A closed bucket left in the index would prevent subsequent writers from making progress.
+            await Task.Run(() => observer.OnAdded(later), cancellationToken).WaitAsync(timeout, cancellationToken);
+            timeProvider.Advance(TimeSpan.FromMinutes(2));
+            await collector.CollectStaleActivations(cancellationToken);
+            Assert.Equal(default, collector.GetCollectionTicketForTesting(activation));
+            Assert.Equal(hasPeer ? 3 : 2, collector._activationCount);
+            timeProvider.Advance(TimeSpan.FromMinutes(1));
+            await collector.CollectStaleActivations(cancellationToken);
+            Assert.Equal(0, collector._activationCount);
+
+            async Task Race(Action action)
+            {
+                await start.Task;
+                action();
+            }
+        }
+
+        [Fact, TestCategory("Activation")]
+        public async Task AdvanceCollection_StaleClaimCannotOverwriteReplacementTicket()
+        {
+            var cancellationToken = TestContext.Current.CancellationToken;
+            var timeout = TimeSpan.FromSeconds(30);
+            var ageLimit = TimeSpan.FromMinutes(1);
+            var activation = Substitute.For<ICollectibleGrainContext>();
+            ConfigureCollectionRegistrationSlot(activation);
+            activation.CollectionAgeLimit.Returns(ageLimit);
+            var claimEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var releaseClaim = new ManualResetEventSlim();
+            activation.TryDeactivateForCollection(
+                    Arg.Any<DeactivationReason>(),
+                    Arg.Any<DateTime>(),
+                    Arg.Any<TimeSpan>(),
+                    Arg.Any<bool>(),
+                    Arg.Any<CancellationToken>())
+                .Returns(call =>
+                {
+                    var oldDelay = DateTime.MaxValue - call.ArgAt<DateTime>(1);
+                    claimEntered.SetResult();
+                    if (!releaseClaim.Wait(timeout, cancellationToken))
+                    {
+                        throw new TimeoutException("Timed out waiting to release the stale collection claim.");
+                    }
+
+                    return ActivationCollectionResult.Reschedule(oldDelay);
+                });
+
+            var now = timeProvider.GetUtcNow().UtcDateTime;
+            collector.ScheduleCollection(activation, ageLimit, now);
+            var registration = activation.CollectionRegistration;
+            timeProvider.Advance(ageLimit);
+            var scan = Task.Run(() => collector.CollectStaleActivations(cancellationToken), cancellationToken);
+            try
+            {
+                await claimEntered.Task.WaitAsync(timeout, cancellationToken);
+                Assert.Equal(default, collector.GetCollectionTicketForTesting(activation));
+
+                var replacementDeadline = now.AddMinutes(3);
+                collector.AdvanceCollection(activation, replacementDeadline);
+                Assert.Equal(replacementDeadline, collector.GetCollectionTicketForTesting(activation));
+
+                releaseClaim.Set();
+                await scan.WaitAsync(timeout, cancellationToken);
+                Assert.Equal(replacementDeadline, collector.GetCollectionTicketForTesting(activation));
+                Assert.Same(registration, activation.CollectionRegistration);
+            }
+            finally
+            {
+                releaseClaim.Set();
+                await scan.WaitAsync(timeout, CancellationToken.None);
             }
         }
 
