@@ -714,7 +714,7 @@ public class TransactionRecoveryLatencyTests
     {
         var manager = CreateParticipant("manager", ParticipantId.Role.Manager);
         var remote = CreateParticipant("remote", ParticipantId.Role.Resource);
-        var queue = new GatedCancelTransactionQueue(manager);
+        var queue = new GatedCancelTransactionQueue(manager, storage: new RecoveryPingStorage());
         var transactionId = Guid.NewGuid();
         var timeStamp = new DateTime(2026, 8, 8, 12, 0, 0, DateTimeKind.Utc);
         var observer = new RecordingObserver(transactionId);
@@ -788,12 +788,13 @@ public class TransactionRecoveryLatencyTests
             IReadOnlyDictionary<string, Task>? cancelGates = null,
             IReadOnlyDictionary<string, Task>? dispatchGates = null,
             TransactionDiagnosticEvents.TransactionDiagnosticIdentity identity = default,
-            TransactionalStateOptions? options = null)
+            TransactionalStateOptions? options = null,
+            ITransactionalStateStorage<TestState>? storage = null)
             : base(
                 Options.Create(options ?? new TransactionalStateOptions()),
                 resource,
                 static () => { },
-                null!,
+                storage!,
                 new TestClock(),
                 NullLogger.Instance,
                 null!,
@@ -801,6 +802,8 @@ public class TransactionRecoveryLatencyTests
         {
             this.cancelGates = cancelGates ?? new Dictionary<string, Task>();
             this.dispatchGates = dispatchGates ?? new Dictionary<string, Task>();
+            if (storage is not null)
+                this.storageBatch = new StorageBatch<TestState>(new TransactionalStorageLoadResponse<TestState>());
         }
 
         protected override Task SendCancel(
@@ -857,6 +860,21 @@ public class TransactionRecoveryLatencyTests
                 invocation.Status,
                 invocation.Reason,
                 DiagnosticIdentity);
+        }
+    }
+
+    private sealed class RecoveryPingStorage : ITransactionalStateStorage<TestState>
+    {
+        private string? etag;
+
+        public Task<TransactionalStorageLoadResponse<TestState>> Load() => Task.FromResult(new TransactionalStorageLoadResponse<TestState>());
+
+        public Task<string> Store(string? expectedETag, TransactionalStateMetaData metadata,
+            List<PendingTransactionState<TestState>>? statesToPrepare, long? commitUpTo, long? abortAfter)
+        {
+            Assert.Equal(etag, expectedETag);
+            etag = Guid.NewGuid().ToString();
+            return Task.FromResult(etag);
         }
     }
 
