@@ -27,12 +27,12 @@ public class DurableJobsTracingTests : IClassFixture<DurableJobsTracingTests.Fix
 
     static DurableJobsTracingTests()
     {
+        // Runtime is not listened to: the durable job receiver call must carry trace context through the Durable source.
         Listener = new ActivityListener
         {
             ShouldListenTo = source =>
-                source.Name == ActivitySources.DurableJobsActivitySourceName
+                source.Name == ActivitySources.DurableActivitySourceName
                 || source.Name == ActivitySources.ApplicationGrainActivitySourceName
-                || source.Name == ActivitySources.RuntimeActivitySourceName
                 || source.Name == ActivitySources.LifecycleActivitySourceName
                 || source.Name == ActivitySources.StorageActivitySourceName
                 || source.Name == TestSource.Name,
@@ -131,12 +131,15 @@ public class DurableJobsTracingTests : IClassFixture<DurableJobsTracingTests.Fix
             .Where(a => a.TraceId.ToString() == expectedTraceId)
             .ToArray();
 
-        Assert.Contains(traceActivities, a => a.Source.Name == ActivitySources.DurableJobsActivitySourceName
+        Assert.Contains(traceActivities, a => a.Source.Name == ActivitySources.DurableActivitySourceName
             && a.OperationName == "schedule durable job");
-        Assert.Contains(traceActivities, a => a.Source.Name == ActivitySources.DurableJobsActivitySourceName
+        Assert.Contains(traceActivities, a => a.Source.Name == ActivitySources.DurableActivitySourceName
             && a.OperationName == "execute durable job");
-        Assert.Contains(traceActivities, a => a.Source.Name == ActivitySources.DurableJobsActivitySourceName
+        Assert.Contains(traceActivities, a => a.Source.Name == ActivitySources.DurableActivitySourceName
             && a.OperationName == "execute durable job handler");
+        Assert.Contains(traceActivities, a => a.Source.Name == ActivitySources.DurableActivitySourceName
+            && a.Kind == ActivityKind.Server
+            && a.OperationName.EndsWith("/HandleDurableJobAsync", StringComparison.Ordinal));
         Assert.Contains(traceActivities, a => a.Source.Name == ActivitySources.StorageActivitySourceName
             && a.OperationName.StartsWith("journal ", StringComparison.Ordinal));
     }

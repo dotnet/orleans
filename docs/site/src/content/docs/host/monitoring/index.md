@@ -43,10 +43,10 @@ Use an [OpenTelemetry Collector](https://opentelemetry.io/docs/collector/) betwe
 | `Microsoft.Orleans.Runtime` | Runtime operations |
 | `Microsoft.Orleans.Lifecycle` | Activation, migration, and deactivation |
 | `Microsoft.Orleans.Storage` | Grain storage operations |
-| `Microsoft.Orleans.DurableJobs` | Durable job scheduling and execution |
+| `Microsoft.Orleans.Durable` | Durable jobs, durable tasks, and durable messaging, including grain calls to `Orleans.Durable.*` interfaces |
 | `Microsoft.Orleans.*` | Wildcard for all Orleans activity sources |
 
-The example selects the first four sources explicitly so the collected scope is visible in code. Add durable jobs when used. A wildcard is convenient during investigation but can begin collecting new sources after an Orleans upgrade, so review its volume and data policy.
+The example selects the first four sources explicitly so the collected scope is visible in code. Add `Microsoft.Orleans.Durable` when you use durable features. A wildcard is convenient during investigation but can begin collecting new sources after an Orleans upgrade, so review its volume and data policy.
 
 ## Propagate trace context through grain calls
 

@@ -13,7 +13,7 @@ internal static class DurableJobsDiagnostics
     /// <summary>
     /// The activity source used for Durable Jobs spans.
     /// </summary>
-    public static ActivitySource Source { get; } = new(ActivitySources.DurableJobsActivitySourceName, "1.0.0");
+    public static ActivitySource Source => ActivitySources.DurableSource;
 
     public const string ActivityScheduleJob = "schedule durable job";
     public const string ActivityExecuteJob = "execute durable job";
