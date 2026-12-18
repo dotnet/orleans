@@ -1,4 +1,5 @@
 using System;
+using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Orleans.Runtime;
 
@@ -54,6 +55,8 @@ namespace Orleans.Streams
         public bool HasUnresolvedHandshake;
         [NonSerialized]
         public long HandshakeRequestId;
+        [NonSerialized]
+        public Task? LatestHandshakeTask;
 
         public StreamConsumerData(GuidId subscriptionId, QualifiedStreamId streamId, IStreamConsumerExtension streamConsumer, string? filterData)
         {
