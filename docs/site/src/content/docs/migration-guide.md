@@ -55,4 +55,5 @@ For related guidance, see:
 - [Orleans serialization](host/configuration-guide/serialization.md)
 - [Deploy new versions of grains](grains/grain-versioning/deploying-new-versions-of-grains.md)
 - [ADO.NET provider configuration](host/configuration-guide/configuring-ado-dot-net-providers.md)
+- [Upgrade MySQL and MariaDB clustering and streaming](migration/deployment-and-rollback.md#upgrade-mysql-and-mariadb-clustering-and-streaming)
 - [Deployment troubleshooting](deployment/troubleshooting-deployments.md)
