@@ -3727,6 +3727,43 @@ internal sealed partial class ActivationData :
         return tracker.IsReentrantSectionActive(reentrancyId);
     }
 
+    // Cancellation can overtake delivery. The activation or its stateless worker wrapper owns the retry budget.
+    internal const int CancellationRetryCount = 3;
+    internal static readonly TimeSpan CancellationRetryDelay = TimeSpan.FromSeconds(1);
+
+    internal bool HasRequest(GrainId senderGrainId, CorrelationId messageId)
+    {
+        lock (_lock)
+        {
+            return FindRequest(senderGrainId, messageId, out _) is not null;
+        }
+    }
+
+    private Message? FindRequest(GrainId senderGrainId, CorrelationId messageId, out int waitingIndex)
+    {
+        Debug.Assert(_lock.IsHeldByCurrentThread);
+        waitingIndex = -1;
+        foreach (var candidate in _runningRequests.Keys)
+        {
+            if (Matches(candidate)) return candidate;
+        }
+
+        for (var i = 0; i < _waitingRequests.Count; i++)
+        {
+            var candidate = _waitingRequests[i].Message;
+            if (Matches(candidate))
+            {
+                waitingIndex = i;
+                return candidate;
+            }
+        }
+
+        return null;
+
+        bool Matches(Message candidate) => candidate.Direction == Message.Directions.Request
+            && candidate.Id == messageId && candidate.SendingGrain == senderGrainId;
+    }
+
     ValueTask IGrainCallCancellationExtension.CancelRequestAsync(
         GrainId senderGrainId,
         CorrelationId messageId,
@@ -3741,7 +3778,7 @@ internal sealed partial class ActivationData :
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (!TryCancelRequest())
+        if (!TryCancelRequest(senderGrainId, messageId) && !IsStatelessWorker)
         {
             // The message being canceled may not have arrived yet, so retry a few times.
             return RetryCancellationAfterDelay();
@@ -3751,76 +3788,52 @@ internal sealed partial class ActivationData :
 
         async ValueTask RetryCancellationAfterDelay()
         {
-            var attemptsRemaining = 3;
+            var attemptsRemaining = CancellationRetryCount;
             do
             {
-                await Task.Delay(1_000, cancellationToken);
-            } while (!TryCancelRequest() && --attemptsRemaining > 0);
+                await Task.Delay(CancellationRetryDelay, cancellationToken);
+            } while (!TryCancelRequest(senderGrainId, messageId) && --attemptsRemaining > 0);
         }
+    }
 
-        bool TryCancelRequest()
+    internal Task<bool> TryCancelRequestAsync(GrainId senderGrainId, CorrelationId messageId, CancellationToken cancellationToken)
+        => this.RunOrQueueTaskResult(() =>
         {
-            Message? runningMessage = null;
-            Message? waitingMessage = null;
-            lock (_lock)
-            {
-                // Check the running requests.
-                foreach (var candidate in _runningRequests.Keys)
-                {
-                    if (candidate.Direction == Message.Directions.Request
-                        && candidate.Id == messageId
-                        && candidate.SendingGrain == senderGrainId)
-                    {
-                        runningMessage = candidate;
-                        break;
-                    }
-                }
+            cancellationToken.ThrowIfCancellationRequested();
+            return TryCancelRequest(senderGrainId, messageId);
+        });
 
-                if (runningMessage is null)
-                {
-                    // Check the waiting requests.
-                    for (var i = 0; i < _waitingRequests.Count; i++)
-                    {
-                        var candidate = _waitingRequests[i].Message;
-                        if (candidate.Direction == Message.Directions.Request
-                            && candidate.Id == messageId
-                            && candidate.SendingGrain == senderGrainId)
-                        {
-                            waitingMessage = candidate;
-                            _waitingRequests.RemoveAt(i);
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if (waitingMessage is not null)
-            {
-                // A waiting request has not been invoked, so it is cancelled from its headers alone. Reading its body
-                // here would decode it, which fails for a request this silo cannot decode.
-                Debug.Assert(!waitingMessage.IsLocalOnly);
-                try
-                {
-                    _shared.InternalRuntime.RuntimeClient.SendResponse(waitingMessage, Response.FromException(new OperationCanceledException()));
-                }
-                finally
-                {
-                    waitingMessage.Dispose();
-                    // Re-scan waiting requests in case removal shifted an entry during a synchronous re-entrant scan.
-                    _workSignal.Signal();
-                }
-
-                return true;
-            }
-
-            if (runningMessage?.BodyObject is IInvokable request)
-            {
-                // A running request was decoded before invocation.
-                return TryCancelInvokable(request) || !request.IsCancellable;
-            }
-
-            return false;
+    private bool TryCancelRequest(GrainId senderGrainId, CorrelationId messageId)
+    {
+        Debug.Assert(ReferenceEquals(RuntimeContext.Current, this));
+        Message? message;
+        int waitingIndex;
+        lock (_lock)
+        {
+            message = FindRequest(senderGrainId, messageId, out waitingIndex);
+            if (message is null) return false;
+            if (waitingIndex >= 0) _waitingRequests.RemoveAt(waitingIndex);
         }
+
+        if (waitingIndex >= 0)
+        {
+            // Cancel queued requests using only headers: the body may not be decodable on this silo.
+            Debug.Assert(!message.IsLocalOnly);
+            try
+            {
+                _shared.InternalRuntime.RuntimeClient.SendResponse(message, Response.FromException(new OperationCanceledException()));
+            }
+            finally
+            {
+                message.Dispose();
+                // Re-scan waiting requests in case removal shifted an entry during a synchronous re-entrant scan.
+                _workSignal.Signal();
+            }
+
+            return true;
+        }
+
+        return message.BodyObject is IInvokable request && (TryCancelInvokable(request) || !request.IsCancellable);
 
         bool TryCancelInvokable(IInvokable request)
         {
