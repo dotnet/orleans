@@ -264,7 +264,7 @@ Core journaling instruments use `operation` and `status` where applicable. Opera
 
 | Instrument | Type | Unit | Attributes | Description |
 |---|---|---|---|---|
-| `orleans-journaling-compaction-triggers` | C | Triggers, implicit | `reason` | Journal compactions requested because of `user_snapshot`, `storage_requested`, or `migration`. |
+| `orleans-journaling-compaction-triggers` | C | Triggers, implicit | `reason` | Journal compactions requested because of `policy_requested`, `storage_requested`, or `migration`. |
 | `orleans-journaling-gather-duration` | H | `ms` | `operation` | Time spent gathering journal state for a storage operation. |
 | `orleans-journaling-recoveries` | C | Recoveries, implicit | `operation`, `status` | Journal recovery attempts by outcome. |
 | `orleans-journaling-recovery-duration` | H | `ms` | `operation`, `status` | Journal recovery duration by outcome. |

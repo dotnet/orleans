@@ -21,6 +21,48 @@ internal static class JournalStorageTestExtensions
 
 internal static class JournalStorageContractTests
 {
+    public static async Task StatisticsTrackSuccessfulBatchesAcrossRecoveryAndReset(Func<IJournalStorage> create)
+    {
+        var token = TestContext.Current.CancellationToken;
+        var storage = await create().ReadForWriteAsync();
+        Assert.Equal(new JournalStorageStatistics(0, 0), storage.GetStatistics());
+        Assert.True(await storage.CreateIfNotExistsAsync(cancellationToken: token));
+        Assert.Equal(new JournalStorageStatistics(0, 0), storage.GetStatistics());
+
+        await storage.AppendAsync(new ReadOnlySequence<byte>([1, 2]), token);
+        Assert.Equal(new JournalStorageStatistics(1, 2), storage.GetStatistics());
+        await storage.AppendAsync(new ReadOnlySequence<byte>([3, 4, 5]), token);
+        Assert.Equal(new JournalStorageStatistics(2, 5), storage.GetStatistics());
+
+        var recovered = await create().ReadForWriteAsync();
+        Assert.Equal(new JournalStorageStatistics(2, 5), recovered.GetStatistics());
+        Assert.False(await recovered.CreateIfNotExistsAsync(cancellationToken: token));
+        Assert.NotNull(await recovered.UpdateMetadataAsync(
+            new Dictionary<string, string> { ["owner"] = "statistics" }, cancellationToken: token));
+        Assert.NotNull(await recovered.GetMetadataAsync(token));
+        Assert.Equal(new JournalStorageStatistics(2, 5), recovered.GetStatistics());
+        recovered = await create().ReadForWriteAsync();
+        Assert.Equal(new JournalStorageStatistics(2, 5), recovered.GetStatistics());
+
+        await recovered.ReplaceAsync(new ReadOnlySequence<byte>(new byte[1024]), token);
+        Assert.Equal(new JournalStorageStatistics(0, 0), recovered.GetStatistics());
+        recovered = await create().ReadForWriteAsync();
+        Assert.Equal(new JournalStorageStatistics(0, 0), recovered.GetStatistics());
+        await recovered.AppendAsync(new ReadOnlySequence<byte>([6, 7]), token);
+        Assert.Equal(new JournalStorageStatistics(1, 2), recovered.GetStatistics());
+        recovered = await create().ReadForWriteAsync();
+        Assert.Equal(new JournalStorageStatistics(1, 2), recovered.GetStatistics());
+
+        await recovered.DeleteAsync(token);
+        Assert.Equal(new JournalStorageStatistics(0, 0), recovered.GetStatistics());
+        recovered = await create().ReadForWriteAsync();
+        Assert.Equal(new JournalStorageStatistics(0, 0), recovered.GetStatistics());
+        Assert.True(await recovered.CreateIfNotExistsAsync(cancellationToken: token));
+        await recovered.AppendAsync(new ReadOnlySequence<byte>([8, 9, 10]), token);
+        Assert.Equal(new JournalStorageStatistics(1, 3), recovered.GetStatistics());
+        Assert.Equal(new JournalStorageStatistics(1, 3), (await create().ReadForWriteAsync()).GetStatistics());
+    }
+
     public static async Task ObservedAbsenceFencesCompetingCreation(Func<IJournalStorage> create, string operation)
     {
         var token = TestContext.Current.CancellationToken;
@@ -42,17 +84,24 @@ internal static class JournalStorageContractTests
         var token = TestContext.Current.CancellationToken;
         var storage = await create().ReadForWriteAsync();
         await storage.AppendAsync(new ReadOnlySequence<byte>([1]), token);
+        Assert.Equal(new JournalStorageStatistics(1, 1), storage.GetStatistics());
         await (await create().ReadForWriteAsync()).AppendAsync(new ReadOnlySequence<byte>([2]), token);
+        // Volatile instances share live counters; remote providers retain the last successful observation.
+        var observedStatistics = storage.GetStatistics();
 
         Assert.NotNull(await storage.GetMetadataAsync(token));
         Assert.False(await storage.CreateIfNotExistsAsync(cancellationToken: token));
         Assert.NotNull(await storage.UpdateMetadataAsync(
             new Dictionary<string, string> { ["owner"] = "test" }, cancellationToken: token));
         Assert.NotNull(await storage.UpdateMetadataAsync(cancellationToken: token));
+        Assert.Equal(observedStatistics, storage.GetStatistics());
 
         await Assert.ThrowsAsync<InconsistentStateException>(() => Mutate(storage, operation).AsTask());
+        Assert.Equal(observedStatistics, storage.GetStatistics());
         var consumer = new Consumer();
-        await create().ReadAsync(consumer, token);
+        var recovered = create();
+        await recovered.ReadAsync(consumer, token);
+        Assert.Equal(new JournalStorageStatistics(2, 2), recovered.GetStatistics());
         Assert.Equal([1, 2], consumer.Bytes);
         Assert.True(consumer.Completed);
     }

@@ -72,6 +72,30 @@ public sealed class AzureBlobJournalStorageOptions
     public bool DeleteOldCheckpoints { get; set; } = true;
 
     /// <summary>
+    /// Gets or sets the committed WAL block count above which
+    /// <see cref="IJournalStorage.IsCompactionRequested"/> becomes true. Defaults to 49,000.
+    /// Must be positive and less than <see cref="CompactionRequiredBlockCountThreshold"/>.
+    /// </summary>
+    public int CompactionBlockCountThreshold { get; set; } = DEFAULT_COMPACTION_BLOCK_COUNT_THRESHOLD;
+
+    /// <summary>
+    /// The default committed WAL block count above which compaction is requested.
+    /// </summary>
+    public const int DEFAULT_COMPACTION_BLOCK_COUNT_THRESHOLD = 49_000;
+
+    /// <summary>
+    /// Gets or sets the committed WAL block count at which appends fail until the journal is compacted.
+    /// Defaults to 49,900, reserving 100 blocks below Azure's 50,000-block limit.
+    /// Must exceed <see cref="CompactionBlockCountThreshold"/> and be at most 50,000.
+    /// </summary>
+    public int CompactionRequiredBlockCountThreshold { get; set; } = DEFAULT_COMPACTION_REQUIRED_BLOCK_COUNT_THRESHOLD;
+
+    /// <summary>
+    /// The default committed WAL block count at which compaction is required.
+    /// </summary>
+    public const int DEFAULT_COMPACTION_REQUIRED_BLOCK_COUNT_THRESHOLD = 49_900;
+
+    /// <summary>
     /// Gets or sets the maximum number of times a journaling Append, Replace, or Delete operation
     /// will refresh its cached WAL ETag and retry in place after observing a metadata-only ETag
     /// conflict (for example, a concurrent caller-owned metadata update or generation bump).

@@ -10,6 +10,8 @@ namespace Orleans.Durable.Journaling
 {
     public sealed partial class AzureBlobJournalStorageOptions
     {
+        public const int DEFAULT_COMPACTION_BLOCK_COUNT_THRESHOLD = 49000;
+        public const int DEFAULT_COMPACTION_REQUIRED_BLOCK_COUNT_THRESHOLD = 49900;
         public const string DEFAULT_CONTAINER_NAME = "state";
         public const int DEFAULT_MAX_METADATA_ONLY_CONFLICT_RETRIES = 5;
         public static readonly System.TimeSpan DEFAULT_METADATA_ONLY_CONFLICT_INITIAL_BACKOFF;
@@ -19,6 +21,10 @@ namespace Orleans.Durable.Journaling
         public System.Func<System.IServiceProvider, AzureBlobJournalStorageOptions, IBlobContainerFactory> BuildContainerFactory { get { throw null; } set { } }
 
         public Azure.Storage.Blobs.BlobClientOptions? ClientOptions { get { throw null; } set { } }
+
+        public int CompactionBlockCountThreshold { get { throw null; } set { } }
+
+        public int CompactionRequiredBlockCountThreshold { get { throw null; } set { } }
 
         public string ContainerName { get { throw null; } set { } }
 

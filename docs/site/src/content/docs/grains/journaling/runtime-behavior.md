@@ -203,13 +203,13 @@ the logged storage or metadata failure and allow a fresh discovery sweep to reco
 
 ## Compaction
 
-Each provider reports when its journal crosses a configured storage threshold. The next `WriteStateAsync`:
+The journaled state manager checks the [shared append-count and byte budgets](configuration.md#configure-compaction) and each provider's storage-specific compaction request. When either requests compaction, the next `WriteStateAsync`:
 
 1. Builds a snapshot containing the state directory and every active durable state.
 1. Atomically replaces the published journal with the snapshot.
 1. Clears the compaction request after storage acknowledges the replacement.
 
-Compaction bounds replay work and storage growth according to provider thresholds. Snapshot size still scales with the complete durable state owned by the grain, so capacity tests must include hot and large grain identities.
+Compaction bounds replay work and storage growth according to the configured budgets. Each successful storage append counts as one batch, regardless of its logical entry count or physical row count. Snapshot size still scales with the complete durable state owned by the grain, so capacity tests must include hot and large grain identities.
 
 ## Retire a named state
 

@@ -121,6 +121,24 @@ public sealed class S3JournalStorageOptions
     public bool DeleteOldCheckpoints { get; set; } = true;
 
     /// <summary>
+    /// Gets or sets the WAL part count above which storage requests compaction. Defaults to 9,800.
+    /// Must be positive and less than <see cref="CompactionRequiredPartCountThreshold"/>.
+    /// </summary>
+    public int CompactionPartCountThreshold { get; set; } = DEFAULT_COMPACTION_PART_COUNT_THRESHOLD;
+
+    /// <summary>The default WAL part count above which compaction is requested.</summary>
+    public const int DEFAULT_COMPACTION_PART_COUNT_THRESHOLD = 9_800;
+
+    /// <summary>
+    /// Gets or sets the WAL part count at which appends fail until compaction succeeds. Defaults to 9,900.
+    /// Must exceed <see cref="CompactionPartCountThreshold"/> and be at most S3's 10,000-part limit.
+    /// </summary>
+    public int CompactionRequiredPartCountThreshold { get; set; } = DEFAULT_COMPACTION_REQUIRED_PART_COUNT_THRESHOLD;
+
+    /// <summary>The default WAL part count at which compaction is required.</summary>
+    public const int DEFAULT_COMPACTION_REQUIRED_PART_COUNT_THRESHOLD = 9_900;
+
+    /// <summary>
     /// Gets or sets the maximum number of times Append, Replace, or Delete will refresh its cached WAL ETag
     /// and retry in place after observing a metadata-only conflict. Defaults to 5.
     /// </summary>

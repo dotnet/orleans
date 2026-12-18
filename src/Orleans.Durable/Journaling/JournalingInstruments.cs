@@ -26,8 +26,8 @@ internal sealed class JournalingInstruments(OrleansInstruments instruments)
     internal const string OperationDelete = "delete";
     internal const string OperationRecovery = "recovery";
 
-    internal const string CompactionReasonUserSnapshot = "user_snapshot";
     internal const string CompactionReasonStorageRequested = "storage_requested";
+    internal const string CompactionReasonPolicyRequested = "policy_requested";
     internal const string CompactionReasonMigration = "migration";
 
     internal static JournalingInstruments CreateForDirectConstruction() => Direct.Value;

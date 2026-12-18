@@ -64,10 +64,12 @@ public class JournalingInstrumentsTests
 
         instruments.OnStateWriteRequest(JournalingInstruments.OperationAppend, TimeSpan.FromMilliseconds(5), succeeded: true);
         instruments.OnStorageOperation(JournalingInstruments.OperationAppend, TimeSpan.FromMilliseconds(7), bytes: 9, succeeded: true);
-        instruments.OnCompactionTriggered(JournalingInstruments.CompactionReasonUserSnapshot);
+        instruments.OnCompactionTriggered(JournalingInstruments.CompactionReasonPolicyRequested);
 
         Assert.Equal(1, Assert.Single(writeCollector.GetMeasurementSnapshot()).Value);
         Assert.Equal(9, Assert.Single(storageBytesCollector.GetMeasurementSnapshot()).Value);
-        Assert.Equal(1, Assert.Single(compactionCollector.GetMeasurementSnapshot()).Value);
+        var compaction = Assert.Single(compactionCollector.GetMeasurementSnapshot());
+        Assert.Equal(1, compaction.Value);
+        Assert.Equal("policy_requested", compaction.Tags["reason"]);
     }
 }

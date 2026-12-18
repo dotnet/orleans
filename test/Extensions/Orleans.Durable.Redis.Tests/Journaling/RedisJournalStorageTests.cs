@@ -20,6 +20,15 @@ namespace Tester.Redis.Journaling;
 [TestCategory("BVT")]
 public sealed class RedisJournalStorageTests
 {
+    [Fact]
+    public async Task Statistics_TrackSuccessfulBatchesAcrossRecoveryAndReset()
+    {
+        TestUtils.CheckForRedis();
+        await using var context = await RedisJournalStorageTestContext.CreateAsync(TestContext.Current.CancellationToken);
+        await JournalStorageContractTests.StatisticsTrackSuccessfulBatchesAcrossRecoveryAndReset(
+            () => context.Provider.CreateStorage(new("statistics")));
+    }
+
     [Theory]
     [InlineData("append")]
     [InlineData("replace")]
@@ -98,10 +107,10 @@ public sealed class RedisJournalStorageTests
         [
             MetadataResponse(),
             MetadataResponse(),
-            RedisResult.Create(new RedisValue[] { 1, 2 }),
-            RedisResult.Create((RedisValue[])[1, new byte[] { 1, 2 }, .. MetadataValues()]),
-            MetadataResponse(),
-            RedisResult.Create(new RedisValue[] { 1, 1 }),
+            RedisResult.Create(new RedisValue[] { 1, 2, 1 }),
+            RedisResult.Create((RedisValue[])[1, new byte[] { 1, 2 }, .. MetadataValues(2, 1)]),
+            MetadataResponse(2, 1),
+            RedisResult.Create(new RedisValue[] { 1, 0, 0 }),
             RedisResult.Create(new RedisValue[] { 1 }),
         ]);
         database.ScriptEvaluateAsync(Arg.Any<string>(), Arg.Any<RedisKey[]>(), Arg.Any<RedisValue[]>())
@@ -113,19 +122,27 @@ public sealed class RedisJournalStorageTests
         var storage = new RedisJournalStorage(database, "raw-utf16", keyName, "json", options, id);
 
         Assert.True(await storage.CreateIfNotExistsAsync(cancellationToken: TestContext.Current.CancellationToken));
+        Assert.Equal(new JournalStorageStatistics(0, 0), storage.GetStatistics());
         Assert.Equal("json", (await storage.GetMetadataAsync(TestContext.Current.CancellationToken))!.FormatKey);
         await storage.AppendAsync(new ReadOnlySequence<byte>([1, 2]), TestContext.Current.CancellationToken);
+        Assert.Equal(new JournalStorageStatistics(1, 2), storage.GetStatistics());
+        Assert.Equal("0", calls[2].Values[5].ToString());
+        Assert.Equal("1", calls[2].Values[6].ToString());
 
         var reader = new RedisJournalStorage(database, "raw-utf16", keyName, "json", options, id);
         var consumer = new CapturingJournalStorageConsumer();
         await reader.ReadAsync(consumer, TestContext.Current.CancellationToken);
         Assert.Equal([1, 2], consumer.Bytes);
         Assert.True(consumer.IsCompleted);
+        Assert.Equal(new JournalStorageStatistics(1, 2), reader.GetStatistics());
         Assert.NotNull(await reader.UpdateMetadataAsync(
             new Dictionary<string, string> { ["owner"] = "test" },
             cancellationToken: TestContext.Current.CancellationToken));
+        Assert.Equal(new JournalStorageStatistics(1, 2), reader.GetStatistics());
         await reader.ReplaceAsync(new ReadOnlySequence<byte>([3]), TestContext.Current.CancellationToken);
+        Assert.Equal(new JournalStorageStatistics(0, 0), reader.GetStatistics());
         await reader.DeleteAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(new JournalStorageStatistics(0, 0), reader.GetStatistics());
 
         Assert.Empty(responses);
         foreach (var (callIndex, argumentIndex) in new[] { (0, 2), (2, 4), (4, 3), (5, 4), (6, 1) })
@@ -136,17 +153,19 @@ public sealed class RedisJournalStorageTests
 
         Assert.All(calls, call => Assert.Contains(RedisJournalStorage.GetMetadataKey("raw-utf16", keyName), call.Keys));
 
-        static RedisValue[] MetadataValues() =>
+        static RedisValue[] MetadataValues(long appendLength = 0, long appendCount = 0) =>
         [
             RedisJournalStorage.ETagMetadataKey, "etag",
             RedisJournalStorage.ContentETagMetadataKey, "content-etag",
-            RedisJournalStorage.AppendLengthMetadataKey, "0",
+            RedisJournalStorage.AppendLengthMetadataKey, appendLength,
+            RedisJournalStorage.AppendCountMetadataKey, appendCount,
             RedisJournalStorage.FormatMetadataKey, "json",
             RedisJournalStorage.JournalIdMetadataKey, Encoding.UTF8.GetBytes(encodedId),
             RedisJournalStorage.SchemaVersionMetadataKey, RedisJournalStorage.CurrentSchemaVersion,
         ];
 
-        static RedisResult MetadataResponse() => RedisResult.Create((RedisValue[])[1, .. MetadataValues()]);
+        static RedisResult MetadataResponse(long appendLength = 0, long appendCount = 0)
+            => RedisResult.Create((RedisValue[])[1, .. MetadataValues(appendLength, appendCount)]);
     }
 
     [Theory]

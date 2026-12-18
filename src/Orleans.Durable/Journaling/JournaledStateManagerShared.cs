@@ -58,9 +58,13 @@ internal sealed class JournaledStateManagerShared
 
         var value = options.Value;
         ArgumentNullException.ThrowIfNull(value);
+        ArgumentOutOfRangeException.ThrowIfNegative(value.CompactionAppendCountThreshold);
+        ArgumentOutOfRangeException.ThrowIfNegative(value.CompactionSizeThreshold);
         return new()
         {
             JournalFormatKey = JournalFormatServices.ValidateJournalFormatKey(value.JournalFormatKey),
+            CompactionAppendCountThreshold = value.CompactionAppendCountThreshold,
+            CompactionSizeThreshold = value.CompactionSizeThreshold,
             RetirementGracePeriod = value.RetirementGracePeriod,
         };
     }

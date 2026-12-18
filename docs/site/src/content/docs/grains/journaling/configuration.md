@@ -34,6 +34,21 @@ See [Use durable state](durable-state.md) for source-backed constructor injectio
 
 Every provider writes each append and replacement all-or-nothing and fails a write which exceeds its limits as a whole; see [Journal storage contract](runtime-behavior.md#journal-storage-contract). Select a provider based on atomic-write limits, replay latency, durability configuration, backup tooling, maximum hot-grain size, and operational familiarity.
 
+## Configure compaction
+
+Configure <xref:Orleans.Durable.Journaling.JournaledStateManagerOptions> on each silo to set shared budgets across all storage providers:
+
+- <xref:Orleans.Durable.Journaling.JournaledStateManagerOptions.CompactionAppendCountThreshold> limits successful storage append batches retained since the most recent snapshot.
+- <xref:Orleans.Durable.Journaling.JournaledStateManagerOptions.CompactionSizeThreshold> limits encoded bytes appended since that snapshot.
+
+Both values are non-negative and default to `0`, which disables that shared threshold. When either positive threshold is reached, the next state write publishes a snapshot. Snapshot bytes and provider framing are excluded from the budgets. Successful replacement or deletion resets both counters, and providers recover the counters when reading a journal.
+
+One storage append batch can contain many logical journal entries. Azure Blob writes a batch as one append block; Azure Table can split a batch across several rows. The append-count budget complements the byte budget when storage layout and per-request work dominate recovery latency.
+
+Providers also request compaction according to their own configured thresholds. These requests and backend capacity limits remain effective alongside the shared budgets. For S3, <xref:Orleans.Durable.Journaling.S3JournalStorageOptions.CompactionPartCountThreshold> requests compaction above 9,800 WAL parts by default, and <xref:Orleans.Durable.Journaling.S3JournalStorageOptions.CompactionRequiredPartCountThreshold> stops appends at 9,900 parts by default. The request threshold must be positive and lower than the required threshold, which is at most 10,000 parts.
+
+Custom providers implement <xref:Orleans.Durable.Journaling.IJournalStorage.GetStatistics*> to support shared budgets. A journal whose provider reports unavailable append-batch statistics needs a replacement snapshot before shared budgets are enabled.
+
 ## Select named providers
 
 The Blob, Table, Redis, S3, and volatile registration APIs accept a provider name.

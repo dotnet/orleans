@@ -63,6 +63,14 @@ public abstract class JournalStorageConformanceTests : IAsyncLifetime
     public virtual ValueTask DisposeAsync() => default;
 
     [Fact]
+    public Task Statistics_TrackSuccessfulBatchesAcrossRecoveryAndReset()
+    {
+        var journalId = CreateJournalId();
+        return JournalStorageContractTests.StatisticsTrackSuccessfulBatchesAcrossRecoveryAndReset(
+            () => CreateStorage(journalId));
+    }
+
+    [Fact]
     public async Task Append_ReadReturnsWholeSegmentsInWriteOrder()
     {
         var journalId = CreateJournalId();

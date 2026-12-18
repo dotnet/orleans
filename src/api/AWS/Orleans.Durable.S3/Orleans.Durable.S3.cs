@@ -19,12 +19,18 @@ namespace Orleans.Durable.Journaling
 
     public sealed partial class S3JournalStorageOptions
     {
+        public const int DEFAULT_COMPACTION_PART_COUNT_THRESHOLD = 9800;
+        public const int DEFAULT_COMPACTION_REQUIRED_PART_COUNT_THRESHOLD = 9900;
         public const int DEFAULT_MAX_METADATA_ONLY_CONFLICT_RETRIES = 5;
         public static readonly System.TimeSpan DEFAULT_METADATA_ONLY_CONFLICT_INITIAL_BACKOFF;
         public static readonly System.TimeSpan DEFAULT_METADATA_ONLY_CONFLICT_MAX_BACKOFF;
         public string? BucketName { get { throw null; } set { } }
 
         public Amazon.S3.AmazonS3Config? ClientConfig { get { throw null; } set { } }
+
+        public int CompactionPartCountThreshold { get { throw null; } set { } }
+
+        public int CompactionRequiredPartCountThreshold { get { throw null; } set { } }
 
         public bool CreateBucketIfNotExists { get { throw null; } set { } }
 
