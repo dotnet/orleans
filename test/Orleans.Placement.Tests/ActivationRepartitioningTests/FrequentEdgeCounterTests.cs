@@ -101,4 +101,42 @@ public class FrequentEdgeCounterTests
 
         Assert.Empty(sink.Elements);
     }
+
+    [Fact]
+    public void Remove_InteriorEdgePreservesMinimumForSubsequentEvictions()
+    {
+        var sink = new FrequentEdgeCounter(capacity: 10);
+        var edges = Enumerable.Range(0, 12).Select(i => new Edge(
+            new(GrainId.Create("source", i.ToString()), SiloAddress.Zero, true),
+            new(GrainId.Create("target", "fixed"), SiloAddress.Zero, true))).ToArray();
+
+        // Build two branches of a quaternary heap. The last leaf is lighter than the parent of edge 5.
+        for (var i = 0; i < sink.Capacity; i++)
+        {
+            sink.Add(edges[i]);
+        }
+
+        for (var i = sink.Capacity - 1; i >= 0; i--)
+        {
+            if (i is not (0 or 2 or 9))
+            {
+                sink.Add(edges[i]);
+            }
+        }
+
+        sink.Remove(edges[5]);
+        sink.Add(edges[10]);
+
+        // Re-adding the evicted edge gives it credit for its previous observation.
+        var next = edges[11];
+        for (var i = 0; i < 5; i++)
+        {
+            var before = sink.Elements.ToArray();
+            sink.Add(next);
+            var remaining = sink.Elements.Select(c => c.Element).ToHashSet();
+            var evicted = Assert.Single(before, counter => !remaining.Contains(counter.Element));
+            Assert.Equal(1u, evicted.Count);
+            next = evicted.Element;
+        }
+    }
 }
