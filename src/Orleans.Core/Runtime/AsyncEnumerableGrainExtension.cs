@@ -311,6 +311,11 @@ internal sealed partial class AsyncEnumerableGrainExtension : IAsyncEnumerableGr
                 return (EnumerationResult.Error, exception);
             }
 
+            if (_deactivationStarted.IsCancellationRequested)
+            {
+                return (EnumerationResult.MissingEnumeratorError, default!);
+            }
+
             return (EnumerationResult.Heartbeat, default!);
         }
         catch (Exception exception)

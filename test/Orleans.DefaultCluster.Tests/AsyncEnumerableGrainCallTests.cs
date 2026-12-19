@@ -918,6 +918,7 @@ public class AsyncEnumerableGrainCallTests(AsyncEnumerableTestFixture fixture)
     {
         var cancellationToken = TestContext.Current.CancellationToken;
         var grain = GrainFactory.GetGrain<IObservableGrain>(Guid.NewGuid());
+        await grain.OnNext("first");
         var enumeration = Task.Run(async () =>
         {
             await foreach (var _ in grain.GetValues(cancellationToken))
@@ -925,8 +926,17 @@ public class AsyncEnumerableGrainCallTests(AsyncEnumerableTestFixture fixture)
             }
         }, cancellationToken);
 
+        using var readinessTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        readinessTimeout.CancelAfter(fixture.ClientLongPollTimeout / 2);
         while (!(await grain.GetIncomingCalls()).Any(c => c.InterfaceName.Contains(nameof(IAsyncEnumerableGrainExtension)) && c.MethodName.Contains("MoveNext")))
         {
+            if (enumeration.IsCompleted)
+            {
+                await enumeration;
+                Assert.Fail("The enumeration completed before a MoveNext call was pending.");
+            }
+
+            readinessTimeout.Token.ThrowIfCancellationRequested();
             await Task.Yield();
         }
 

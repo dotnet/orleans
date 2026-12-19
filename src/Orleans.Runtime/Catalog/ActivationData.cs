@@ -75,6 +75,7 @@ internal sealed partial class ActivationData :
     private const ushort HasRehydrationContextFlag = 1 << 6;
     private const ushort HasTimersFlag = 1 << 7;
     private const ushort CompletedActivationFlag = 1 << 8;
+    private const ushort HasNotifiedDeactivationStartedFlag = 1 << 9;
 
     // Tracks the activation currently executing DisposeResourcesAsync on this async flow so reentrant DisposeAsync calls
     // (such as _serviceScope.DisposeAsync disposing ActivationData when resolved as scoped IGrainContext) do not self-deadlock.
@@ -492,6 +493,7 @@ internal sealed partial class ActivationData :
             throw new ArgumentException("Cannot override a component which is implemented by this grain context");
         }
 
+        IActivationDeactivationStartedListener? lateDeactivationStartedListener;
         lock (_lock)
         {
             if (instance == null)
@@ -502,6 +504,12 @@ internal sealed partial class ActivationData :
 
             _extras ??= new();
             _extras[componentType] = instance;
+            lateDeactivationStartedListener = GetFlag(HasNotifiedDeactivationStartedFlag) ? instance as IActivationDeactivationStartedListener : null;
+        }
+
+        if (lateDeactivationStartedListener is not null)
+        {
+            NotifyThatDeactivationStarted(lateDeactivationStartedListener);
         }
     }
 
@@ -1280,6 +1288,7 @@ internal sealed partial class ActivationData :
         List<IActivationDeactivationStartedListener>? listeners = null;
         lock (_lock)
         {
+            SetFlag(HasNotifiedDeactivationStartedFlag, true);
             if (_extras is not { } extras)
             {
                 return;
@@ -1301,14 +1310,19 @@ internal sealed partial class ActivationData :
 
         foreach (var listener in listeners)
         {
-            try
-            {
-                listener.OnDeactivationStarted();
-            }
-            catch (Exception ex)
-            {
-                LogErrorDeactivating(_shared.Logger, ex, this);
-            }
+            NotifyThatDeactivationStarted(listener);
+        }
+    }
+
+    private void NotifyThatDeactivationStarted(IActivationDeactivationStartedListener listener)
+    {
+        try
+        {
+            listener.OnDeactivationStarted();
+        }
+        catch (Exception ex)
+        {
+            LogErrorDeactivating(_shared.Logger, ex, this);
         }
     }
 
