@@ -21,6 +21,20 @@ $runs = foreach ($sarifFile in $sarifFiles)
     $document = Get-Content -Path $sarifFile.FullName -Raw | ConvertFrom-Json
     foreach ($run in $document.runs)
     {
+        # When several descriptors share a rule id, the compiler writes an override for each of them but points
+        # every one at the first descriptor's index, so identical entries appear in ruleConfigurationOverrides.
+        # Code scanning rejects a SARIF file with duplicate items, and dropping an identical entry loses nothing.
+        foreach ($invocation in @($run.invocations))
+        {
+            if ($null -ne $invocation.ruleConfigurationOverrides)
+            {
+                $seenOverrides = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+                $invocation.ruleConfigurationOverrides = @(
+                    $invocation.ruleConfigurationOverrides |
+                        Where-Object { $seenOverrides.Add(($_ | ConvertTo-Json -Depth 100 -Compress)) })
+            }
+        }
+
         $automationDetails = [pscustomobject] @{
             id = "$AutomationIdPrefix/$($sarifFile.BaseName)/"
         }
