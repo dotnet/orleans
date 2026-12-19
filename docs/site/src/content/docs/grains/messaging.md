@@ -410,16 +410,12 @@ reactivate the grain, so the release saves little. If you aren't sure, use neith
 leftover run is harmless. The attribute releases the wake-ups each time the work ends,
 so a grain which has the attribute doesn't need the call.
 
-```csharp
-[ReleaseWakeupsOnIdle]
-public sealed class PostMatchWorkflowGrain : DurableGrain, IPostMatchWorkflowGrain
-{
-    // ...
-}
-```
-
 The activation cancels wake-ups only when no work remains and the journal has no
-staged changes or writes awaiting acknowledgement. Later work schedules a new wake-up.
+tracked changes to capture or writes awaiting acknowledgement. A callback registered
+with <xref:Orleans.Durable.Messaging.IInbox.RegisterWakeup*> which reads mutable
+persistent state or custom state that buffers changes must keep reporting work until
+the write that clears it is durable. The journal cannot detect these changes before
+it captures them. Later work schedules a new wake-up.
 Release requires the built-in journaled state manager. The cancellation is best effort: it skips
 wake-ups which an earlier activation left and a wake-up which is running, and a
 cancellation which fails is logged. Each of these wake-ups runs once and completes, as
