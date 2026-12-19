@@ -16,12 +16,13 @@ namespace Orleans.Runtime;
 /// <summary>
 /// Grain-side support for returning <see cref="IAsyncEnumerable{T}"/> from grain methods.
 /// </summary>
-internal sealed partial class AsyncEnumerableGrainExtension : IAsyncEnumerableGrainExtension, IAsyncDisposable, IDisposable
+internal sealed partial class AsyncEnumerableGrainExtension : IAsyncEnumerableGrainExtension, IActivationDeactivationStartedListener, IAsyncDisposable, IDisposable
 {
     private static readonly DiagnosticListener DiagnosticListener = new("Orleans.Runtime.AsyncEnumerableGrainExtension");
     private readonly Dictionary<Guid, EnumeratorState> _enumerators = [];
     private readonly ILogger<AsyncEnumerableGrainExtension> _logger;
     private readonly MessagingOptions _messagingOptions;
+    private readonly CancellationTokenSource _deactivationStarted = new();
 
     // Internal for testing
     internal IGrainTimer Timer { get; }
@@ -260,7 +261,7 @@ internal sealed partial class AsyncEnumerableGrainExtension : IAsyncEnumerableGr
         try
         {
             // Wait for either the MoveNextAsync task to complete or the polling timeout to elapse.
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _deactivationStarted.Token);
             var longPollingTimeout = _messagingOptions.ConfiguredResponseTimeout / 2;
             cts.CancelAfter(longPollingTimeout);
             await moveNextTask.WaitAsync(cts.Token).SuppressThrowing();
@@ -310,6 +311,11 @@ internal sealed partial class AsyncEnumerableGrainExtension : IAsyncEnumerableGr
                 return (EnumerationResult.Error, exception);
             }
 
+            if (_deactivationStarted.IsCancellationRequested)
+            {
+                return (EnumerationResult.MissingEnumeratorError, default!);
+            }
+
             return (EnumerationResult.Heartbeat, default!);
         }
         catch (Exception exception)
@@ -334,6 +340,9 @@ internal sealed partial class AsyncEnumerableGrainExtension : IAsyncEnumerableGr
     }
 
     /// <inheritdoc/>
+    public void OnDeactivationStarted() => _deactivationStarted.Cancel();
+
+    /// <inheritdoc/>
     public async ValueTask DisposeAsync()
     {
         if (_enumerators.Count > 0)
@@ -348,6 +357,7 @@ internal sealed partial class AsyncEnumerableGrainExtension : IAsyncEnumerableGr
         }
 
         Timer.Dispose();
+        _deactivationStarted.Dispose();
     }
 
     [System.Diagnostics.CodeAnalysis.SuppressMessage(
@@ -388,6 +398,7 @@ internal sealed partial class AsyncEnumerableGrainExtension : IAsyncEnumerableGr
     public void Dispose()
     {
         Timer.Dispose();
+        _deactivationStarted.Dispose();
     }
 
     private static void OnAsyncEnumeratorGrainExtensionCreated(AsyncEnumerableGrainExtension extension)
