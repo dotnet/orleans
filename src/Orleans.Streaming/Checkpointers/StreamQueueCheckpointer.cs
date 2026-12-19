@@ -244,47 +244,56 @@ public sealed class StreamQueueCheckpointer : IStreamQueueCheckpointer<string>
             lock (_lock)
             {
                 _persistedState = persistedState;
-                _persistedSequenceNumber = persistedSequenceNumber;
                 if (_store is IWatermarkStreamCheckpointStore ws && !ws.SupportsWatermark)
                 {
                     _persistsWatermark = false;
-                    sequenceNumber = null;
-                    _latestSequenceNumber = null;
                 }
+
+                _persistedSequenceNumber = _persistsWatermark ? persistedSequenceNumber : null;
 
                 if (string.Equals(persistedState.Checkpoint, checkpoint, StringComparison.Ordinal))
                 {
-                    if (!_persistsWatermark || persistedSequenceNumber == sequenceNumber)
+                    if (!_persistsWatermark)
+                    {
+                        _persistedSequenceNumber = sequenceNumber;
+                        return;
+                    }
+
+                    if (persistedSequenceNumber == sequenceNumber)
                     {
                         return;
                     }
                 }
 
+                var effectiveLatestSequenceNumber = _persistsWatermark ? _latestSequenceNumber : null;
+                var effectiveCandidateSequenceNumber = _persistsWatermark ? sequenceNumber : null;
+                var effectivePersistedSequenceNumber = _persistsWatermark ? persistedSequenceNumber : null;
+
                 if (_options.CheckpointComparer is not { } comparer
-                    && !sequenceNumber.HasValue
-                    && !persistedSequenceNumber.HasValue)
+                    && !effectiveCandidateSequenceNumber.HasValue
+                    && !effectivePersistedSequenceNumber.HasValue)
                 {
                     _latestCheckpoint = persistedState.Checkpoint;
-                    _latestSequenceNumber = persistedSequenceNumber;
+                    _latestSequenceNumber = effectivePersistedSequenceNumber;
                     return;
                 }
 
                 if (StreamCheckpointWatermarkComparer.Compare(
                     _latestCheckpoint,
-                    _latestSequenceNumber,
+                    effectiveLatestSequenceNumber,
                     persistedState.Checkpoint,
-                    persistedSequenceNumber,
+                    effectivePersistedSequenceNumber,
                     _options.CheckpointComparer) <= 0)
                 {
                     _latestCheckpoint = persistedState.Checkpoint;
-                    _latestSequenceNumber = persistedSequenceNumber;
+                    _latestSequenceNumber = effectivePersistedSequenceNumber;
                 }
 
                 if (StreamCheckpointWatermarkComparer.Compare(
                     checkpoint,
-                    sequenceNumber,
+                    effectiveCandidateSequenceNumber,
                     persistedState.Checkpoint,
-                    persistedSequenceNumber,
+                    effectivePersistedSequenceNumber,
                     _options.CheckpointComparer) <= 0)
                 {
                     return;

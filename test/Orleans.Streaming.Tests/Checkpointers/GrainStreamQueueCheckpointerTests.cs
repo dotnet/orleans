@@ -464,6 +464,38 @@ public sealed class GrainStreamQueueCheckpointerTests : StreamQueueCheckpointerT
     }
 
     [Fact]
+    public async Task CustomLegacyGrain_PreservesLocalSequenceNumberAcrossSuccessiveUpdatesAndReconcilesConflicts()
+    {
+        var grain = new WatermarkThrowingLegacyGrain("10");
+        var checkpointer = new GrainStreamQueueCheckpointer(
+            grain,
+            new GrainStreamQueueCheckpointerOptions
+            {
+                CheckpointComparer = StreamCheckpointComparers.Numeric,
+                PersistInterval = TimeSpan.FromMinutes(1),
+            });
+
+        Assert.Equal("10", await checkpointer.Load(CancellationToken.None));
+
+        var now = DateTime.UtcNow;
+        checkpointer.Update("2:0:100", sequenceNumber: 42, now, CancellationToken.None);
+        await checkpointer.FlushAsync(CancellationToken.None);
+        Assert.Equal("2:0:100", await grain.Load(CancellationToken.None));
+
+        // Older sequence number must be rejected using preserved local sequence number.
+        checkpointer.Update("1:0:50", sequenceNumber: 10, now.AddMinutes(2), CancellationToken.None);
+        await checkpointer.FlushAsync(CancellationToken.None);
+        Assert.Equal("2:0:100", await grain.Load(CancellationToken.None));
+        Assert.Equal(1, grain.LegacyUpdateCalls);
+
+        // Concurrent writer advances numeric checkpoint on legacy grain -> conflict reconciles cleanly.
+        Assert.Equal("300", await grain.Update("300", "2:0:100", CancellationToken.None));
+        checkpointer.Update("200", sequenceNumber: 50, now.AddMinutes(4), CancellationToken.None);
+        await checkpointer.FlushAsync(CancellationToken.None);
+        Assert.Equal("300", await grain.Load(CancellationToken.None));
+    }
+
+    [Fact]
     public async Task WatermarkUnsupported_CachesFallbackAfterFirstFailure()
     {
         var grain = new WatermarkThrowingLegacyGrain("10");
