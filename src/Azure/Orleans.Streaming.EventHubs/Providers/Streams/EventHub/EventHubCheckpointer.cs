@@ -129,6 +129,14 @@ namespace Orleans.Streaming.EventHubs
         public void Update(string offset, DateTime utcNow, CancellationToken cancellationToken)
             => _inner.Update(offset, utcNow, cancellationToken);
 
+        /// <inheritdoc />
+        public void Update(
+            string offset,
+            long? sequenceNumber,
+            DateTime utcNow,
+            CancellationToken cancellationToken)
+            => _inner.Update(offset, sequenceNumber, utcNow, cancellationToken);
+
         /// <summary>
         /// Flushes any pending checkpoint to persistent storage.
         /// Awaits any in-progress save, then persists the latest offset if it has advanced beyond the last saved value.

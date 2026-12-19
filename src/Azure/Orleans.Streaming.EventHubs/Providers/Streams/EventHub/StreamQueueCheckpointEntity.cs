@@ -10,6 +10,8 @@ namespace Orleans.Streams
         internal const string EventHubPartitionKeyPrefix = "EventHubCheckpoints_";
 
         public string Offset { get; set; } = string.Empty;
+        public long? SequenceNumber { get; set; }
+        public string? SequenceNumberOffset { get; set; }
         public string PartitionKey { get; set; } = null!;
         public string RowKey { get; set; } = null!;
         public DateTimeOffset? Timestamp { get; set; }

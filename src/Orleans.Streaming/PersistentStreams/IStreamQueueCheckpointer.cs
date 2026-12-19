@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -77,11 +78,60 @@ namespace Orleans.Streams
 #pragma warning restore CS0618
 
         /// <summary>
+        /// Updates the checkpoint with optional sequence number watermark metadata.
+        /// </summary>
+        /// <param name="offset">The offset.</param>
+        /// <param name="sequenceNumber">The sequence number associated with the offset, if available.</param>
+        /// <param name="utcNow">The current UTC time.</param>
+        /// <param name="cancellationToken">The cancellation token.</param>
+        void Update(
+            TCheckpoint offset,
+            long? sequenceNumber,
+            DateTime utcNow,
+            CancellationToken cancellationToken)
+            => Update(offset, utcNow, cancellationToken);
+
+        /// <summary>
         /// Flushes any pending checkpoint to persistent storage, ensuring the latest offset is durably saved.
         /// Called during shutdown or rebalancing to prevent message replay on restart.
         /// </summary>
         /// <param name="cancellationToken">The cancellation token.</param>
         /// <returns>A <see cref="Task"/> representing the flush operation.</returns>
         Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+    }
+
+    internal static class StreamCheckpointWatermarkComparer
+    {
+        public static int Compare(
+            string? candidateOffset,
+            long? candidateSequenceNumber,
+            string? currentOffset,
+            long? currentSequenceNumber,
+            IComparer<string>? fallbackComparer)
+        {
+            if (string.IsNullOrEmpty(candidateOffset))
+            {
+                return string.IsNullOrEmpty(currentOffset) ? 0 : -1;
+            }
+
+            if (string.IsNullOrEmpty(currentOffset))
+            {
+                return 1;
+            }
+
+            if (candidateSequenceNumber.HasValue && currentSequenceNumber.HasValue)
+            {
+                return candidateSequenceNumber.Value.CompareTo(currentSequenceNumber.Value);
+            }
+
+            if (!candidateSequenceNumber.HasValue && !currentSequenceNumber.HasValue)
+            {
+                return fallbackComparer is not null
+                    ? fallbackComparer.Compare(candidateOffset, currentOffset)
+                    : string.Equals(candidateOffset, currentOffset, StringComparison.Ordinal) ? 0 : 1;
+            }
+
+            return candidateSequenceNumber.HasValue ? 1 : -1;
+        }
     }
 }

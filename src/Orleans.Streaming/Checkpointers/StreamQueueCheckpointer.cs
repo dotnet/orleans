@@ -4,6 +4,20 @@ using System.Threading.Tasks;
 
 namespace Orleans.Streams;
 
+internal interface IWatermarkStreamCheckpointStore : IStreamCheckpointStore
+{
+    bool SupportsWatermark { get; }
+
+    ValueTask<(StreamCheckpointStoreState State, long? SequenceNumber)> LoadWithWatermark(
+        CancellationToken cancellationToken);
+
+    ValueTask<(StreamCheckpointStoreState State, long? SequenceNumber)> UpdateWithWatermark(
+        string checkpoint,
+        long? sequenceNumber,
+        string expectedVersion,
+        CancellationToken cancellationToken);
+}
+
 /// <summary>
 /// Coalesces and persists stream queue checkpoints using an <see cref="IStreamCheckpointStore"/>.
 /// </summary>
@@ -14,7 +28,10 @@ public sealed class StreamQueueCheckpointer : IStreamQueueCheckpointer<string>
     private readonly object _lock = new();
 
     private string _latestCheckpoint = string.Empty;
+    private long? _latestSequenceNumber;
     private StreamCheckpointStoreState _persistedState = new(string.Empty, string.Empty);
+    private long? _persistedSequenceNumber;
+    private bool _persistsWatermark;
     private Task _inProgressSave = Task.CompletedTask;
     private DateTime? _throttleSavesUntilUtc;
 
@@ -58,11 +75,24 @@ public sealed class StreamQueueCheckpointer : IStreamQueueCheckpointer<string>
     /// <inheritdoc />
     public async Task<string> Load(CancellationToken cancellationToken)
     {
-        var state = await _store.Load(cancellationToken);
+        StreamCheckpointStoreState state;
+        long? sequenceNumber = null;
+        if (_store is IWatermarkStreamCheckpointStore watermarkStore)
+        {
+            (state, sequenceNumber) = await watermarkStore.LoadWithWatermark(cancellationToken);
+        }
+        else
+        {
+            state = await _store.Load(cancellationToken);
+        }
+
         lock (_lock)
         {
             _latestCheckpoint = state.Checkpoint;
+            _latestSequenceNumber = sequenceNumber;
             _persistedState = state;
+            _persistedSequenceNumber = sequenceNumber;
+            _persistsWatermark = _store is IWatermarkStreamCheckpointStore;
         }
 
         return state.Checkpoint;
@@ -75,6 +105,14 @@ public sealed class StreamQueueCheckpointer : IStreamQueueCheckpointer<string>
 
     /// <inheritdoc />
     public void Update(string offset, DateTime utcNow, CancellationToken cancellationToken)
+        => Update(offset, sequenceNumber: null, utcNow, cancellationToken);
+
+    /// <inheritdoc />
+    public void Update(
+        string offset,
+        long? sequenceNumber,
+        DateTime utcNow,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(offset);
         cancellationToken.ThrowIfCancellationRequested();
@@ -83,7 +121,10 @@ public sealed class StreamQueueCheckpointer : IStreamQueueCheckpointer<string>
         {
             if (string.Equals(_latestCheckpoint, offset, StringComparison.Ordinal))
             {
-                if (string.Equals(_persistedState.Checkpoint, offset, StringComparison.Ordinal)
+                _latestSequenceNumber ??= sequenceNumber;
+
+                if ((string.Equals(_persistedState.Checkpoint, offset, StringComparison.Ordinal)
+                        && (!_persistsWatermark || _persistedSequenceNumber == _latestSequenceNumber))
                     || !_inProgressSave.IsCompleted
                     || (_throttleSavesUntilUtc.HasValue && _throttleSavesUntilUtc.Value > utcNow))
                 {
@@ -91,19 +132,25 @@ public sealed class StreamQueueCheckpointer : IStreamQueueCheckpointer<string>
                 }
 
                 _throttleSavesUntilUtc = utcNow + _options.PersistInterval;
-                _inProgressSave = Save(offset, cancellationToken);
+                _inProgressSave = Save(offset, _latestSequenceNumber, cancellationToken);
                 _inProgressSave.Ignore();
                 return;
             }
 
-            if (_options.CheckpointComparer is { } comparer
-                    && !string.IsNullOrEmpty(_latestCheckpoint)
-                    && comparer.Compare(offset, _latestCheckpoint) <= 0)
+            if ((_options.CheckpointComparer is not null || sequenceNumber.HasValue || _latestSequenceNumber.HasValue)
+                && !string.IsNullOrEmpty(_latestCheckpoint)
+                && StreamCheckpointWatermarkComparer.Compare(
+                    offset,
+                    sequenceNumber,
+                    _latestCheckpoint,
+                    _latestSequenceNumber,
+                    _options.CheckpointComparer) <= 0)
             {
                 return;
             }
 
             _latestCheckpoint = offset;
+            _latestSequenceNumber = sequenceNumber;
             if (_throttleSavesUntilUtc.HasValue
                 && (_throttleSavesUntilUtc.Value > utcNow || !_inProgressSave.IsCompleted))
             {
@@ -111,7 +158,7 @@ public sealed class StreamQueueCheckpointer : IStreamQueueCheckpointer<string>
             }
 
             _throttleSavesUntilUtc = utcNow + _options.PersistInterval;
-            _inProgressSave = Save(offset, cancellationToken);
+            _inProgressSave = Save(offset, sequenceNumber, cancellationToken);
             _inProgressSave.Ignore();
         }
     }
@@ -153,18 +200,22 @@ public sealed class StreamQueueCheckpointer : IStreamQueueCheckpointer<string>
                     continue;
                 }
 
-                if (string.Equals(_persistedState.Checkpoint, _latestCheckpoint, StringComparison.Ordinal))
+                if (string.Equals(_persistedState.Checkpoint, _latestCheckpoint, StringComparison.Ordinal)
+                    && (!_persistsWatermark || _persistedSequenceNumber == _latestSequenceNumber))
                 {
                     return;
                 }
 
-                _inProgressSave = Save(_latestCheckpoint, cancellationToken);
+                _inProgressSave = Save(_latestCheckpoint, _latestSequenceNumber, cancellationToken);
                 retryingSave = true;
             }
         }
     }
 
-    private async Task Save(string checkpoint, CancellationToken cancellationToken)
+    private async Task Save(
+        string checkpoint,
+        long? sequenceNumber,
+        CancellationToken cancellationToken)
     {
         string expectedVersion;
         lock (_lock)
@@ -174,28 +225,76 @@ public sealed class StreamQueueCheckpointer : IStreamQueueCheckpointer<string>
 
         while (true)
         {
-            var persistedState = await _store.Update(checkpoint, expectedVersion, cancellationToken);
+            StreamCheckpointStoreState persistedState;
+            long? persistedSequenceNumber = null;
+            if (_store is IWatermarkStreamCheckpointStore watermarkStore)
+            {
+                (persistedState, persistedSequenceNumber) =
+                    await watermarkStore.UpdateWithWatermark(
+                        checkpoint,
+                        sequenceNumber,
+                        expectedVersion,
+                        cancellationToken);
+            }
+            else
+            {
+                persistedState = await _store.Update(checkpoint, expectedVersion, cancellationToken);
+            }
 
             lock (_lock)
             {
                 _persistedState = persistedState;
+                if (_store is IWatermarkStreamCheckpointStore ws && !ws.SupportsWatermark)
+                {
+                    _persistsWatermark = false;
+                }
+
+                _persistedSequenceNumber = _persistsWatermark ? persistedSequenceNumber : null;
+
                 if (string.Equals(persistedState.Checkpoint, checkpoint, StringComparison.Ordinal))
                 {
+                    if (!_persistsWatermark)
+                    {
+                        _persistedSequenceNumber = sequenceNumber;
+                        return;
+                    }
+
+                    if (persistedSequenceNumber == sequenceNumber)
+                    {
+                        return;
+                    }
+                }
+
+                var effectiveLatestSequenceNumber = _persistsWatermark ? _latestSequenceNumber : null;
+                var effectiveCandidateSequenceNumber = _persistsWatermark ? sequenceNumber : null;
+                var effectivePersistedSequenceNumber = _persistsWatermark ? persistedSequenceNumber : null;
+
+                if (_options.CheckpointComparer is not { } comparer
+                    && !effectiveCandidateSequenceNumber.HasValue
+                    && !effectivePersistedSequenceNumber.HasValue)
+                {
+                    _latestCheckpoint = persistedState.Checkpoint;
+                    _latestSequenceNumber = effectivePersistedSequenceNumber;
                     return;
                 }
 
-                if (_options.CheckpointComparer is not { } comparer)
+                if (StreamCheckpointWatermarkComparer.Compare(
+                    _latestCheckpoint,
+                    effectiveLatestSequenceNumber,
+                    persistedState.Checkpoint,
+                    effectivePersistedSequenceNumber,
+                    _options.CheckpointComparer) <= 0)
                 {
                     _latestCheckpoint = persistedState.Checkpoint;
-                    return;
+                    _latestSequenceNumber = effectivePersistedSequenceNumber;
                 }
 
-                if (Compare(comparer, _latestCheckpoint, persistedState.Checkpoint) <= 0)
-                {
-                    _latestCheckpoint = persistedState.Checkpoint;
-                }
-
-                if (Compare(comparer, checkpoint, persistedState.Checkpoint) <= 0)
+                if (StreamCheckpointWatermarkComparer.Compare(
+                    checkpoint,
+                    effectiveCandidateSequenceNumber,
+                    persistedState.Checkpoint,
+                    effectivePersistedSequenceNumber,
+                    _options.CheckpointComparer) <= 0)
                 {
                     return;
                 }
@@ -203,15 +302,5 @@ public sealed class StreamQueueCheckpointer : IStreamQueueCheckpointer<string>
                 expectedVersion = persistedState.Version;
             }
         }
-    }
-
-    private static int Compare(IComparer<string> comparer, string left, string right)
-    {
-        if (string.IsNullOrEmpty(left))
-        {
-            return string.IsNullOrEmpty(right) ? 0 : -1;
-        }
-
-        return string.IsNullOrEmpty(right) ? 1 : comparer.Compare(left, right);
     }
 }

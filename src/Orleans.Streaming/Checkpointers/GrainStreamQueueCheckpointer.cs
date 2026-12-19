@@ -1,8 +1,10 @@
 using System;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using Orleans.Configuration;
 using Orleans.Providers;
+using Orleans.Runtime;
 
 namespace Orleans.Streams
 {
@@ -183,11 +185,29 @@ namespace Orleans.Streams
             => _inner.Update(offset, utcNow, cancellationToken);
 
         /// <inheritdoc />
+        public void Update(
+            string offset,
+            long? sequenceNumber,
+            DateTime utcNow,
+            CancellationToken cancellationToken)
+            => _inner.Update(
+                offset,
+                sequenceNumber,
+                utcNow,
+                cancellationToken);
+
+        /// <inheritdoc />
         public Task FlushAsync(CancellationToken cancellationToken)
             => _inner.FlushAsync(cancellationToken);
 
-        private sealed class StreamCheckpointStoreAdapter(IStreamCheckpointerGrain grain) : IStreamCheckpointStore
+        private sealed class StreamCheckpointStoreAdapter(IStreamCheckpointerGrain grain) : IWatermarkStreamCheckpointStore
         {
+            private readonly IWatermarkStreamCheckpointerGrain? _watermarkGrain = grain as IWatermarkStreamCheckpointerGrain
+                ?? (grain is GrainReference grainReference ? grainReference.AsReference<IWatermarkStreamCheckpointerGrain>() : null);
+            private volatile bool _watermarkUnsupported;
+
+            public bool SupportsWatermark => !_watermarkUnsupported && _watermarkGrain is not null;
+
             public async ValueTask<StreamCheckpointStoreState> Load(CancellationToken cancellationToken)
             {
                 var checkpoint = await grain.Load(cancellationToken).ConfigureAwait(false);
@@ -205,6 +225,96 @@ namespace Orleans.Streams
                     cancellationToken).ConfigureAwait(false);
                 return new(persistedCheckpoint, persistedCheckpoint);
             }
+
+            public async ValueTask<(StreamCheckpointStoreState State, long? SequenceNumber)> LoadWithWatermark(
+                CancellationToken cancellationToken)
+            {
+                if (!_watermarkUnsupported && _watermarkGrain is not null)
+                {
+                    try
+                    {
+                        var watermark = await _watermarkGrain.LoadWithWatermark(cancellationToken).ConfigureAwait(false);
+                        return (new(watermark.Checkpoint, FormatVersion(watermark.Checkpoint, watermark.SequenceNumber)), watermark.SequenceNumber);
+                    }
+                    catch (Exception ex) when (IsWatermarkUnsupportedException(ex, cancellationToken))
+                    {
+                        _watermarkUnsupported = true;
+                    }
+                }
+
+                var legacyState = await Load(cancellationToken).ConfigureAwait(false);
+                return (new(legacyState.Checkpoint, FormatVersion(legacyState.Checkpoint, null)), null);
+            }
+
+            public async ValueTask<(StreamCheckpointStoreState State, long? SequenceNumber)> UpdateWithWatermark(
+                string checkpoint,
+                long? sequenceNumber,
+                string expectedVersion,
+                CancellationToken cancellationToken)
+            {
+                var (expectedCheckpoint, expectedSequenceNumber) = ParseVersion(expectedVersion);
+
+                if (!_watermarkUnsupported && _watermarkGrain is not null)
+                {
+                    try
+                    {
+                        var watermark = await _watermarkGrain.UpdateWithWatermark(
+                            checkpoint,
+                            sequenceNumber,
+                            expectedCheckpoint,
+                            expectedSequenceNumber,
+                            cancellationToken).ConfigureAwait(false);
+                        return (new(watermark.Checkpoint, FormatVersion(watermark.Checkpoint, watermark.SequenceNumber)), watermark.SequenceNumber);
+                    }
+                    catch (Exception ex) when (IsWatermarkUnsupportedException(ex, cancellationToken))
+                    {
+                        _watermarkUnsupported = true;
+                    }
+                }
+
+                var legacyState = await Update(checkpoint, expectedCheckpoint, cancellationToken).ConfigureAwait(false);
+                return (new(legacyState.Checkpoint, FormatVersion(legacyState.Checkpoint, null)), null);
+            }
+
+            private static string FormatVersion(string checkpoint, long? sequenceNumber)
+                => sequenceNumber.HasValue
+                    ? $"1:{checkpoint.Length.ToString(System.Globalization.CultureInfo.InvariantCulture)}:{checkpoint}:{sequenceNumber.Value.ToString(System.Globalization.CultureInfo.InvariantCulture)}"
+                    : $"0:{checkpoint}";
+
+            private static (string Checkpoint, long? SequenceNumber) ParseVersion(string version)
+            {
+                if (version.StartsWith("0:", StringComparison.Ordinal))
+                {
+                    return (version[2..], null);
+                }
+
+                if (version.StartsWith("1:", StringComparison.Ordinal))
+                {
+                    var secondColon = version.IndexOf(':', 2);
+                    if (secondColon > 2
+                        && int.TryParse(version.AsSpan(2, secondColon - 2), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var length))
+                    {
+                        var thirdColon = secondColon + 1 + length;
+                        if (thirdColon < version.Length
+                            && version[thirdColon] == ':'
+                            && long.TryParse(version.AsSpan(thirdColon + 1), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var seq))
+                        {
+                            return (version.Substring(secondColon + 1, length), seq);
+                        }
+                    }
+                }
+
+                return (version, null);
+            }
+
+            private static bool IsWatermarkUnsupportedException(Exception ex, CancellationToken cancellationToken)
+                => !cancellationToken.IsCancellationRequested
+                && (ex is InvalidCastException or NotSupportedException or TypeLoadException
+                    || (ex is InvalidOperationException && ex.Message.Contains("does not implement", StringComparison.Ordinal))
+                    || (ex is OrleansException
+                        && (ex.Message.Contains("No active nodes are compatible with grain", StringComparison.Ordinal)
+                            || ex.Message.Contains("does not implement", StringComparison.Ordinal)
+                            || ex.Message.Contains(nameof(IWatermarkStreamCheckpointerGrain), StringComparison.Ordinal))));
         }
     }
 }

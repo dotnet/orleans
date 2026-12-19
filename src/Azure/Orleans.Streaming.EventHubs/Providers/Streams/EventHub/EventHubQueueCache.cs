@@ -245,6 +245,7 @@ namespace Orleans.Streaming.EventHubs
             {
                 checkpointer.Update(
                     this.dataAdapter.GetOffset(lastItemPurged.Value),
+                    lastItemPurged.Value.SequenceNumber,
                     DateTime.UtcNow,
                     CancellationToken.None);
             }

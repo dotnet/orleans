@@ -1,3 +1,4 @@
+using System;
 using System.Threading;
 using System.Threading.Tasks;
 using Orleans.Placement;
@@ -11,7 +12,7 @@ namespace Orleans.Streams
     /// </summary>
     [PreferLocalPlacement]
     [GrainType("stream.checkpoint")]
-    public class StreamCheckpointGrain : Grain, IStreamCheckpointerGrain
+    public class StreamCheckpointGrain : Grain, IStreamCheckpointerGrain, IWatermarkStreamCheckpointerGrain
     {
         internal const string StateName = "chk";
         private readonly IPersistentState<StreamCheckpointerGrainState> _state;
@@ -35,6 +36,16 @@ namespace Orleans.Streams
                 : ValueTask.FromResult(_state.State.Checkpoint);
         }
 
+        ValueTask<StreamCheckpointWatermark> IWatermarkStreamCheckpointerGrain.LoadWithWatermark(
+            CancellationToken cancellationToken)
+        {
+            return cancellationToken.IsCancellationRequested
+                ? ValueTask.FromCanceled<StreamCheckpointWatermark>(cancellationToken)
+                : ValueTask.FromResult(new StreamCheckpointWatermark(
+                    _state.State.Checkpoint,
+                    _state.State.SequenceNumber));
+        }
+
         /// <inheritdoc />
         public async ValueTask<string> Update(
             string offset,
@@ -42,13 +53,39 @@ namespace Orleans.Streams
             CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (!string.Equals(_state.State.Checkpoint, expectedCheckpoint, StringComparison.Ordinal))
+            var currentSequenceNumber = _state.State.SequenceNumber;
+            var nextSequenceNumber = string.Equals(_state.State.Checkpoint, offset, StringComparison.Ordinal)
+                ? currentSequenceNumber
+                : null;
+            var result = await ((IWatermarkStreamCheckpointerGrain)this).UpdateWithWatermark(
+                offset,
+                nextSequenceNumber,
+                expectedCheckpoint,
+                currentSequenceNumber,
+                cancellationToken);
+            return result.Checkpoint;
+        }
+
+        async ValueTask<StreamCheckpointWatermark> IWatermarkStreamCheckpointerGrain.UpdateWithWatermark(
+            string offset,
+            long? sequenceNumber,
+            string expectedCheckpoint,
+            long? expectedSequenceNumber,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!string.Equals(_state.State.Checkpoint, expectedCheckpoint, StringComparison.Ordinal)
+                || _state.State.SequenceNumber != expectedSequenceNumber)
             {
-                return _state.State.Checkpoint;
+                return new StreamCheckpointWatermark(
+                    _state.State.Checkpoint,
+                    _state.State.SequenceNumber);
             }
 
             var previousCheckpoint = _state.State.Checkpoint;
+            var previousSequenceNumber = _state.State.SequenceNumber;
             _state.State.Checkpoint = offset;
+            _state.State.SequenceNumber = sequenceNumber;
             try
             {
                 await _state.WriteStateAsync(cancellationToken);
@@ -56,10 +93,11 @@ namespace Orleans.Streams
             catch
             {
                 _state.State.Checkpoint = previousCheckpoint;
+                _state.State.SequenceNumber = previousSequenceNumber;
                 throw;
             }
 
-            return offset;
+            return new StreamCheckpointWatermark(offset, sequenceNumber);
         }
     }
 
