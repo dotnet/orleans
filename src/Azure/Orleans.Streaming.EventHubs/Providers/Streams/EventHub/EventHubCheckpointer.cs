@@ -133,10 +133,9 @@ namespace Orleans.Streaming.EventHubs
         public void Update(
             string offset,
             long? sequenceNumber,
-            DateTimeOffset? enqueuedTimeUtc,
             DateTime utcNow,
             CancellationToken cancellationToken)
-            => _inner.Update(offset, sequenceNumber, enqueuedTimeUtc, utcNow, cancellationToken);
+            => _inner.Update(offset, sequenceNumber, utcNow, cancellationToken);
 
         /// <summary>
         /// Flushes any pending checkpoint to persistent storage.

@@ -1073,22 +1073,7 @@ namespace Orleans.Streams
         }
 
         private static bool IsBefore(StreamSequenceToken current, StreamSequenceToken other)
-        {
-            var comparison = EventSequenceTokenCompatibility.Compare(current, other);
-            if (current is IWatermarkStreamSequenceToken currentWatermark
-                && other is IWatermarkStreamSequenceToken otherWatermark
-                && currentWatermark.EnqueuedTimeUtc is { } currentEnqueuedTime
-                && otherWatermark.EnqueuedTimeUtc is { } otherEnqueuedTime)
-            {
-                var timeComparison = currentEnqueuedTime.CompareTo(otherEnqueuedTime);
-                if (timeComparison != 0)
-                {
-                    return timeComparison < 0;
-                }
-            }
-
-            return comparison < 0;
-        }
+            => EventSequenceTokenCompatibility.Compare(current, other) < 0;
 
         private void RegisterStream(
             QualifiedStreamId streamId,

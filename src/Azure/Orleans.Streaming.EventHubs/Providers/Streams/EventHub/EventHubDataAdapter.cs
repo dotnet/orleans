@@ -80,7 +80,7 @@ namespace Orleans.Streaming.EventHubs
         {
             StreamId streamId = this.GetStreamIdentity(queueMessage);
             StreamSequenceToken token =
-                new EventHubSequenceTokenV2(queueMessage.OffsetString, queueMessage.SequenceNumber, 0, queueMessage.EnqueuedTime);
+                new EventHubSequenceTokenV2(queueMessage.OffsetString, queueMessage.SequenceNumber, 0);
             return new StreamPosition(streamId, token);
         }
 

@@ -78,17 +78,15 @@ namespace Orleans.Streams
 #pragma warning restore CS0618
 
         /// <summary>
-        /// Updates the checkpoint with optional sequence and enqueue-time watermark metadata.
+        /// Updates the checkpoint with optional sequence number watermark metadata.
         /// </summary>
         /// <param name="offset">The offset.</param>
         /// <param name="sequenceNumber">The sequence number associated with the offset, if available.</param>
-        /// <param name="enqueuedTimeUtc">The UTC enqueue timestamp associated with the offset, if available.</param>
         /// <param name="utcNow">The current UTC time.</param>
         /// <param name="cancellationToken">The cancellation token.</param>
         void Update(
             TCheckpoint offset,
             long? sequenceNumber,
-            DateTimeOffset? enqueuedTimeUtc,
             DateTime utcNow,
             CancellationToken cancellationToken)
             => Update(offset, utcNow, cancellationToken);
@@ -102,20 +100,13 @@ namespace Orleans.Streams
         Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
     }
 
-    internal interface IWatermarkStreamSequenceToken
-    {
-        DateTimeOffset? EnqueuedTimeUtc { get; }
-    }
-
     internal static class StreamCheckpointWatermarkComparer
     {
         public static int Compare(
             string? candidateOffset,
             long? candidateSequenceNumber,
-            DateTimeOffset? candidateEnqueuedTimeUtc,
             string? currentOffset,
             long? currentSequenceNumber,
-            DateTimeOffset? currentEnqueuedTimeUtc,
             IComparer<string>? fallbackComparer)
         {
             if (string.IsNullOrWhiteSpace(candidateOffset)
@@ -132,15 +123,6 @@ namespace Orleans.Streams
 
             if (candidateSequenceNumber.HasValue && currentSequenceNumber.HasValue)
             {
-                if (candidateEnqueuedTimeUtc.HasValue && currentEnqueuedTimeUtc.HasValue)
-                {
-                    var timeComparison = candidateEnqueuedTimeUtc.Value.CompareTo(currentEnqueuedTimeUtc.Value);
-                    if (timeComparison != 0)
-                    {
-                        return timeComparison;
-                    }
-                }
-
                 return candidateSequenceNumber.Value.CompareTo(currentSequenceNumber.Value);
             }
 

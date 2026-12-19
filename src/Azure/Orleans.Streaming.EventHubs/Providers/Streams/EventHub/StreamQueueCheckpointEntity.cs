@@ -11,7 +11,6 @@ namespace Orleans.Streams
 
         public string Offset { get; set; } = string.Empty;
         public long? SequenceNumber { get; set; }
-        public DateTimeOffset? EnqueuedTimeUtc { get; set; }
         public string PartitionKey { get; set; } = null!;
         public string RowKey { get; set; } = null!;
         public DateTimeOffset? Timestamp { get; set; }

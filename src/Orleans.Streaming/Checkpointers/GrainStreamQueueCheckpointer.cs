@@ -188,13 +188,11 @@ namespace Orleans.Streams
         public void Update(
             string offset,
             long? sequenceNumber,
-            DateTimeOffset? enqueuedTimeUtc,
             DateTime utcNow,
             CancellationToken cancellationToken)
             => _inner.Update(
                 offset,
                 sequenceNumber,
-                enqueuedTimeUtc,
                 utcNow,
                 cancellationToken);
 
@@ -226,7 +224,7 @@ namespace Orleans.Streams
                 return new(persistedCheckpoint, persistedCheckpoint);
             }
 
-            public async ValueTask<(StreamCheckpointStoreState State, long? SequenceNumber, DateTimeOffset? EnqueuedTimeUtc)> LoadWithWatermark(
+            public async ValueTask<(StreamCheckpointStoreState State, long? SequenceNumber)> LoadWithWatermark(
                 CancellationToken cancellationToken)
             {
                 if (!_watermarkUnsupported && _watermarkGrain is not null)
@@ -234,7 +232,7 @@ namespace Orleans.Streams
                     try
                     {
                         var watermark = await _watermarkGrain.LoadWithWatermark(cancellationToken).ConfigureAwait(false);
-                        return (new(watermark.Checkpoint, watermark.Checkpoint), watermark.SequenceNumber, watermark.EnqueuedTimeUtc);
+                        return (new(watermark.Checkpoint, watermark.Checkpoint), watermark.SequenceNumber);
                     }
                     catch (Exception ex) when (IsWatermarkUnsupportedException(ex, cancellationToken))
                     {
@@ -243,13 +241,12 @@ namespace Orleans.Streams
                 }
 
                 var legacyState = await Load(cancellationToken).ConfigureAwait(false);
-                return (legacyState, null, null);
+                return (legacyState, null);
             }
 
-            public async ValueTask<(StreamCheckpointStoreState State, long? SequenceNumber, DateTimeOffset? EnqueuedTimeUtc)> UpdateWithWatermark(
+            public async ValueTask<(StreamCheckpointStoreState State, long? SequenceNumber)> UpdateWithWatermark(
                 string checkpoint,
                 long? sequenceNumber,
-                DateTimeOffset? enqueuedTimeUtc,
                 string expectedVersion,
                 CancellationToken cancellationToken)
             {
@@ -260,10 +257,9 @@ namespace Orleans.Streams
                         var watermark = await _watermarkGrain.UpdateWithWatermark(
                             checkpoint,
                             sequenceNumber,
-                            enqueuedTimeUtc,
                             expectedVersion,
                             cancellationToken).ConfigureAwait(false);
-                        return (new(watermark.Checkpoint, watermark.Checkpoint), watermark.SequenceNumber, watermark.EnqueuedTimeUtc);
+                        return (new(watermark.Checkpoint, watermark.Checkpoint), watermark.SequenceNumber);
                     }
                     catch (Exception ex) when (IsWatermarkUnsupportedException(ex, cancellationToken))
                     {
@@ -272,7 +268,7 @@ namespace Orleans.Streams
                 }
 
                 var legacyState = await Update(checkpoint, expectedVersion, cancellationToken).ConfigureAwait(false);
-                return (legacyState, null, null);
+                return (legacyState, null);
             }
 
             private static bool IsWatermarkUnsupportedException(Exception ex, CancellationToken cancellationToken)

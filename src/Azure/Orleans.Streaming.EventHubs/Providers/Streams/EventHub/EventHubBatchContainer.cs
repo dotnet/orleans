@@ -62,11 +62,7 @@ namespace Orleans.Streaming.EventHubs
         {
             this.eventHubMessage = eventHubMessage;
             this.Serializer = serializer;
-            token = new EventHubSequenceTokenV2(
-                eventHubMessage.Offset,
-                eventHubMessage.SequenceNumber,
-                0,
-                new DateTimeOffset(DateTime.SpecifyKind(eventHubMessage.EnqueueTimeUtc, DateTimeKind.Utc)));
+            token = new EventHubSequenceTokenV2(eventHubMessage.Offset, eventHubMessage.SequenceNumber, 0);
         }
 
         [GeneratedActivatorConstructor]
@@ -82,7 +78,7 @@ namespace Orleans.Streaming.EventHubs
         /// <returns></returns>
         public IEnumerable<Tuple<T, StreamSequenceToken>> GetEvents<T>()
         {
-            return GetPayload().Events.Cast<T>().Select((e, i) => Tuple.Create<T, StreamSequenceToken>(e, new EventHubSequenceTokenV2(token.EventHubOffset, token.SequenceNumber, i, token.EnqueuedTimeUtc)));
+            return GetPayload().Events.Cast<T>().Select((e, i) => Tuple.Create<T, StreamSequenceToken>(e, new EventHubSequenceTokenV2(token.EventHubOffset, token.SequenceNumber, i)));
         }
 
         /// <summary>

@@ -20,11 +20,5 @@ namespace Orleans.Streams
         /// </summary>
         [Id(1)]
         public long? SequenceNumber { get; set; }
-
-        /// <summary>
-        /// Gets or sets the persisted UTC enqueue timestamp watermark.
-        /// </summary>
-        [Id(2)]
-        public DateTimeOffset? EnqueuedTimeUtc { get; set; }
     }
 }

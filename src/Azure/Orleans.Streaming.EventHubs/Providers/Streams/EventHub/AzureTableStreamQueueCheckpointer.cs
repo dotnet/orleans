@@ -23,10 +23,8 @@ namespace Orleans.Streams
         private DateTime? _throttleSavesUntilUtc;
         private string _latestCheckpoint = string.Empty;
         private long? _latestSequenceNumber;
-        private DateTimeOffset? _latestEnqueuedTimeUtc;
         private string _persistedCheckpoint = string.Empty;
         private long? _persistedSequenceNumber;
-        private DateTimeOffset? _persistedEnqueuedTimeUtc;
 
         private AzureTableStreamQueueCheckpointer(
             AzureTableStreamCheckpointerOptions options,
@@ -118,7 +116,6 @@ namespace Orleans.Streams
             var result = await _dataManager.ReadSingleTableEntryAsync(_entity.PartitionKey, _entity.RowKey);
             var checkpoint = result.Entity?.Offset ?? string.Empty;
             var sequenceNumber = result.Entity?.SequenceNumber;
-            var enqueuedTimeUtc = result.Entity?.EnqueuedTimeUtc;
             lock (_lock)
             {
                 if (result.Entity is not null)
@@ -128,10 +125,8 @@ namespace Orleans.Streams
 
                 _latestCheckpoint = checkpoint;
                 _latestSequenceNumber = sequenceNumber;
-                _latestEnqueuedTimeUtc = enqueuedTimeUtc;
                 _persistedCheckpoint = checkpoint;
                 _persistedSequenceNumber = sequenceNumber;
-                _persistedEnqueuedTimeUtc = enqueuedTimeUtc;
             }
 
             return checkpoint;
@@ -139,13 +134,12 @@ namespace Orleans.Streams
 
         /// <inheritdoc />
         public void Update(string offset, DateTime utcNow)
-            => Update(offset, sequenceNumber: null, enqueuedTimeUtc: null, utcNow, CancellationToken.None);
+            => Update(offset, sequenceNumber: null, utcNow, CancellationToken.None);
 
         /// <inheritdoc />
         public void Update(
             string offset,
             long? sequenceNumber,
-            DateTimeOffset? enqueuedTimeUtc,
             DateTime utcNow,
             CancellationToken cancellationToken)
         {
@@ -157,11 +151,9 @@ namespace Orleans.Streams
                 if (string.Equals(_latestCheckpoint, offset, StringComparison.Ordinal))
                 {
                     _latestSequenceNumber ??= sequenceNumber;
-                    _latestEnqueuedTimeUtc ??= enqueuedTimeUtc;
 
                     if ((string.Equals(_persistedCheckpoint, offset, StringComparison.Ordinal)
-                            && _persistedSequenceNumber == _latestSequenceNumber
-                            && _persistedEnqueuedTimeUtc == _latestEnqueuedTimeUtc)
+                            && _persistedSequenceNumber == _latestSequenceNumber)
                         || (_throttleSavesUntilUtc.HasValue
                             && (_throttleSavesUntilUtc.Value > utcNow || !_inProgressSave.IsCompleted)))
                     {
@@ -169,7 +161,7 @@ namespace Orleans.Streams
                     }
 
                     _throttleSavesUntilUtc = utcNow + _persistInterval;
-                    _inProgressSave = Save(offset, _latestSequenceNumber, _latestEnqueuedTimeUtc);
+                    _inProgressSave = Save(offset, _latestSequenceNumber);
                     _inProgressSave.Ignore();
                     return;
                 }
@@ -179,10 +171,8 @@ namespace Orleans.Streams
                     && StreamCheckpointWatermarkComparer.Compare(
                         offset,
                         sequenceNumber,
-                        enqueuedTimeUtc,
                         _latestCheckpoint,
                         _latestSequenceNumber,
-                        _latestEnqueuedTimeUtc,
                         _checkpointComparer) <= 0)
                 {
                     return;
@@ -190,7 +180,6 @@ namespace Orleans.Streams
 
                 _latestCheckpoint = offset;
                 _latestSequenceNumber = sequenceNumber;
-                _latestEnqueuedTimeUtc = enqueuedTimeUtc;
                 if (_throttleSavesUntilUtc.HasValue
                     && (_throttleSavesUntilUtc.Value > utcNow || !_inProgressSave.IsCompleted))
                 {
@@ -198,7 +187,7 @@ namespace Orleans.Streams
                 }
 
                 _throttleSavesUntilUtc = utcNow + _persistInterval;
-                _inProgressSave = Save(offset, sequenceNumber, enqueuedTimeUtc);
+                _inProgressSave = Save(offset, sequenceNumber);
                 _inProgressSave.Ignore();
             }
         }
@@ -241,29 +230,26 @@ namespace Orleans.Streams
                     }
 
                     if (string.Equals(_persistedCheckpoint, _latestCheckpoint, StringComparison.Ordinal)
-                        && _persistedSequenceNumber == _latestSequenceNumber
-                        && _persistedEnqueuedTimeUtc == _latestEnqueuedTimeUtc)
+                        && _persistedSequenceNumber == _latestSequenceNumber)
                     {
                         return;
                     }
 
-                    _inProgressSave = Save(_latestCheckpoint, _latestSequenceNumber, _latestEnqueuedTimeUtc);
+                    _inProgressSave = Save(_latestCheckpoint, _latestSequenceNumber);
                     retryingSave = true;
                 }
             }
         }
 
-        private async Task Save(string checkpoint, long? sequenceNumber, DateTimeOffset? enqueuedTimeUtc)
+        private async Task Save(string checkpoint, long? sequenceNumber)
         {
             _entity.Offset = checkpoint;
             _entity.SequenceNumber = sequenceNumber;
-            _entity.EnqueuedTimeUtc = enqueuedTimeUtc;
             await _dataManager.UpsertTableEntryAsync(_entity);
             lock (_lock)
             {
                 _persistedCheckpoint = checkpoint;
                 _persistedSequenceNumber = sequenceNumber;
-                _persistedEnqueuedTimeUtc = enqueuedTimeUtc;
             }
         }
 

@@ -297,11 +297,9 @@ namespace Orleans.Streaming.EventHubs
                 && !string.IsNullOrWhiteSpace(location.EventHubOffset)
                 && !string.Equals(location.EventHubOffset, EventHubConstants.StartOfStream, StringComparison.Ordinal))
             {
-                var enqueuedTimeUtc = (earliestSubscriptionToken as EventHubSequenceToken)?.EnqueuedTimeUtc;
                 this.checkpointer?.Update(
                     location.EventHubOffset,
                     location.SequenceNumber,
-                    enqueuedTimeUtc,
                     utcNow,
                     CancellationToken.None);
             }

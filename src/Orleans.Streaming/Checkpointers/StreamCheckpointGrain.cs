@@ -43,8 +43,7 @@ namespace Orleans.Streams
                 ? ValueTask.FromCanceled<StreamCheckpointWatermark>(cancellationToken)
                 : ValueTask.FromResult(new StreamCheckpointWatermark(
                     _state.State.Checkpoint,
-                    _state.State.SequenceNumber,
-                    _state.State.EnqueuedTimeUtc));
+                    _state.State.SequenceNumber));
         }
 
         /// <inheritdoc />
@@ -56,7 +55,6 @@ namespace Orleans.Streams
             var result = await ((IWatermarkStreamCheckpointerGrain)this).UpdateWithWatermark(
                 offset,
                 sequenceNumber: null,
-                enqueuedTimeUtc: null,
                 expectedCheckpoint,
                 cancellationToken);
             return result.Checkpoint;
@@ -65,7 +63,6 @@ namespace Orleans.Streams
         async ValueTask<StreamCheckpointWatermark> IWatermarkStreamCheckpointerGrain.UpdateWithWatermark(
             string offset,
             long? sequenceNumber,
-            DateTimeOffset? enqueuedTimeUtc,
             string expectedCheckpoint,
             CancellationToken cancellationToken)
         {
@@ -74,16 +71,13 @@ namespace Orleans.Streams
             {
                 return new StreamCheckpointWatermark(
                     _state.State.Checkpoint,
-                    _state.State.SequenceNumber,
-                    _state.State.EnqueuedTimeUtc);
+                    _state.State.SequenceNumber);
             }
 
             var previousCheckpoint = _state.State.Checkpoint;
             var previousSequenceNumber = _state.State.SequenceNumber;
-            var previousEnqueuedTimeUtc = _state.State.EnqueuedTimeUtc;
             _state.State.Checkpoint = offset;
             _state.State.SequenceNumber = sequenceNumber;
-            _state.State.EnqueuedTimeUtc = enqueuedTimeUtc;
             try
             {
                 await _state.WriteStateAsync(cancellationToken);
@@ -92,11 +86,10 @@ namespace Orleans.Streams
             {
                 _state.State.Checkpoint = previousCheckpoint;
                 _state.State.SequenceNumber = previousSequenceNumber;
-                _state.State.EnqueuedTimeUtc = previousEnqueuedTimeUtc;
                 throw;
             }
 
-            return new StreamCheckpointWatermark(offset, sequenceNumber, enqueuedTimeUtc);
+            return new StreamCheckpointWatermark(offset, sequenceNumber);
         }
     }
 

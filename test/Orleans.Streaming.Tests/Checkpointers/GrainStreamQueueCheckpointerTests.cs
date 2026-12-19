@@ -456,8 +456,7 @@ public sealed class GrainStreamQueueCheckpointerTests : StreamQueueCheckpointerT
         Assert.Equal("initial", await checkpointer.Load(CancellationToken.None));
 
         var now = DateTime.UtcNow;
-        var enqueuedTimeUtc = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
-        checkpointer.Update("2:0:100", sequenceNumber: 42, enqueuedTimeUtc, now, CancellationToken.None);
+        checkpointer.Update("2:0:100", sequenceNumber: 42, now, CancellationToken.None);
         await checkpointer.FlushAsync(CancellationToken.None);
 
         Assert.Equal("2:0:100", await grain.Load(CancellationToken.None));
@@ -479,8 +478,7 @@ public sealed class GrainStreamQueueCheckpointerTests : StreamQueueCheckpointerT
 
         Assert.Equal("10", await checkpointer.Load(CancellationToken.None));
 
-        var enqueuedTimeUtc = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
-        checkpointer.Update("2:0:100", sequenceNumber: 42, enqueuedTimeUtc, DateTime.UtcNow, CancellationToken.None);
+        checkpointer.Update("2:0:100", sequenceNumber: 42, DateTime.UtcNow, CancellationToken.None);
         await checkpointer.FlushAsync(CancellationToken.None);
 
         Assert.Equal(1, grain.WatermarkLoadCalls);
@@ -507,8 +505,7 @@ public sealed class GrainStreamQueueCheckpointerTests : StreamQueueCheckpointerT
 
         Assert.Equal("10", await checkpointer.Load(CancellationToken.None));
 
-        var enqueuedTimeUtc = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
-        checkpointer.Update("2:0:100", sequenceNumber: 42, enqueuedTimeUtc, DateTime.UtcNow, CancellationToken.None);
+        checkpointer.Update("2:0:100", sequenceNumber: 42, DateTime.UtcNow, CancellationToken.None);
 
         var actual = await Assert.ThrowsAsync<OrleansException>(
             () => checkpointer.FlushAsync(CancellationToken.None));
@@ -540,15 +537,12 @@ public sealed class GrainStreamQueueCheckpointerTests : StreamQueueCheckpointerT
         await checkpointer.FlushAsync(CancellationToken.None);
         Assert.Equal("20", state.Checkpoint);
         Assert.Null(state.SequenceNumber);
-        Assert.Null(state.EnqueuedTimeUtc);
 
-        var enqueuedTimeUtc = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
-        checkpointer.Update("20", sequenceNumber: 42, enqueuedTimeUtc, t0.AddSeconds(5), CancellationToken.None);
+        checkpointer.Update("20", sequenceNumber: 42, t0.AddSeconds(5), CancellationToken.None);
         await checkpointer.FlushAsync(CancellationToken.None);
 
         Assert.Equal("20", state.Checkpoint);
         Assert.Equal(42, state.SequenceNumber);
-        Assert.Equal(enqueuedTimeUtc, state.EnqueuedTimeUtc);
         await storage.Received(2).WriteStateAsync(Arg.Any<CancellationToken>());
     }
 
@@ -568,12 +562,11 @@ public sealed class GrainStreamQueueCheckpointerTests : StreamQueueCheckpointerT
         }
 
         public ValueTask<StreamCheckpointWatermark> LoadWithWatermark(CancellationToken cancellationToken)
-            => ValueTask.FromResult(new StreamCheckpointWatermark(initialCheckpoint, null, null));
+            => ValueTask.FromResult(new StreamCheckpointWatermark(initialCheckpoint, null));
 
         public ValueTask<StreamCheckpointWatermark> UpdateWithWatermark(
             string offset,
             long? sequenceNumber,
-            DateTimeOffset? enqueuedTimeUtc,
             string expectedCheckpoint,
             CancellationToken cancellationToken)
         {
@@ -618,7 +611,6 @@ public sealed class GrainStreamQueueCheckpointerTests : StreamQueueCheckpointerT
         public ValueTask<StreamCheckpointWatermark> UpdateWithWatermark(
             string offset,
             long? sequenceNumber,
-            DateTimeOffset? enqueuedTimeUtc,
             string expectedCheckpoint,
             CancellationToken cancellationToken)
         {

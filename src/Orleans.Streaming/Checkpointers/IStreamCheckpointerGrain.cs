@@ -39,7 +39,6 @@ namespace Orleans.Streams
         ValueTask<StreamCheckpointWatermark> UpdateWithWatermark(
             string offset,
             long? sequenceNumber,
-            DateTimeOffset? enqueuedTimeUtc,
             string expectedCheckpoint,
             CancellationToken cancellationToken);
     }
@@ -47,8 +46,7 @@ namespace Orleans.Streams
     [GenerateSerializer]
     internal readonly record struct StreamCheckpointWatermark(
         [property: Id(0)] string Checkpoint,
-        [property: Id(1)] long? SequenceNumber,
-        [property: Id(2)] DateTimeOffset? EnqueuedTimeUtc);
+        [property: Id(1)] long? SequenceNumber);
 
     [DefaultGrainType("stream.checkpoint.configured")]
     internal interface IConfiguredStreamCheckpointerGrain : IStreamCheckpointerGrain
