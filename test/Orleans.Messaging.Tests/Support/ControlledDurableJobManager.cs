@@ -13,6 +13,7 @@ public sealed class DurableJobManagerProbe
     private readonly ConcurrentDictionary<string, int> _postScheduleFailures = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<(string JobName, GrainId Target), int> _duplicates = [];
     private readonly ConcurrentDictionary<string, int> _skips = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, ConcurrentQueue<string>> _skippedJobIds = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<(string JobName, GrainId Target), ConcurrentQueue<DurableJob>> _scheduledJobs = [];
     private readonly ConcurrentDictionary<string, ScheduleBarrier> _scheduleBarriers = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<(string JobName, GrainId Target), ConcurrentQueue<(string JobId, bool Canceled)>> _cancellations = [];
@@ -65,6 +66,12 @@ public sealed class DurableJobManagerProbe
     public void SkipNext(string jobName) =>
         _skips.AddOrUpdate(jobName, 1, static (_, count) => count + 1);
 
+    public void SkipNext(string jobName, string jobId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(jobId);
+        _skippedJobIds.GetOrAdd(jobName, static _ => new()).Enqueue(jobId);
+    }
+
     public void DuplicateNext(string jobName, GrainId target) =>
         _duplicates.AddOrUpdate((jobName, target), 1, static (_, count) => count + 1);
 
@@ -103,8 +110,12 @@ public sealed class DurableJobManagerProbe
     internal bool ShouldFailAfterSchedule(string jobName)
         => TryConsumeFailure(_postScheduleFailures, jobName);
 
-    internal bool ShouldSkip(string jobName)
-        => TryConsumeFailure(_skips, jobName);
+    internal bool ShouldSkip(string jobName, out string? jobId)
+    {
+        if (_skippedJobIds.TryGetValue(jobName, out var jobIds) && jobIds.TryDequeue(out jobId)) return true;
+        jobId = null;
+        return TryConsumeFailure(_skips, jobName);
+    }
 
     internal bool ShouldDuplicate(ScheduleJobRequest request)
         => TryConsumeFailure(_duplicates, (request.JobName, request.Target));
@@ -164,11 +175,11 @@ internal sealed class ControlledDurableJobManager(
         }
 
         await probe.WaitIfBlockedAsync(request.JobName, cancellationToken);
-        if (probe.ShouldSkip(request.JobName))
+        if (probe.ShouldSkip(request.JobName, out var skippedJobId))
         {
             return new DurableJob
             {
-                Id = Guid.NewGuid().ToString("N"),
+                Id = skippedJobId ?? Guid.NewGuid().ToString("N"),
                 Name = request.JobName,
                 ShardId = "skipped",
                 TargetGrainId = request.Target,

@@ -195,13 +195,11 @@ public sealed class WakeupReleaseTests() : MessagingBehaviorTestBase(receiverOnl
 
         var run = Fixture.RunPumpAsync(grain, releasedJobId);
         Assert.True(await Fixture.OnGrainAsync(grain, () => InboxTestAccess.IsWakeupRunning(pump, releasedJobId)));
-        await Task.Delay(Settle, Token);
-        Assert.False(run.IsCompleted);
 
-        // The released job must wait for the fresh schedule, then complete instead of rescheduling itself.
+        // The released job invalidates the earlier in-flight schedule, establishes a fresh one, and then completes.
+        Assert.Equal(DurableJobRunStatus.Completed, (await run.WaitAsync(TimeSpan.FromSeconds(30), Token)).Status);
         scheduling.Continue();
         await addingWork;
-        Assert.Equal(DurableJobRunStatus.Completed, (await run).Status);
         cancel.Continue();
 
         var cancellation = Assert.Single(await WaitForCancellationsAsync(grain, 1));
@@ -212,6 +210,37 @@ public sealed class WakeupReleaseTests() : MessagingBehaviorTestBase(receiverOnl
         await DeactivateAsync(grain);
         await WaitForActivationsAsync(grain, 2);
         Assert.Equal(1, await grain.GetPendingAsync());
+        await grain.CompleteWorkAsync();
+    }
+
+    [Fact]
+    public async Task CompletedUnownedJob_DoesNotBecomeCoverageWhenItsScheduleAcknowledgementArrivesLate()
+    {
+        var grain = NewGrain<IExplicitReleaseWorkGrain>();
+        var pump = await ActivateAsync(grain);
+        await grain.AddWorkAsync(TimeSpan.FromMinutes(10));
+        var existingWakeupId = Assert.Single(await KnownWakeupIdsAsync(grain, pump));
+        var existingWakeupDueTime = Assert.IsType<DateTimeOffset>(await Fixture.OnGrainAsync(grain, () => pump.NextWakeupDueTime));
+        var lateJobId = Guid.NewGuid().ToString("N");
+
+        Fixture.JobManagerProbe.SkipNext(MessagingPump.JobName, lateJobId);
+        using var scheduling = Fixture.JobManagerProbe.BlockNext(MessagingPump.JobName);
+        var schedulingJob = await Fixture.OnGrainAsync(
+            grain,
+            () => pump.EnsureWakeupAsync(existingWakeupDueTime - TimeSpan.FromMinutes(5), Token).AsTask());
+        await scheduling.WaitUntilEnteredAsync();
+
+        Assert.Equal(DurableJobRunStatus.Completed, (await Fixture.RunPumpAsync(grain, lateJobId)).Status);
+
+        scheduling.Continue();
+        await schedulingJob;
+
+        var attemptsBeforeEarlierWork = Fixture.JobManagerProbe.GetAttemptCount(MessagingPump.JobName, grain.GetGrainId());
+        await grain.AddWorkAsync(TimeSpan.FromMinutes(7));
+
+        Assert.Equal(attemptsBeforeEarlierWork + 1, Fixture.JobManagerProbe.GetAttemptCount(MessagingPump.JobName, grain.GetGrainId()));
+        Assert.DoesNotContain(lateJobId, await KnownWakeupIdsAsync(grain, pump));
+        Assert.Contains(existingWakeupId, await KnownWakeupIdsAsync(grain, pump));
         await grain.CompleteWorkAsync();
     }
 

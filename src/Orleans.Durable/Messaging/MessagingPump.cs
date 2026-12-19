@@ -227,7 +227,9 @@ internal sealed partial class MessagingPump : IDurableJobFeatureHandler, ILifecy
             if (!_wakeups.ContainsKey(jobId))
             {
                 // This job was released before it ran, so it no longer owns the right to reschedule itself. A fresh
-                // known wake-up must cover the remaining work before this run completes.
+                // known wake-up must cover the remaining work before this run completes. Invalidate schedules which
+                // started before this decision so a late acknowledgement can't make this completed job count as cover.
+                _wakeupEpoch++;
                 await EnsureWakeupAsync(next, cancellationToken).ConfigureAwait(true);
                 CompleteWakeup(jobId);
                 return DurableJobRunResult.Completed;
