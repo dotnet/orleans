@@ -314,6 +314,34 @@ public sealed class WakeupReleaseTests() : MessagingBehaviorTestBase(receiverOnl
         }
     }
 
+    [Fact]
+    public async Task Release_ThrowingWakeupCallback_FencesTheActivationAndKeepsTheWakeup()
+    {
+        var grain = NewGrain<IExplicitReleaseWorkGrain>();
+        var pump = await ActivateAsync(grain);
+        var context = Fixture.GetGrainContext(grain);
+        var inbox = Fixture.GetInbox(grain);
+        await grain.AddWorkAsync(TimeSpan.FromMinutes(10));
+        Assert.Single(await KnownWakeupIdsAsync(grain, pump));
+
+        var callbackRan = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await Fixture.OnGrainAsync(grain, () =>
+        {
+            inbox.RegisterWakeup(() =>
+            {
+                callbackRan.TrySetResult();
+                throw new InvalidOperationException("Wake-up callback failed during the idle check.");
+            });
+            pump.RequestReleaseOnIdle();
+        });
+
+        await callbackRan.Task.WaitAsync(TimeSpan.FromSeconds(30), Token);
+        await context.Deactivated.WaitAsync(TimeSpan.FromSeconds(10), Token);
+        Assert.True(pump.IsFailed);
+        Assert.Empty(Cancellations(grain));
+        Assert.Equal(1, await grain.GetPendingAsync());
+    }
+
     private T NewGrain<T>() where T : IReleaseWorkGrain => Fixture.Client.GetGrain<T>(Guid.NewGuid());
 
     private async Task<MessagingPump> ActivateAsync(IReleaseWorkGrain grain)

@@ -435,6 +435,11 @@ internal sealed partial class MessagingPump : IDurableJobFeatureHandler, ILifecy
             {
                 progress = await Inbox.ProcessReadyAsync(cancellationToken).ConfigureAwait(true);
                 if (_outbox is { } outbox) progress |= await outbox.AdvanceAsync(cancellationToken).ConfigureAwait(true);
+                if (!progress)
+                {
+                    SetKeepAlive(_outbox?.IsDelivering == true);
+                    TryReleaseWakeups();
+                }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -450,8 +455,6 @@ internal sealed partial class MessagingPump : IDurableJobFeatureHandler, ILifecy
             pass?.TrySetResult();
             if (!progress)
             {
-                SetKeepAlive(_outbox?.IsDelivering == true);
-                TryReleaseWakeups();
                 await _signal.WaitAsync().ConfigureAwait(true);
             }
         }

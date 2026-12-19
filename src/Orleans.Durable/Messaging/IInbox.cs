@@ -46,7 +46,8 @@ public interface IInbox
     /// <returns>This inbox.</returns>
     /// <remarks>
     /// <para>
-    /// The callback runs synchronously on the activation scheduler before each journal write and on each wake-up. A write
+    /// The callback runs synchronously on the activation scheduler before each journal write, on each wake-up, and when
+    /// the pump checks whether it can release wake-ups. A write
     /// which leaves work pending schedules the wake-up before it is stored, so a deactivation or crash can't strand the
     /// work. Each wake-up reschedules after the shortest reported delay, and wake-ups end once no callback reports work
     /// and no messages are pending. Wake-ups may be early, late, or duplicated.
