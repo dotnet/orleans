@@ -228,7 +228,7 @@ internal sealed partial class MessagingPump : IDurableJobFeatureHandler, ILifecy
             {
                 // This job was released before it ran, so it no longer owns the right to reschedule itself. A fresh
                 // known wake-up must cover the remaining work before this run completes.
-                if (!HasWakeupBy(next)) await EnsureWakeupAsync(next, cancellationToken).ConfigureAwait(true);
+                await EnsureWakeupAsync(next, cancellationToken).ConfigureAwait(true);
                 CompleteWakeup(jobId);
                 return DurableJobRunResult.Completed;
             }
@@ -324,18 +324,16 @@ internal sealed partial class MessagingPump : IDurableJobFeatureHandler, ILifecy
 
         _releaseRequested = false;
         List<DurableJob>? jobs = null;
-        List<string>? released = null;
         foreach (var (id, wakeup) in _wakeups)
         {
             // A running job stays known until its run ends; the run completes once it observes that no work remains.
             if (_runningJobs.Contains(id)) continue;
             (jobs ??= []).Add(wakeup.Job);
-            (released ??= []).Add(id);
         }
 
-        if (released is not null)
+        if (jobs is not null)
         {
-            foreach (var id in released) _wakeups.Remove(id);
+            foreach (var job in jobs) _wakeups.Remove(job.Id);
         }
 
         // A schedule in flight belongs to work which has since ended, so it no longer counts as a wake-up: new work
