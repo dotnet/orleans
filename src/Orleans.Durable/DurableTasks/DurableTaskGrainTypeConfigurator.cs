@@ -50,10 +50,12 @@ internal sealed class DurableTaskGrainTypeConfigurator(GrainClassMap grainClasse
             services.GetRequiredService<IJournaledStateManager>()
                 .RegisterStateMachine(DurableTaskGrainRuntime.StateMachineName, runtime);
             var handler = services.GetRequiredService<DurableTaskMessageHandler>();
-            services.GetRequiredService<IInbox>()
+            var inbox = services.GetRequiredService<IInbox>();
+            inbox
                 .Register((IInboxMessageSink)handler)
                 .Register((IInboxHandler)handler)
                 .RegisterWakeup(runtime.GetWakeupDelay);
+            if (inbox is Inbox messagingInbox) runtime.OnWorkEnded(messagingInbox.OnWakeupSourceChanged);
             services.GetRequiredService<IOutbox>().Register(runtime);
             context.ObservableLifecycle.Subscribe(
                 nameof(DurableTaskGrainRuntime),

@@ -77,6 +77,12 @@ internal sealed partial class Inbox : IInbox, IMessagingExtension, IStateMachine
         return this;
     }
 
+    /// <summary>
+    /// Tells the pump that a registered wake-up source may no longer report work, so its next pass re-evaluates the
+    /// grain's pending work. Work which ends without a journal write wouldn't otherwise signal the pump.
+    /// </summary>
+    internal void OnWakeupSourceChanged() => _pump.Signal();
+
     public async ValueTask<DeliveryResult> DeliverAsync(InboxMessage message, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();

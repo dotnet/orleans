@@ -12,6 +12,9 @@ internal partial class JournaledStateManager
     private long _capturedWriteVersion;
     private long _committedWriteVersion;
 
+    // Whether a deletion is queued or in flight.
+    private bool _isDeleting;
+
     /// <summary>
     /// Gets this manager's observer hub, or <see langword="null"/> when no state has been watched.
     /// </summary>
@@ -31,6 +34,36 @@ internal partial class JournaledStateManager
     /// Gets the version of the write which will capture changes staged now.
     /// </summary>
     internal long StagingWriteVersion => _capturedWriteVersion + 1;
+
+    /// <summary>
+    /// Gets whether the journal is ready and has no staged entries, tracked uncaptured changes, or writes awaiting
+    /// acknowledgement.
+    /// </summary>
+    internal bool IsStateDurable
+    {
+        get
+        {
+            lock (_lock)
+            {
+                // Storage keeps the deleted state until its deletion completes, and keeps it if the deletion fails.
+                if (_state is not ManagerState.Ready
+                    || _isDeleting
+                    || _capturedWriteVersion != _committedWriteVersion
+                    || _journalWriter.HasActiveEntry
+                    || _journalWriter.CommittedLength != 0)
+                {
+                    return false;
+                }
+
+                foreach (var state in _states.Values)
+                {
+                    if (state is IDeferredJournalState { HasUncapturedChanges: true }) return false;
+                }
+
+                return true;
+            }
+        }
+    }
 
     /// <summary>
     /// Gets the observer hub, creating it for the first watcher.
@@ -63,4 +96,10 @@ internal partial class JournaledStateManager
     }
 
     private void CompleteObservers(Exception? failure) => _observers?.Complete(failure);
+}
+
+/// <summary>Reports changes which a state holds outside the journal buffer until capture.</summary>
+internal interface IDeferredJournalState
+{
+    bool HasUncapturedChanges { get; }
 }

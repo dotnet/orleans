@@ -13,8 +13,48 @@ public sealed class DurableJobManagerProbe
     private readonly ConcurrentDictionary<string, int> _postScheduleFailures = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<(string JobName, GrainId Target), int> _duplicates = [];
     private readonly ConcurrentDictionary<string, int> _skips = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, ConcurrentQueue<string>> _skippedJobIds = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<(string JobName, GrainId Target), ConcurrentQueue<DurableJob>> _scheduledJobs = [];
     private readonly ConcurrentDictionary<string, ScheduleBarrier> _scheduleBarriers = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<(string JobName, GrainId Target), ConcurrentQueue<(string JobId, bool Canceled)>> _cancellations = [];
+    private readonly ConcurrentDictionary<string, int> _cancelFailures = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, ScheduleBarrier> _cancelBarriers = new(StringComparer.Ordinal);
+
+    /// <summary>Makes the next cancellation of a <paramref name="jobName"/> job fail without canceling it.</summary>
+    public void FailNextCancel(string jobName) =>
+        _cancelFailures.AddOrUpdate(jobName, 1, static (_, count) => count + 1);
+
+    /// <summary>Holds the next cancellation of a <paramref name="jobName"/> job until the barrier is released.</summary>
+    public ScheduleBarrier BlockNextCancel(string jobName)
+    {
+        var barrier = new ScheduleBarrier();
+        if (!_cancelBarriers.TryAdd(jobName, barrier))
+        {
+            throw new InvalidOperationException($"A cancellation barrier is already armed for '{jobName}'.");
+        }
+
+        return barrier;
+    }
+
+    /// <summary>Gets the completed cancellations of <paramref name="jobName"/> jobs which target <paramref name="target"/>.</summary>
+    public IReadOnlyList<(string JobId, bool Canceled)> GetCancellations(string jobName, GrainId target) =>
+        _cancellations.TryGetValue((jobName, target), out var cancellations) ? cancellations.ToArray() : [];
+
+    internal void OnCanceled(DurableJob job, bool canceled) =>
+        _cancellations.GetOrAdd((job.Name, job.TargetGrainId), static _ => new()).Enqueue((job.Id, canceled));
+
+    internal bool ShouldFailCancel(string jobName) => TryConsumeFailure(_cancelFailures, jobName);
+
+    internal async Task WaitIfCancelBlockedAsync(string jobName, CancellationToken cancellationToken)
+    {
+        if (!_cancelBarriers.TryRemove(jobName, out var barrier))
+        {
+            return;
+        }
+
+        barrier.Entered.TrySetResult();
+        await barrier.Release.Task.WaitAsync(cancellationToken);
+    }
 
     public void FailNext(string jobName) =>
         _failures.AddOrUpdate(jobName, 1, static (_, count) => count + 1);
@@ -25,6 +65,12 @@ public sealed class DurableJobManagerProbe
     /// <summary>Returns the next schedule without storing its job, modeling a job which has already run.</summary>
     public void SkipNext(string jobName) =>
         _skips.AddOrUpdate(jobName, 1, static (_, count) => count + 1);
+
+    public void SkipNext(string jobName, string jobId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(jobId);
+        _skippedJobIds.GetOrAdd(jobName, static _ => new()).Enqueue(jobId);
+    }
 
     public void DuplicateNext(string jobName, GrainId target) =>
         _duplicates.AddOrUpdate((jobName, target), 1, static (_, count) => count + 1);
@@ -64,8 +110,12 @@ public sealed class DurableJobManagerProbe
     internal bool ShouldFailAfterSchedule(string jobName)
         => TryConsumeFailure(_postScheduleFailures, jobName);
 
-    internal bool ShouldSkip(string jobName)
-        => TryConsumeFailure(_skips, jobName);
+    internal bool ShouldSkip(string jobName, out string? jobId)
+    {
+        if (_skippedJobIds.TryGetValue(jobName, out var jobIds) && jobIds.TryDequeue(out jobId)) return true;
+        jobId = null;
+        return TryConsumeFailure(_skips, jobName);
+    }
 
     internal bool ShouldDuplicate(ScheduleJobRequest request)
         => TryConsumeFailure(_duplicates, (request.JobName, request.Target));
@@ -125,11 +175,11 @@ internal sealed class ControlledDurableJobManager(
         }
 
         await probe.WaitIfBlockedAsync(request.JobName, cancellationToken);
-        if (probe.ShouldSkip(request.JobName))
+        if (probe.ShouldSkip(request.JobName, out var skippedJobId))
         {
             return new DurableJob
             {
-                Id = Guid.NewGuid().ToString("N"),
+                Id = skippedJobId ?? Guid.NewGuid().ToString("N"),
                 Name = request.JobName,
                 ShardId = "skipped",
                 TargetGrainId = request.Target,
@@ -155,8 +205,19 @@ internal sealed class ControlledDurableJobManager(
         return result;
     }
 
-    public Task<bool> CancelAsync(DurableJob job, CancellationToken cancellationToken) =>
-        inner.CancelAsync(job, cancellationToken);
+    public async Task<bool> CancelAsync(DurableJob job, CancellationToken cancellationToken)
+    {
+        await probe.WaitIfCancelBlockedAsync(job.Name, cancellationToken);
+        if (probe.ShouldFailCancel(job.Name))
+        {
+            probe.OnCanceled(job, canceled: false);
+            throw new IOException($"Injected durable job cancellation failure for '{job.Name}'.");
+        }
+
+        var canceled = await inner.CancelAsync(job, cancellationToken);
+        probe.OnCanceled(job, canceled);
+        return canceled;
+    }
 
     public static void Decorate(IServiceCollection services, DurableJobManagerProbe probe)
     {

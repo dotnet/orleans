@@ -141,6 +141,7 @@ internal sealed partial class DurableTaskGrainRuntime(
     private long _backgroundWriteId;
     private long _cancellationPropagationId;
     private IGrainContext? _grainContext;
+    private Action? _workEnded;
     private bool _stopping;
 
     // The completions pending in the outbox, by message ID. The outbox resolves recovered completions before the runtime
@@ -169,6 +170,14 @@ internal sealed partial class DurableTaskGrainRuntime(
 
     /// <summary>Binds the runtime to <paramref name="grainContext"/>, the activation whose executions it runs.</summary>
     internal void InitializeForActivation(IGrainContext grainContext) => _grainContext = grainContext;
+
+    /// <summary>
+    /// Sets the callback which tells messaging that work which <see cref="GetWakeupDelay"/> reports may have ended without
+    /// a journal write, so messaging re-evaluates the grain's pending work.
+    /// </summary>
+    internal void OnWorkEnded(Action callback) => _workEnded = callback;
+
+    void IDurableTaskGrainRuntime.OnRunnableEnded() => _workEnded?.Invoke();
 
     /// <summary>
     /// Recovers committed task state during the activation's lifecycle, deferring the recovered executions to
@@ -2549,6 +2558,7 @@ internal sealed partial class DurableTaskGrainRuntime(
         finally
         {
             _backgroundTasks.Remove(id);
+            _workEnded?.Invoke();
         }
     }
 

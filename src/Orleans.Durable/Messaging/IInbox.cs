@@ -46,7 +46,8 @@ public interface IInbox
     /// <returns>This inbox.</returns>
     /// <remarks>
     /// <para>
-    /// The callback runs synchronously on the activation scheduler before each journal write and on each wake-up. A write
+    /// The callback runs synchronously on the activation scheduler before each journal write, on each wake-up, and when
+    /// the pump checks whether it can release wake-ups. A write
     /// which leaves work pending schedules the wake-up before it is stored, so a deactivation or crash can't strand the
     /// work. Each wake-up reschedules after the shortest reported delay, and wake-ups end once no callback reports work
     /// and no messages are pending. Wake-ups may be early, late, or duplicated.
@@ -54,6 +55,11 @@ public interface IInbox
     /// <para>
     /// Hold the work in journaled state of the grain's journal and resume it when the grain activates. Register the
     /// callback during construction or activation setup, before the grain activates.
+    /// </para>
+    /// <para>
+    /// If the grain opts in to releasing wake-ups, a callback based on mutable persistent state or a custom state
+    /// machine that buffers its own changes must continue to report pending work until the clearing write is durable.
+    /// The journal manager cannot detect those changes before capture.
     /// </para>
     /// </remarks>
     IInbox RegisterWakeup(System.Func<System.TimeSpan?> getWakeupDelay);

@@ -377,7 +377,8 @@ public sealed class ScheduledDeliveryTests() : MessagingBehaviorTestBase(new Sch
         Assert.Equal(2, jobs.Count);
         Assert.Equal(earlier, jobs[1].DueTime);
 
-        // Any other wake-up completes in favour of the earliest one, whose run reschedules for the remaining work.
+        // Any other wake-up completes in favour of the earliest one. Its run reschedules for the remaining work, or
+        // completes when another known wake-up is due no later.
         Assert.Equal(DurableJobRunStatus.Completed, (await Fixture.RunDuplicatePumpAsync(receiver)).Status);
         await AssertWakeupAtAsync(receiver, earlier);
         JobClock.Advance(earlier - JobClock.GetUtcNow());
@@ -554,12 +555,8 @@ public sealed class ScheduledDeliveryTests() : MessagingBehaviorTestBase(new Sch
         Assert.Equal("collected", Assert.Single((await Fixture.WaitForEffectCountAsync(receiver, 1)).Effects).Value);
     }
 
-    private async Task AssertWakeupAtAsync(IMessagingTestGrain grain, DateTimeOffset deliverAt)
-    {
-        var result = await Fixture.RunPumpAsync(grain);
-        Assert.Equal(DurableJobRunStatus.RescheduleRequested, result.Status);
-        Assert.Equal(deliverAt, result.RescheduleTime);
-    }
+    private Task AssertWakeupAtAsync(IMessagingTestGrain grain, DateTimeOffset deliverAt) =>
+        Fixture.AssertWakeupRemainsAsync(grain, deliverAt);
 
     private static InboxMessage Schedule(InboxMessage message, DateTimeOffset? deliverAt) =>
         message with { Envelope = message.Envelope with { DeliverAt = deliverAt } };

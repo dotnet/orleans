@@ -209,6 +209,28 @@ public class MessagingClusterFixture : IAsyncLifetime
     internal Task<DurableJobRunResult> RunPumpAsync(IAddressable grain) =>
         RunCancelablePumpAsync(grain, TestContext.Current.CancellationToken);
 
+    internal Task<DurableJobRunResult> RunPumpAsync(IAddressable grain, string jobId) =>
+        RunPumpAsync(grain, TestContext.Current.CancellationToken, duplicate: false, jobIdOverride: jobId);
+
+    /// <summary>
+    /// Runs the pump's current wake-up and verifies that a wake-up remains due by <paramref name="dueTime"/>: the run
+    /// reschedules to it, or completes because another known wake-up is due no later.
+    /// </summary>
+    internal async Task AssertWakeupRemainsAsync(IAddressable grain, DateTimeOffset dueTime)
+    {
+        var result = await RunPumpAsync(grain);
+        if (result.Status == DurableJobRunStatus.RescheduleRequested)
+        {
+            Assert.Equal(dueTime, result.RescheduleTime);
+            return;
+        }
+
+        Assert.Equal(DurableJobRunStatus.Completed, result.Status);
+        var pump = GetPump(grain);
+        var next = await OnGrainAsync(grain, () => pump.NextWakeupDueTime);
+        Assert.True(next <= dueTime, $"The next known wake-up, due {next:O}, isn't due by {dueTime:O}.");
+    }
+
     /// <summary>Executes the pump's durable job callback directly as a job other than its current wake-up job.</summary>
     internal Task<DurableJobRunResult> RunDuplicatePumpAsync(IAddressable grain) =>
         RunPumpAsync(grain, TestContext.Current.CancellationToken, duplicate: true);
@@ -220,14 +242,18 @@ public class MessagingClusterFixture : IAsyncLifetime
     internal Task<DurableJobRunResult> RunCancelablePumpAsync(IAddressable grain, CancellationToken runCancellation) =>
         RunPumpAsync(grain, runCancellation, duplicate: false);
 
-    private async Task<DurableJobRunResult> RunPumpAsync(IAddressable grain, CancellationToken runCancellation, bool duplicate)
+    private async Task<DurableJobRunResult> RunPumpAsync(
+        IAddressable grain,
+        CancellationToken runCancellation,
+        bool duplicate,
+        string? jobIdOverride = null)
     {
         var pump = GetPump(grain);
         var run = await OnGrainAsync(grain, () =>
         {
             var job = new DurableJob
             {
-                Id = (duplicate ? null : InboxTestAccess.WakeupJobId(pump)) ?? Guid.NewGuid().ToString("N"),
+                Id = jobIdOverride ?? (duplicate ? null : InboxTestAccess.WakeupJobId(pump)) ?? Guid.NewGuid().ToString("N"),
                 Name = MessagingPump.JobName,
                 ShardId = "test",
                 TargetGrainId = grain.GetGrainId(),

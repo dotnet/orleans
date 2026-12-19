@@ -357,12 +357,16 @@ acceptance synchronously, then waits for that journal write; concurrent deliveri
 share journal writes. Inbox message sinks run synchronously within the delivery, so a
 sink can run while a request is suspended at an `await`, as handlers can.
 
-One durable job per grain, named `orleans.messaging.pump`, is crash insurance for
-work the live pump performs. It wakes the grain while either queue or a registered
-wake-up callback holds work which the activation can perform, at the earliest retry time,
-`DeliverAt` time, or callback delay. Work which is already due resumes within about
-a second of recovery. A journal write schedules a job only when no tracked job is due
-within that slack, so a busy grain performs no Durable Jobs operation per write. When
+The messaging pump uses durable jobs, named `orleans.messaging.pump`, as crash insurance
+for work the live pump performs. A job, called a *wake-up*, wakes the grain while either
+queue or a registered wake-up callback holds work which the activation can perform, at the
+earliest retry time, `DeliverAt` time, or callback delay. Work which is already due resumes
+within about a second of recovery. A journal write schedules a job only when no known job
+is due within that slack, so a busy grain performs no Durable Jobs operation per write.
+The activation knows each wake-up which it scheduled or ran until that wake-up completes or
+is canceled; a run which reschedules keeps its wake-up with the new due time. A wake-up
+which a later, earlier-due wake-up superseded therefore still counts, and a run completes
+instead of rescheduling when another known wake-up is due no later. When
 activation fails, Durable Jobs retries the pump job indefinitely with capped backoff
 on its clock; `AddMessaging` configures this retry policy for the pump job only.
 Every activation re-arms the wake-up at the real due time from recovered state, so
@@ -376,6 +380,49 @@ The pump keeps the activation alive while a pass processes queued messages and w
 outbox deliveries are in flight. Messages that become due later, at their `DeliverAt`
 or retry time, leave the activation collectable; the durable job reactivates the grain
 when they are due.
+
+### Release wake-ups when work ends
+
+A wake-up which is due after the grain's work has ended still runs, finds no work, and
+completes. If the grain has deactivated by then, the run reactivates it, and traces show
+an `execute durable job` span after the work completed. A grain can cancel these
+wake-ups once no work remains:
+
+- Apply <xref:Orleans.Durable.Messaging.ReleaseWakeupsOnIdleAttribute> to the grain
+  class to release the wake-ups each time the work ends.
+- Call <xref:Orleans.Durable.Messaging.MessagingGrainExtensions.ReleaseWakeupsOnIdle*>
+  to release them once. Like `DeactivateOnIdle`, the call only records a request, so a
+  durable task can make it before it returns.
+
+Choose by how the grain's work usually ends:
+
+| The grain's work | Use |
+|---|---|
+| Each activation performs a unit of work, such as one workflow, and then is usually idle for longer than its wake-up delay. | The attribute. |
+| Work arrives often, but the code knows when no more work is expected, such as when a session closes or an entity is finalized. | The call, at that point. |
+| New work usually arrives before the wake-up is due, or the grain usually stays active. | Neither. |
+
+A leftover wake-up is due no later than its delay after the last write which needed it.
+For a durable task execution which runs, that delay is
+`DurableTaskOptions.RunnableExecutionWakeupDelay`, 30 seconds by default. If the grain
+is still active when the wake-up runs, the run costs one job execution and doesn't
+reactivate the grain, so the release saves little. If you aren't sure, use neither: a
+leftover run is harmless. The attribute releases the wake-ups each time the work ends,
+so a grain which has the attribute doesn't need the call.
+
+The activation cancels wake-ups only when no work remains and the journal has no
+tracked changes to capture or writes awaiting acknowledgement. A callback registered
+with <xref:Orleans.Durable.Messaging.IInbox.RegisterWakeup*> which reads mutable
+persistent state or custom state that buffers changes must keep reporting work until
+the write that clears it is durable. The journal cannot detect these changes before
+it captures them. Later work schedules a new wake-up.
+Release requires the built-in journaled state manager. The cancellation is best effort: it skips
+wake-ups which an earlier activation left and a wake-up which is running, and a
+cancellation which fails is logged. Each of these wake-ups runs once and completes, as
+it does without the release. A cancellation replaces the write which the wake-up's last
+run would make, so it adds no storage writes. With the release, each gap between units
+of work costs a cancellation and a new schedule, whereas without it one wake-up covers
+the gaps.
 
 ### Interleaving
 
