@@ -1265,11 +1265,50 @@ internal sealed partial class ActivationData :
             {
                 LogErrorDeactivating(_shared.Logger, ex, this);
             }
+
+            NotifyComponentsThatDeactivationStarted();
         }
         finally
         {
             command.CompleteCallouts();
             _workSignal.Signal();
+        }
+    }
+
+    private void NotifyComponentsThatDeactivationStarted()
+    {
+        List<IActivationDeactivationStartedListener>? listeners = null;
+        lock (_lock)
+        {
+            if (_extras is not { } extras)
+            {
+                return;
+            }
+
+            foreach (var component in extras.Values)
+            {
+                if (component is IActivationDeactivationStartedListener listener)
+                {
+                    (listeners ??= []).Add(listener);
+                }
+            }
+        }
+
+        if (listeners is null)
+        {
+            return;
+        }
+
+        foreach (var listener in listeners)
+        {
+            try
+            {
+                listener.OnDeactivationStarted();
+            }
+            catch (Exception ex)
+            {
+                LogErrorDeactivating(_shared.Logger, ex, this);
+            }
         }
     }
 

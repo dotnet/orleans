@@ -914,6 +914,33 @@ public class AsyncEnumerableGrainCallTests(AsyncEnumerableTestFixture fixture)
     }
 
     [Fact]
+    public async Task ObservableGrain_AsyncEnumerable_DeactivateWhileMoveNextIsPending_DoesNotWaitForLongPoll()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var grain = GrainFactory.GetGrain<IObservableGrain>(Guid.NewGuid());
+        var enumeration = Task.Run(async () =>
+        {
+            await foreach (var _ in grain.GetValues(cancellationToken))
+            {
+            }
+        }, cancellationToken);
+
+        while (!(await grain.GetIncomingCalls()).Any(c => c.InterfaceName.Contains(nameof(IAsyncEnumerableGrainExtension)) && c.MethodName.Contains("MoveNext")))
+        {
+            await Task.Yield();
+        }
+
+        var stopwatch = Stopwatch.StartNew();
+        await grain.Deactivate();
+        await Assert.ThrowsAsync<EnumerationAbortedException>(() => enumeration).WaitAsync(cancellationToken);
+        stopwatch.Stop();
+
+        Logger.LogInformation("Enumeration aborted {Elapsed} after deactivation was requested; long-poll timeout is {LongPoll}", stopwatch.Elapsed, fixture.ClientLongPollTimeout);
+        TestContext.Current.TestOutputHelper?.WriteLine($"Aborted after {stopwatch.Elapsed.TotalMilliseconds:F0} ms, long-poll timeout {fixture.ClientLongPollTimeout.TotalMilliseconds:F0} ms");
+        Assert.True(stopwatch.Elapsed < fixture.ClientLongPollTimeout / 2, $"Enumeration took {stopwatch.Elapsed} to abort, long-poll timeout is {fixture.ClientLongPollTimeout}");
+    }
+
+    [Fact]
     public async Task ObservableGrain_AsyncEnumerable_Fail()
     {
         var cancellationToken = TestContext.Current.CancellationToken;
