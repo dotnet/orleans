@@ -4,6 +4,7 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Testing;
 using Microsoft.Extensions.Options;
 using NSubstitute;
 using Orleans.CodeGeneration;
@@ -563,6 +564,27 @@ public class InvokableObjectManagerTests
     }
 
     [Fact]
+    public async Task Dispatch_OneWayFailure_LogsObserverIdAndType()
+    {
+        await using var fixture = new ManagerFixture();
+        var failure = new InvalidOperationException("observer failed");
+        var body = new TestInvokable("must not complete") { Body = _ => throw failure };
+        var message = fixture.Request(11, body);
+        message.Direction = Message.Directions.OneWay;
+
+        fixture.Manager.Dispatch(message);
+        // The failure is logged before the invocation releases admission, so the drain orders the log before the assertions.
+        await fixture.WaitAsync(fixture.StopAsync(), "one-way failure drained");
+
+        fixture.AssertNoResponse(message);
+        var record = Assert.Single(fixture.Logs.GetSnapshot(), record => record.Level == LogLevel.Error);
+        Assert.Equal((int)ErrorCode.ProxyClient_OGC_UnhandledExceptionInOneWayInvoke, record.Id.Id);
+        Assert.Same(failure, record.Exception);
+        Assert.Equal(fixture.ObserverId.ToString(), record.GetStructuredStateValue("ObserverId"));
+        Assert.Equal(typeof(DrainObserver).ToString(), record.GetStructuredStateValue("ObserverType"));
+    }
+
+    [Fact]
     public async Task TryRegister_RejectsNewObserversDuringShutdown()
     {
         await using var fixture = new ManagerFixture();
@@ -869,7 +891,7 @@ public class InvokableObjectManagerTests
             Observer = observer ?? new DrainObserver();
             var services = new ServiceCollection();
             services.AddSerializer();
-            services.AddLogging();
+            services.AddLogging(builder => builder.AddFakeLogging());
             services.AddMetrics();
             services.AddSingleton(TimeProvider.System);
             services.AddSingleton<IOptions<MessagingOptions>>(Options.Create(new SiloMessagingOptions()));
@@ -898,6 +920,7 @@ public class InvokableObjectManagerTests
         }
 
         internal IGrainObserver Observer { get; }
+        internal FakeLogCollector Logs => _services.GetFakeLogCollector();
         internal ObserverGrainId ObserverId { get; } =
             ObserverGrainId.Create(ClientGrainId.Create("observer-drain"), IdSpan.Create("observer"));
         internal GrainId Sender { get; } = ClientGrainId.Create("observer-drain-sender").GrainId;

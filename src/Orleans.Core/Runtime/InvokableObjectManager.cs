@@ -274,33 +274,33 @@ internal sealed partial class InvokableObjectManager
     [LoggerMessage(
         Level = LogLevel.Warning,
         EventId = (int)ErrorCode.ProxyClient_OGC_SendResponseFailed,
-        Message = "Error sending a response."
+        Message = "Error sending a response from observer '{ObserverId}' ({ObserverType})."
     )]
-    private static partial void LogErrorSendingResponse(ILogger logger, Exception exc);
+    private static partial void LogErrorSendingResponse(ILogger logger, Exception exc, ObserverGrainId observerId, Type? observerType);
 
     [LoggerMessage(
         Level = LogLevel.Error,
         EventId = (int)ErrorCode.ProxyClient_OGC_UnhandledExceptionInOneWayInvoke,
-        Message = "Exception during invocation of notification '{Request}', interface '{Interface}'. Ignoring exception because this is a one way request."
+        Message = "Exception during invocation of notification '{Request}', interface '{Interface}' on observer '{ObserverId}' ({ObserverType}). Ignoring exception because this is a one way request."
     )]
-    private static partial void LogErrorInvokingOneWayRequest(ILogger logger, Exception exception, string? request, GrainInterfaceType @interface);
+    private static partial void LogErrorInvokingOneWayRequest(ILogger logger, Exception exception, string? request, GrainInterfaceType @interface, ObserverGrainId observerId, Type? observerType);
 
     [LoggerMessage(
         Level = LogLevel.Warning,
         EventId = (int)ErrorCode.ProxyClient_OGC_SendExceptionResponseFailed,
-        Message = "Error sending an exception response."
+        Message = "Error sending an exception response from observer '{ObserverId}' ({ObserverType})."
     )]
-    private static partial void LogErrorSendingExceptionResponse(ILogger logger, Exception exception);
+    private static partial void LogErrorSendingExceptionResponse(ILogger logger, Exception exception, ObserverGrainId observerId, Type? observerType);
 
     [LoggerMessage(
         Level = LogLevel.Warning,
-        Message = "Exception during message body deserialization for message: '{Message}'."
+        Message = "Exception during message body deserialization for observer '{ObserverId}' ({ObserverType}), message: '{Message}'."
     )]
-    private static partial void LogErrorDeserializingMessageBody(ILogger logger, Exception exception, Message message);
+    private static partial void LogErrorDeserializingMessageBody(ILogger logger, Exception exception, ObserverGrainId observerId, Type? observerType, Message message);
 
     [LoggerMessage(
         Level = LogLevel.Warning,
-        Message = "Exception processing message '{Message}'."
+        Message = "Exception processing message '{Message}' for observer '{ObserverId}' ({ObserverType})."
     )]
-    private static partial void LogErrorProcessingMessage(ILogger logger, Exception exception, Message message);
+    private static partial void LogErrorProcessingMessage(ILogger logger, Exception exception, ObserverGrainId observerId, Type? observerType, Message message);
 }
