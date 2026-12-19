@@ -758,10 +758,18 @@ namespace Orleans.Transactions.State
 
             // resume prepared transactions (not TM)
             var recoveredPendingCount = 0;
-            foreach (var pr in loadresponse.PendingStates.OrderBy(ps => ps.TimeStamp))
+            var lastRecoveredTimestamp = DateTime.MinValue;
+            foreach (var pr in loadresponse.PendingStates.OrderBy(ps => ps.SequenceId))
             {
                 if (pr.SequenceId > loadresponse.CommittedSequenceId && pr.TransactionManager.Reference != null)
                 {
+                    if (pr.TimeStamp < lastRecoveredTimestamp)
+                    {
+                        // Skip stale records with earlier timestamps.
+                        continue;
+                    }
+
+                    lastRecoveredTimestamp = pr.TimeStamp;
                     LogDebugRecoverTwoPhaseCommit(pr.TransactionId);
                     ParticipantId tm = pr.TransactionManager;
                     var transactionId = Guid.Parse(pr.TransactionId);
@@ -1431,12 +1439,24 @@ namespace Orleans.Transactions.State
         private async Task AbortCommits(TransactionalStatus status, int from = 0)
         {
             List<Task> pending = new List<Task>();
+            var cancelStorage = false;
             // emtpy the back of the commit queue, starting at specified position
             for (int i = from; i < commitQueue.Count; i++)
             {
-                pending.Add(NotifyOfAbort(commitQueue[i], i == from ? status : TransactionalStatus.CascadingAbort, exception: null));
+                var entry = commitQueue[i];
+                if (i > from && entry.Role == CommitRole.RemoteCommit && entry.NumberWrites > 0)
+                {
+                    this.storageBatch.Cancel(entry.SequenceNumber);
+                    cancelStorage = true;
+                }
+                pending.Add(NotifyOfAbort(entry, i == from ? status : TransactionalStatus.CascadingAbort, exception: null));
             }
             commitQueue.RemoveFromBack(commitQueue.Count - from);
+
+            if (cancelStorage)
+            {
+                this.storageWorker.Notify();
+            }
 
             pending.Add(this.RWLock.AbortExecutingTransactions(
                 exception: null,
