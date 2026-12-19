@@ -102,6 +102,11 @@ namespace Orleans.Streams
         Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
     }
 
+    internal interface IWatermarkStreamSequenceToken
+    {
+        DateTimeOffset? EnqueuedTimeUtc { get; }
+    }
+
     internal static class StreamCheckpointWatermarkComparer
     {
         public static int Compare(

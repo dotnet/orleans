@@ -41,7 +41,7 @@ namespace Orleans.Streaming.EventHubs
     /// </remarks>
     [Serializable]
     [GenerateSerializer]
-    public class EventHubSequenceToken : EventSequenceToken, IEventHubPartitionLocation
+    public class EventHubSequenceToken : EventSequenceToken, IEventHubPartitionLocation, IWatermarkStreamSequenceToken
     {
         /// <summary>
         /// Offset of the message within an EventHub partition
@@ -52,6 +52,8 @@ namespace Orleans.Streaming.EventHubs
 
         [Id(1)]
         internal DateTimeOffset? EnqueuedTimeUtc { get; }
+
+        DateTimeOffset? IWatermarkStreamSequenceToken.EnqueuedTimeUtc => EnqueuedTimeUtc;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="EventHubSequenceToken" /> class.
