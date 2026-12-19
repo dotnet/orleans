@@ -13,16 +13,13 @@ namespace Orleans.Durable.Messaging.Tests.Functional;
 /// The pump keeps the wake-ups it owns, so a superseded owned wake-up still covers later work, and a grain which opts in
 /// cancels its wake-ups once no work remains, so they don't run, and reactivate it, after its work ends.
 /// </summary>
-/// <remarks>Durable Jobs runs each wake-up in real time once it is due, so these tests use short work delays.</remarks>
 [TestSuite("BVT")]
 [TestProvider("None")]
 [TestArea("Messaging")]
-public sealed class WakeupReleaseTests() : MessagingBehaviorTestBase(receiverOnly: false)
+public sealed class WakeupReleaseTests() : MessagingBehaviorTestBase(new WakeupReleaseFixture())
 {
     private static readonly TimeSpan WorkDelay = TimeSpan.FromSeconds(3);
-
-    // A wake-up which isn't due can't run, so a short real-time wait suffices to observe that an action did nothing.
-    private static readonly TimeSpan Settle = TimeSpan.FromMilliseconds(500);
+    private ManualJobClock JobClock => ((WakeupReleaseFixture)Fixture).JobClock;
 
     private static CancellationToken Token => TestContext.Current.CancellationToken;
 
@@ -59,23 +56,23 @@ public sealed class WakeupReleaseTests() : MessagingBehaviorTestBase(receiverOnl
         var pump = await ActivateAsync(grain);
         await grain.AddWorkAsync(WorkDelay);
         await grain.CompleteWorkAsync();
-        await Task.Delay(Settle, Token);
         Assert.Equal(1, await KnownWakeupsAsync(grain, pump));
         Assert.Empty(Cancellations(grain));
 
         await DeactivateAsync(grain);
 
         // The wake-up runs although no work remains, which reactivates the grain.
+        JobClock.Advance(WorkDelay);
         await WaitForActivationsAsync(grain, 2);
     }
 
     [Fact]
-    public async Task Attribute_ReleasesTheWakeupOnceWorkEnds_SoItDoesNotReactivateTheGrain()
+    public async Task Attribute_CancelsTheScheduledWakeupOnceWorkEnds()
     {
         var grain = NewGrain<IAttributedReleaseWorkGrain>();
         var pump = await ActivateAsync(grain);
         await grain.AddWorkAsync(WorkDelay);
-        await Task.Delay(Settle, Token);
+        await Fixture.RunDuplicatePumpAsync(grain);
         Assert.Empty(Cancellations(grain));
         Assert.Equal(1, await KnownWakeupsAsync(grain, pump));
 
@@ -85,10 +82,6 @@ public sealed class WakeupReleaseTests() : MessagingBehaviorTestBase(receiverOnl
         Assert.True(cancellation.Canceled);
         Assert.Equal(ScheduledJobId(grain, 0), cancellation.JobId);
         Assert.Equal(0, await KnownWakeupsAsync(grain, pump));
-
-        await DeactivateAsync(grain);
-        await Task.Delay(WorkDelay * 2, Token);
-        Assert.Equal(1, ReleaseWorkGrainBase.GetActivationCount(grain.GetGrainId()));
     }
 
     [Fact]
@@ -100,7 +93,7 @@ public sealed class WakeupReleaseTests() : MessagingBehaviorTestBase(receiverOnl
 
         // Work remains, so the request is deferred.
         await grain.RequestReleaseAsync();
-        await Task.Delay(Settle, Token);
+        await Fixture.RunDuplicatePumpAsync(grain);
         Assert.Empty(Cancellations(grain));
         Assert.Equal(1, await KnownWakeupsAsync(grain, pump));
 
@@ -112,7 +105,7 @@ public sealed class WakeupReleaseTests() : MessagingBehaviorTestBase(receiverOnl
         // The request applied once, so the next unit of work keeps its wake-up after it ends.
         await grain.AddWorkAsync(WorkDelay);
         await grain.CompleteWorkAsync();
-        await Task.Delay(Settle, Token);
+        await Fixture.RunDuplicatePumpAsync(grain);
         Assert.Single(Cancellations(grain));
         Assert.Equal(1, await KnownWakeupsAsync(grain, pump));
     }
@@ -124,7 +117,6 @@ public sealed class WakeupReleaseTests() : MessagingBehaviorTestBase(receiverOnl
         var pump = await ActivateAsync(grain);
         await grain.AddWorkAsync(WorkDelay);
         await grain.CompleteWorkAsync();
-        await Task.Delay(Settle, Token);
         Assert.Equal(1, await KnownWakeupsAsync(grain, pump));
 
         // No later work would reach the pump's idle point, so the request signals it.
@@ -173,6 +165,7 @@ public sealed class WakeupReleaseTests() : MessagingBehaviorTestBase(receiverOnl
 
         // The new work's wake-up survives, so the work isn't stranded when the grain deactivates.
         await DeactivateAsync(grain);
+        JobClock.Advance(WorkDelay);
         await WaitForActivationsAsync(grain, 2);
         Assert.Equal(1, await grain.GetPendingAsync());
         await grain.CompleteWorkAsync();
@@ -208,6 +201,7 @@ public sealed class WakeupReleaseTests() : MessagingBehaviorTestBase(receiverOnl
         Assert.NotEqual(releasedJobId, freshJobId);
 
         await DeactivateAsync(grain);
+        JobClock.Advance(WorkDelay);
         await WaitForActivationsAsync(grain, 2);
         Assert.Equal(1, await grain.GetPendingAsync());
         await grain.CompleteWorkAsync();
@@ -258,6 +252,7 @@ public sealed class WakeupReleaseTests() : MessagingBehaviorTestBase(receiverOnl
 
         // The wake-up runs, as it does without a release, finds no work, and completes.
         await DeactivateAsync(grain);
+        JobClock.Advance(WorkDelay);
         await WaitForActivationsAsync(grain, 2);
         Assert.Equal(0, await grain.GetPendingAsync());
     }
@@ -272,6 +267,7 @@ public sealed class WakeupReleaseTests() : MessagingBehaviorTestBase(receiverOnl
         await DeactivateAsync(grain);
         Assert.Empty(Cancellations(grain));
 
+        JobClock.Advance(WorkDelay);
         await WaitForActivationsAsync(grain, 2);
         Assert.Equal(1, await grain.GetPendingAsync());
         await grain.CompleteWorkAsync();
@@ -312,6 +308,30 @@ public sealed class WakeupReleaseTests() : MessagingBehaviorTestBase(receiverOnl
             await completingWork;
             Assert.Equal((jobId, true), Assert.Single(await WaitForCancellationsAsync(grain, 1)));
         }
+    }
+
+    [Fact]
+    public async Task Release_WaitsForRegisteredWorkToBeCaptured()
+    {
+        var grain = NewGrain<IExplicitReleaseWorkGrain>();
+        var pump = await ActivateAsync(grain);
+        var context = Fixture.GetGrainContext(grain);
+        var pending = context.ActivationServices.GetRequiredKeyedService<IDurableValue<int>>("release-pending");
+        await grain.AddWorkAsync(TimeSpan.FromMinutes(10));
+        var jobId = Assert.Single(await KnownWakeupIdsAsync(grain, pump));
+
+        await Fixture.OnGrainAsync(grain, () =>
+        {
+            pending.Value = 0;
+            pump.RequestReleaseOnIdle();
+        });
+        await Fixture.RunDuplicatePumpAsync(grain);
+
+        Assert.Equal([jobId], await KnownWakeupIdsAsync(grain, pump));
+        Assert.Empty(Cancellations(grain));
+
+        await grain.CompleteWorkAsync();
+        Assert.Equal((jobId, true), Assert.Single(await WaitForCancellationsAsync(grain, 1)));
     }
 
     [Fact]
@@ -390,6 +410,14 @@ public sealed class WakeupReleaseTests() : MessagingBehaviorTestBase(receiverOnl
 
     private static Task WaitForActivationsAsync(IAddressable grain, int expected) =>
         ReleaseWorkGrainBase.WaitForActivationsAsync(grain.GetGrainId(), expected).WaitAsync(TimeSpan.FromSeconds(30), Token);
+
+    private sealed class WakeupReleaseFixture() : MessagingClusterFixture(receiverOnly: false)
+    {
+        public ManualJobClock JobClock { get; } = new(DateTimeOffset.UtcNow);
+
+        protected override void ConfigureServices(IServiceCollection services) =>
+            services.AddKeyedSingleton<TimeProvider>(DurableJobTimeProviderNames.DurableJobs, JobClock);
+    }
 }
 
 public interface IReleaseWorkGrain : IGrainWithGuidKey
@@ -424,9 +452,6 @@ public abstract class ReleaseWorkGrainBase : Grain, IReleaseWorkGrain
         _wakeupDelayTicks = wakeupDelayTicks;
         inbox.RegisterWakeup(() => _pending.Value > 0 ? TimeSpan.FromTicks(_wakeupDelayTicks.Value) : null);
     }
-
-    internal static int GetActivationCount(GrainId grainId) =>
-        Activations.TryGetValue(grainId, out var log) ? Volatile.Read(ref log.Count) : 0;
 
     /// <summary>Completes once the grain has activated at least <paramref name="expected"/> times.</summary>
     internal static async Task WaitForActivationsAsync(GrainId grainId, int expected)

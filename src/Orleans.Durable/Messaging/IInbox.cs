@@ -56,6 +56,11 @@ public interface IInbox
     /// Hold the work in journaled state of the grain's journal and resume it when the grain activates. Register the
     /// callback during construction or activation setup, before the grain activates.
     /// </para>
+    /// <para>
+    /// If the grain opts in to releasing wake-ups, a callback based on mutable persistent state or a custom state
+    /// machine that buffers its own changes must continue to report pending work until the clearing write is durable.
+    /// The journal manager cannot detect those changes before capture.
+    /// </para>
     /// </remarks>
     IInbox RegisterWakeup(System.Func<System.TimeSpan?> getWakeupDelay);
 }

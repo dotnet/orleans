@@ -19,7 +19,7 @@ public interface IDurableValue<T>
 }
 
 [DebuggerDisplay("{Value}")]
-internal sealed class DurableValue<T> : IDurableValue<T>, IStateMachine, IDurableValueCommandHandler<T>
+internal sealed class DurableValue<T> : IDurableValue<T>, IStateMachine, IDeferredJournalState, IDurableValueCommandHandler<T>
 {
     private readonly IDurableValueCommandCodec<T> _codec;
     private readonly JournaledStateManager? _manager;
@@ -64,6 +64,8 @@ internal sealed class DurableValue<T> : IDurableValue<T>, IStateMachine, IDurabl
     }
 
     internal bool IsDirty => _isDirty;
+
+    bool IDeferredJournalState.HasUncapturedChanges => _isDirty;
 
     internal bool IsValueCaptured => _isValueCaptured;
 

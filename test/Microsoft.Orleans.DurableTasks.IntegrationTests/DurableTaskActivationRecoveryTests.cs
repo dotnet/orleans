@@ -510,11 +510,11 @@ internal sealed class DurableTaskRecoveryFixture : IAsyncLifetime
     public const string Json = "json";
     public const string OrleansBinary = "orleans-binary";
 
-    public DurableTaskRecoveryFixture(string journalFormatKey, Action<ISiloBuilder>? configureSilo = null)
+    public DurableTaskRecoveryFixture(string journalFormatKey, Action<ISiloBuilder>? configureSilo = null, bool freezeJobClock = false)
     {
         Probe = new();
         MessagingProbe = new();
-        JobClock = new();
+        JobClock = new(freezeJobClock);
         Storage = new VolatileJournalStorageProvider(
             Options.Create(new JournaledStateManagerOptions { JournalFormatKey = journalFormatKey }));
         var clusterId = $"durable-task-recovery-{Guid.NewGuid():N}";
@@ -570,19 +570,18 @@ internal sealed class DurableTaskRecoveryFixture : IAsyncLifetime
 }
 
 /// <summary>
-/// A clock which follows real time plus an offset that tests can advance.
+/// A clock which starts at real time and can either follow real time or move only when tests advance it.
 /// </summary>
 /// <remarks>
-/// Timers and timestamps follow real time, so Durable Jobs keeps running; advancing moves due times into the past, and a
-/// timer whose due time an advance passes fires at once. Durable Jobs waits for a shard's next due job with such a timer,
-/// so a job which was already waiting runs once the clock passes its due time.
+/// Advancing re-arms timers, so a job which is already waiting runs once the clock passes its due time.
 /// </remarks>
-public sealed class AdvanceableTimeProvider : TimeProvider
+public sealed class AdvanceableTimeProvider(bool frozen = false) : TimeProvider
 {
     private readonly HashSet<AdvanceableTimer> _timers = [];
+    private readonly DateTimeOffset? _frozenTime = frozen ? TimeProvider.System.GetUtcNow() : null;
     private long _offsetTicks;
 
-    public override DateTimeOffset GetUtcNow() => base.GetUtcNow().AddTicks(Interlocked.Read(ref _offsetTicks));
+    public override DateTimeOffset GetUtcNow() => (_frozenTime ?? base.GetUtcNow()).AddTicks(Interlocked.Read(ref _offsetTicks));
 
     public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
     {
@@ -695,7 +694,11 @@ public sealed class AdvanceableTimeProvider : TimeProvider
         private bool ArmLocked()
         {
             var remaining = _dueAt is { } dueAt ? dueAt - _provider.GetUtcNow() : Timeout.InfiniteTimeSpan;
-            return _timer.Change(remaining < TimeSpan.Zero && _dueAt is not null ? TimeSpan.Zero : remaining, Timeout.InfiniteTimeSpan);
+            return _timer.Change(
+                _dueAt is null || (_provider._frozenTime is not null && remaining > TimeSpan.Zero)
+                    ? Timeout.InfiniteTimeSpan
+                    : remaining <= TimeSpan.Zero ? TimeSpan.Zero : remaining,
+                Timeout.InfiniteTimeSpan);
         }
 
         public void Dispose()

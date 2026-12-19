@@ -42,7 +42,7 @@ public interface IDurableTaskCompletionSource<T>
 }
 
 [DebuggerDisplay("Status = {Status}")]
-internal sealed class DurableTaskCompletionSource<T> : IDurableTaskCompletionSource<T>, IStateMachine, IDurableTaskCompletionSourceCommandHandler<T>
+internal sealed class DurableTaskCompletionSource<T> : IDurableTaskCompletionSource<T>, IStateMachine, IDeferredJournalState, IDurableTaskCompletionSourceCommandHandler<T>
 {
     private readonly IDurableTaskCompletionSourceCommandCodec<T> _codec;
     private readonly DeepCopier<T> _copier;
@@ -123,6 +123,9 @@ internal sealed class DurableTaskCompletionSource<T> : IDurableTaskCompletionSou
     }
 
     public Task<T> Task => _completion.Task;
+
+    bool IDeferredJournalState.HasUncapturedChanges =>
+        _status is not DurableTaskCompletionSourceStatus.Pending && !_isCompletionCaptured && !Task.IsCompleted;
 
     public DurableTaskCompletionSourceState<T> State => _status switch
     {

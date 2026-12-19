@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
-using System.Diagnostics;
+using Microsoft.Extensions.DependencyInjection;
+using Orleans.Durable.Jobs;
 using Orleans.Durable.Messaging;
 using Orleans.Durable.Tasks;
 using Xunit;
@@ -24,24 +25,21 @@ public sealed class OrleansBinaryDurableTaskWakeupReleaseTests() : DurableTaskWa
 /// A workflow runs two short steps, a longer step, and a final step, as the issue's scenario does. Its runnable wake-ups
 /// are due after it completes, so they outlive it unless the grain releases them once its work ends.
 /// </summary>
-/// <remarks>
-/// The fixture's <see cref="DurableTaskOptions.RunnableExecutionWakeupDelay"/> is one second, and the longer step runs
-/// for less than that.
-/// </remarks>
-public abstract class DurableTaskWakeupReleaseTests(string journalFormatKey) : IAsyncLifetime
+public abstract class DurableTaskWakeupReleaseTests : IAsyncLifetime
 {
-    private const string PumpJobName = "orleans.messaging.pump";
-    private static readonly TimeSpan Quiet = TimeSpan.FromSeconds(4);
-    private readonly DurableTaskRecoveryFixture _fixture = new(journalFormatKey);
-    private readonly PumpRunListener _runs = new();
+    private readonly DurableTaskRecoveryFixture _fixture;
+    private readonly ConcurrentQueue<DurableJob> _scheduled = new();
+    private readonly ConcurrentQueue<(DurableJob Job, bool Canceled)> _cancellations = new();
+
+    protected DurableTaskWakeupReleaseTests(string journalFormatKey)
+    {
+        _fixture = new(journalFormatKey, silo => silo.Services.AddSingleton<ILocalDurableJobManager>(services =>
+            new ObservedJobManager(services.GetRequiredService<LocalDurableJobManager>(), _scheduled, _cancellations)), freezeJobClock: true);
+    }
 
     public ValueTask InitializeAsync() => _fixture.InitializeAsync();
 
-    public async ValueTask DisposeAsync()
-    {
-        _runs.Dispose();
-        await _fixture.DisposeAsync();
-    }
+    public ValueTask DisposeAsync() => _fixture.DisposeAsync();
 
     private static CancellationToken Token => TestContext.Current.CancellationToken;
 
@@ -50,27 +48,29 @@ public abstract class DurableTaskWakeupReleaseTests(string journalFormatKey) : I
     {
         var grain = _fixture.Client.GetGrain<IBaselineReleaseWorkflowGrain>(Guid.NewGuid());
 
-        var completedAt = await RunWorkflowAsync(grain);
+        await RunWorkflowAsync(grain);
 
         // This is the issue's symptom: a wake-up which the workflow scheduled runs although no work remains.
-        var known = await grain.GetKnownWakeupsAsync();
-        await WaitUntilAsync(
-            () => _runs.CountStartedAfter(grain.GetGrainId(), completedAt) > 0,
-            $"a pump run after completion (known: {known}, all runs: {_runs.Describe()}, grain: {grain.GetGrainId()})");
+        Assert.True(await grain.GetKnownWakeupsAsync() > 0);
+        await DeactivateAsync(grain);
+        AdvancePastWakeups(GetScheduledWakeups(grain.GetGrainId()));
+        await WaitUntilAsync(() => ReleaseWorkflowActivations.GetCount(grain.GetGrainId()) >= 2, "the baseline wake-up to reactivate the grain");
     }
 
     [Fact]
     public async Task Attribute_ReleasesWakeupsOnceTheWorkflowCompletes()
     {
         var grain = _fixture.Client.GetGrain<IAttributedReleaseWorkflowGrain>(Guid.NewGuid());
-        await AssertReleasedAsync(grain, await RunWorkflowAsync(grain));
+        await RunWorkflowAsync(grain);
+        await AssertReleasedAsync(grain);
     }
 
     [Fact]
     public async Task ExplicitRequest_ReleasesWakeupsOnceTheWorkflowCompletes()
     {
         var grain = _fixture.Client.GetGrain<IExplicitReleaseWorkflowGrain>(Guid.NewGuid());
-        await AssertReleasedAsync(grain, await RunWorkflowAsync(grain));
+        await RunWorkflowAsync(grain);
+        await AssertReleasedAsync(grain);
     }
 
     [Fact]
@@ -84,6 +84,7 @@ public abstract class DurableTaskWakeupReleaseTests(string journalFormatKey) : I
         // The delay's resume is pending work, so the release waits; the deactivated grain must still be woken to resume.
         Assert.False(await scheduled.IsCompletedAsync(new PollingOptions { PollTimeout = TimeSpan.Zero }, Token));
         await DeactivateAsync(grain);
+        _fixture.JobClock.Advance(TimeSpan.FromSeconds(10));
         var response = await scheduled.GetResponseAsync(Token).WaitAsync(TimeSpan.FromSeconds(30), Token);
 
         Assert.Equal(DurableTaskStatus.CompletedSuccessfully, response.Status);
@@ -94,25 +95,36 @@ public abstract class DurableTaskWakeupReleaseTests(string journalFormatKey) : I
 
     private const int Value = 5;
 
-    private async Task<DateTimeOffset> RunWorkflowAsync(IReleaseWorkflowGrain grain)
+    private async Task RunWorkflowAsync(IReleaseWorkflowGrain grain)
     {
         var scheduled = await grain.RunAsync(Value).WithId("workflow").ScheduleAsync(Token);
         var response = await scheduled.GetResponseAsync(Token).WaitAsync(TimeSpan.FromSeconds(30), Token);
         Assert.Equal(DurableTaskStatus.CompletedSuccessfully, response.Status);
         Assert.Equal(((Value + 1) * 2) + 3, response.GetResult<int>());
-        return DateTimeOffset.UtcNow;
     }
 
-    private async Task AssertReleasedAsync(IReleaseWorkflowGrain grain, DateTimeOffset completedAt)
+    private async Task AssertReleasedAsync(IReleaseWorkflowGrain grain)
     {
         var grainId = grain.GetGrainId();
         await WaitUntilKnownWakeupsAsync(grain, 0);
         await DeactivateAsync(grain);
-        await Task.Delay(Quiet, Token);
 
-        // The workflow's wake-ups were due after it completed; released, none of them runs or reactivates the grain.
-        Assert.Equal(0, _runs.CountStartedAfter(grainId, completedAt));
-        Assert.Equal(1, ReleaseWorkflowActivations.GetCount(grainId));
+        // Deactivation waits for outstanding cancellations. The clock has not reached any of these jobs' due times.
+        var jobs = GetScheduledWakeups(grainId);
+        Assert.NotEmpty(jobs);
+        Assert.All(jobs, job => Assert.Contains(_cancellations, entry => entry.Job.Id == job.Id && entry.Canceled));
+        AdvancePastWakeups(jobs);
+    }
+
+    private DurableJob[] GetScheduledWakeups(GrainId grainId) =>
+        _scheduled.Where(job => job.Name == MessagingPump.JobName && job.TargetGrainId == grainId).ToArray();
+
+    private void AdvancePastWakeups(DurableJob[] jobs)
+    {
+        var now = _fixture.JobClock.GetUtcNow();
+        Assert.NotEmpty(jobs);
+        Assert.All(jobs, job => Assert.True(job.DueTime > now));
+        _fixture.JobClock.Advance(jobs.Max(job => job.DueTime) - now + TimeSpan.FromTicks(1));
     }
 
     private async Task WaitUntilKnownWakeupsAsync(IReleaseWorkflowGrain grain, int expected) =>
@@ -138,42 +150,24 @@ public abstract class DurableTaskWakeupReleaseTests(string journalFormatKey) : I
         }
     }
 
-    /// <summary>Records the start of each messaging pump job run, per target grain.</summary>
-    private sealed class PumpRunListener : IDisposable
+    private sealed class ObservedJobManager(
+        ILocalDurableJobManager inner,
+        ConcurrentQueue<DurableJob> scheduled,
+        ConcurrentQueue<(DurableJob Job, bool Canceled)> cancellations) : ILocalDurableJobManager
     {
-        private readonly ConcurrentDictionary<string, ConcurrentQueue<DateTimeOffset>> _starts = new(StringComparer.Ordinal);
-        private readonly ActivityListener _listener;
-
-        public PumpRunListener()
+        public async Task<DurableJob> ScheduleJobAsync(ScheduleJobRequest request, CancellationToken cancellationToken)
         {
-            _listener = new()
-            {
-                ShouldListenTo = static source => source.Name == "Microsoft.Orleans.DurableJobs",
-                Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
-                // Durable Jobs tags the span after it starts, so the run is recorded, by its start time, once the span stops.
-                ActivityStopped = OnStopped,
-            };
-            ActivitySource.AddActivityListener(_listener);
+            var job = await inner.ScheduleJobAsync(request, cancellationToken);
+            scheduled.Enqueue(job);
+            return job;
         }
 
-        public int CountStartedAfter(GrainId grainId, DateTimeOffset time) =>
-            _starts.TryGetValue(grainId.ToString(), out var starts) ? starts.Count(start => start > time) : 0;
-
-        public string Describe() => string.Join("; ", _starts.Select(static pair => $"{pair.Key}={pair.Value.Count}"));
-
-        private void OnStopped(Activity activity)
+        public async Task<bool> CancelAsync(DurableJob job, CancellationToken requestCancellationToken)
         {
-            if (activity.OperationName != "execute durable job"
-                || activity.GetTagItem("orleans.durable_job.name") as string != PumpJobName
-                || activity.GetTagItem("orleans.durable_job.target_grain_id") is not string target)
-            {
-                return;
-            }
-
-            _starts.GetOrAdd(target, static _ => new()).Enqueue(new DateTimeOffset(activity.StartTimeUtc));
+            var canceled = await inner.CancelAsync(job, requestCancellationToken);
+            cancellations.Enqueue((job, canceled));
+            return canceled;
         }
-
-        public void Dispose() => _listener.Dispose();
     }
 }
 
@@ -204,10 +198,6 @@ internal static class ReleaseWorkflowActivations
 
     public static int GetStarted(GrainId grainId) => Started.GetValueOrDefault(grainId);
 
-    /// <summary>
-    /// Runs for less than the fixture's runnable-execution wake-up delay, as a step in a real workflow runs for less than
-    /// the default 30 seconds, so the execution's wake-ups come due after the workflow completes.
-    /// </summary>
     public static Task LongStepAsync(CancellationToken cancellationToken) =>
         Task.Delay(TimeSpan.FromMilliseconds(300), cancellationToken);
 }

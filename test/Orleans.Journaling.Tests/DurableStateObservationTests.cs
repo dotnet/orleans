@@ -374,6 +374,7 @@ public class DurableStateObservationTests : JournalingTestBase
         sut.Storage.Release();
         await write;
         Assert.False(tcs.Task.IsCompleted);
+        Assert.False(sut.Manager.AsJournaledStateManager().IsStateDurable);
 
         sut.Storage.HoldNextWrite();
         write = sut.Manager.WriteStateAsync(CancellationToken).AsTask();
@@ -382,6 +383,7 @@ public class DurableStateObservationTests : JournalingTestBase
         sut.Storage.Release();
         await write;
         Assert.Equal(42, await tcs.Task);
+        Assert.True(sut.Manager.AsJournaledStateManager().IsStateDurable);
     });
 
     [Theory]

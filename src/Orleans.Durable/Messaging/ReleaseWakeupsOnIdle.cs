@@ -28,8 +28,10 @@ namespace Orleans.Durable.Messaging;
 /// </para>
 /// <para>
 /// Release requires the built-in journaled state manager. The activation cancels wake-ups only when no work remains
-/// and the journal has no staged changes or writes awaiting acknowledgement. Work which starts after the release
-/// schedules a new wake-up. The cancellation is best effort:
+/// and the journal has no tracked changes to capture or writes awaiting acknowledgement. Callbacks that use state
+/// whose changes the journal cannot detect before capture must follow the durability guidance in
+/// <see cref="IInbox.RegisterWakeup"/>. Work which starts after the release schedules a new wake-up.
+/// The cancellation is best effort:
 /// </para>
 /// <list type="bullet">
 /// <item><description>Only the wake-ups which the current activation scheduled or ran are canceled. Wake-ups which an

@@ -33,8 +33,8 @@ internal partial class JournaledStateManager
     internal long StagingWriteVersion => _capturedWriteVersion + 1;
 
     /// <summary>
-    /// Returns whether an activation turn can rely on journaled state being durable, with no staged entries or
-    /// captured writes awaiting acknowledgement.
+    /// Gets whether the journal is ready and has no staged entries, tracked uncaptured changes, or writes awaiting
+    /// acknowledgement.
     /// </summary>
     internal bool IsStateDurable
     {
@@ -42,10 +42,20 @@ internal partial class JournaledStateManager
         {
             lock (_lock)
             {
-                return _state is ManagerState.Ready
-                    && _capturedWriteVersion == _committedWriteVersion
-                    && !_journalWriter.HasActiveEntry
-                    && _journalWriter.CommittedLength == 0;
+                if (_state is not ManagerState.Ready
+                    || _capturedWriteVersion != _committedWriteVersion
+                    || _journalWriter.HasActiveEntry
+                    || _journalWriter.CommittedLength != 0)
+                {
+                    return false;
+                }
+
+                foreach (var state in _states.Values)
+                {
+                    if (state is IDeferredJournalState { HasUncapturedChanges: true }) return false;
+                }
+
+                return true;
             }
         }
     }
@@ -81,4 +91,10 @@ internal partial class JournaledStateManager
     }
 
     private void CompleteObservers(Exception? failure) => _observers?.Complete(failure);
+}
+
+/// <summary>Reports changes which a state holds outside the journal buffer until capture.</summary>
+internal interface IDeferredJournalState
+{
+    bool HasUncapturedChanges { get; }
 }
