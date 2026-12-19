@@ -1,4 +1,11 @@
-CREATE TABLE OrleansStreamMessageSequence
+-- Creates or upgrades MySQL/MariaDB streaming tables, procedures, and queries. Run MySQL-Main.sql first.
+-- Pause client-side stream publishers, drain in-flight publishes, then stop all silos using this database.
+-- Save procedure-specific grants before running the script. Dropping a procedure can remove its grants.
+-- Procedure replacement commits through separate DDL statements. If interrupted, rerun the complete script.
+-- After all required scripts succeed, restore and verify the grants before restarting silos and publishers.
+-- Existing queued messages, sequence numbers, eviction schedules, and dead letters are preserved.
+
+CREATE TABLE IF NOT EXISTS OrleansStreamMessageSequence
 (
     MessageId BIGINT NOT NULL
 );
@@ -6,9 +13,7 @@ INSERT INTO OrleansStreamMessageSequence
 SELECT 0
 WHERE NOT EXISTS (SELECT * FROM OrleansStreamMessageSequence);
 
-DELIMITER $$
-
-CREATE TABLE OrleansStreamMessage
+CREATE TABLE IF NOT EXISTS OrleansStreamMessage
 (
 	/* Identifies the application */
 	ServiceId NVARCHAR(150) NOT NULL,
@@ -44,9 +49,7 @@ CREATE TABLE OrleansStreamMessage
 	PRIMARY KEY (ServiceId, ProviderId, QueueId, MessageId)
 );
 
-DELIMITER $$
-
-CREATE TABLE OrleansStreamDeadLetter
+CREATE TABLE IF NOT EXISTS OrleansStreamDeadLetter
 (
 	/* Identifies the application */
 	ServiceId NVARCHAR(150) NOT NULL,
@@ -88,9 +91,7 @@ CREATE TABLE OrleansStreamDeadLetter
 	PRIMARY KEY (ServiceId, ProviderId, QueueId, MessageId)
 );
 
-DELIMITER $$
-
-CREATE TABLE OrleansStreamControl
+CREATE TABLE IF NOT EXISTS OrleansStreamControl
 (
 	/* Identifies the application */
 	ServiceId NVARCHAR(150) NOT NULL,
@@ -107,6 +108,8 @@ CREATE TABLE OrleansStreamControl
     /* Each row represents a flat configuration object for an individual queue */
 	PRIMARY KEY (ServiceId, ProviderId, QueueId)
 );
+
+DROP PROCEDURE IF EXISTS QueueStreamMessage;
 
 DELIMITER $$
 
@@ -162,18 +165,23 @@ SELECT
     _QueueId AS QueueId,
     _MessageId AS MessageId;
 
-END;
+END$$
 
-DELIMITER $$
+DELIMITER ;
 
 INSERT INTO OrleansQuery
 (
 	QueryKey,
 	QueryText
 )
-SELECT
+VALUES
+(
 	'QueueStreamMessageKey',
 	'CALL QueueStreamMessage(@ServiceId, @ProviderId, @QueueId, @Payload, @ExpiryTimeout)'
+)
+ON DUPLICATE KEY UPDATE QueryText = VALUES(QueryText);
+
+DROP PROCEDURE IF EXISTS GetStreamMessages;
 
 DELIMITER $$
 
@@ -196,6 +204,11 @@ DECLARE _VisibleOn DATETIME(6) DEFAULT DATE_ADD(_Now, INTERVAL _VisibilityTimeou
 DECLARE _NextEvictOn TIMESTAMP(6) DEFAULT DATE_ADD(_Now, INTERVAL _EvictionInterval SECOND);
 DECLARE _EvictOn DATETIME(6);
 DECLARE _Count INT;
+DECLARE EXIT HANDLER FOR SQLEXCEPTION
+BEGIN
+    ROLLBACK;
+    RESIGNAL;
+END;
 
 -- get the next eviction schedule
 SET _EvictOn =
@@ -256,7 +269,7 @@ IF _EvictOn <= _Now THEN
 
     -- if we won the race then we also run eviction
     IF ROW_COUNT() > 0 THEN
-        CALL EvictStreamMessages(_ServiceId, _ProviderId, _QueueId, _MaxAttempts, _RemovalTimeout, _EvictionBatchSize);
+        CALL EvictStreamMessages(_ServiceId, _ProviderId, _QueueId, _EvictionBatchSize, _MaxAttempts, _RemovalTimeout);
         CALL EvictStreamDeadLetters(_ServiceId, _ProviderId, _QueueId, _EvictionBatchSize);
     END IF;
 
@@ -264,8 +277,20 @@ END IF;
 
 START TRANSACTION;
 
+-- Temporary tables survive rollback. Each batch starts clean even on a pooled session
+-- returned by an interrupted call which never reached its final DROP.
+DROP TEMPORARY TABLE IF EXISTS _Batch;
+
 /* elect the batch of messages to dequeue and lock them in order */
-CREATE TEMPORARY TABLE _Batch AS
+CREATE TEMPORARY TABLE _Batch
+(
+    ServiceId NVARCHAR(150) NOT NULL,
+    ProviderId NVARCHAR(150) NOT NULL,
+    QueueId NVARCHAR(150) NOT NULL,
+    MessageId BIGINT NOT NULL
+);
+
+INSERT INTO _Batch (ServiceId, ProviderId, QueueId, MessageId)
 SELECT
 	ServiceId,
     ProviderId,
@@ -326,18 +351,23 @@ DROP TEMPORARY TABLE _Batch;
 
 COMMIT;
 
-END;
+END$$
 
-DELIMITER $$
+DELIMITER ;
 
 INSERT INTO OrleansQuery
 (
 	QueryKey,
 	QueryText
 )
-SELECT
+VALUES
+(
 	'GetStreamMessagesKey',
-	'CALL GetStreamMessages(@ServiceId, @ProviderId, @QueueId, @MaxCount, @MaxAttempts, @VisibilityTimeout, @RemovalTimeout, @EvictionInterval, @EvictionBatchSize)';
+	'CALL GetStreamMessages(@ServiceId, @ProviderId, @QueueId, @MaxCount, @MaxAttempts, @VisibilityTimeout, @RemovalTimeout, @EvictionInterval, @EvictionBatchSize)'
+)
+ON DUPLICATE KEY UPDATE QueryText = VALUES(QueryText);
+
+DROP PROCEDURE IF EXISTS ConfirmStreamMessages;
 
 DELIMITER $$
 
@@ -355,11 +385,16 @@ DECLARE _Delimiter2 NVARCHAR(1) DEFAULT ':';
 DECLARE _Value LONGTEXT;
 DECLARE _MessageId BIGINT;
 DECLARE _Dequeued INT;
+DECLARE EXIT HANDLER FOR SQLEXCEPTION
+BEGIN
+    ROLLBACK;
+    RESIGNAL;
+END;
 
 SET _Items = CONCAT(_Items, _Delimiter1);
 
 /* parse the message identifiers to be deleted */
-DROP TEMPORARY TABLE IF EXISTS _ItemsTable;
+DROP TEMPORARY TABLE IF EXISTS _ItemsTable, _Batch;
 CREATE TEMPORARY TABLE _ItemsTable
 (
     ServiceId NVARCHAR(150) NOT NULL,
@@ -401,7 +436,15 @@ END WHILE;
 START TRANSACTION;
 
 /* elect the batch of messages to confirm and lock them in order */
-CREATE TEMPORARY TABLE _Batch AS
+CREATE TEMPORARY TABLE _Batch
+(
+    ServiceId NVARCHAR(150) NOT NULL,
+    ProviderId NVARCHAR(150) NOT NULL,
+    QueueId NVARCHAR(150) NOT NULL,
+    MessageId BIGINT NOT NULL
+);
+
+INSERT INTO _Batch (ServiceId, ProviderId, QueueId, MessageId)
 SELECT
 	M.ServiceId,
     M.ProviderId,
@@ -457,18 +500,23 @@ DROP TEMPORARY TABLE _Batch;
 DROP TEMPORARY TABLE _ItemsTable;
 
 COMMIT;
-END;
+END$$
 
-DELIMITER $$
+DELIMITER ;
 
 INSERT INTO OrleansQuery
 (
 	QueryKey,
 	QueryText
 )
-SELECT
+VALUES
+(
 	'ConfirmStreamMessagesKey',
-	'CALL ConfirmStreamMessages(@ServiceId, @ProviderId, @QueueId, @Items)';
+	'CALL ConfirmStreamMessages(@ServiceId, @ProviderId, @QueueId, @Items)'
+)
+ON DUPLICATE KEY UPDATE QueryText = VALUES(QueryText);
+
+DROP PROCEDURE IF EXISTS FailStreamMessage;
 
 DELIMITER $$
 
@@ -485,6 +533,11 @@ BEGIN
 
 DECLARE _Now DATETIME(6) DEFAULT UTC_TIMESTAMP(6);
 DECLARE _RemoveOn DATETIME(6) DEFAULT DATE_ADD(_Now, INTERVAL _RemovalTimeout SECOND);
+DECLARE EXIT HANDLER FOR SQLEXCEPTION
+BEGIN
+    ROLLBACK;
+    RESIGNAL;
+END;
 
 /* if the message can still be dequeued then attempt to mark it visible again */
 UPDATE OrleansStreamMessage
@@ -503,6 +556,7 @@ IF ROW_COUNT() = 0 THEN
     START TRANSACTION;
 
     /* otherwise attempt to move the message to dead letters */
+    DROP TEMPORARY TABLE IF EXISTS Deleted;
     CREATE TEMPORARY TABLE Deleted AS
     SELECT
         *
@@ -552,22 +606,29 @@ IF ROW_COUNT() = 0 THEN
     FROM
         Deleted;
 
+    DROP TEMPORARY TABLE Deleted;
+
     COMMIT;
 
 END IF;
 
-END;
+END$$
 
-DELIMITER $$
+DELIMITER ;
 
 INSERT INTO OrleansQuery
 (
 	QueryKey,
 	QueryText
 )
-SELECT
+VALUES
+(
 	'FailStreamMessageKey',
 	'CALL FailStreamMessage(@ServiceId, @ProviderId, @QueueId, @MessageId, @MaxAttempts, @RemovalTimeout)'
+)
+ON DUPLICATE KEY UPDATE QueryText = VALUES(QueryText);
+
+DROP PROCEDURE IF EXISTS EvictStreamMessages;
 
 DELIMITER $$
 
@@ -584,11 +645,25 @@ BEGIN
 
 DECLARE _Now DATETIME(6) DEFAULT UTC_TIMESTAMP();
 DECLARE _RemoveOn DATETIME(6) DEFAULT DATE_ADD(_Now, INTERVAL _RemovalTimeout SECOND);
+DECLARE EXIT HANDLER FOR SQLEXCEPTION
+BEGIN
+    ROLLBACK;
+    RESIGNAL;
+END;
 
 START TRANSACTION;
 
 /* elect the batch of messages to move and lock them in order */
-CREATE TEMPORARY TABLE _Batch AS
+DROP TEMPORARY TABLE IF EXISTS _Batch;
+CREATE TEMPORARY TABLE _Batch
+(
+    ServiceId NVARCHAR(150) NOT NULL,
+    ProviderId NVARCHAR(150) NOT NULL,
+    QueueId NVARCHAR(150) NOT NULL,
+    MessageId BIGINT NOT NULL
+);
+
+INSERT INTO _Batch (ServiceId, ProviderId, QueueId, MessageId)
 SELECT
     ServiceId,
     ProviderId,
@@ -666,19 +741,23 @@ DROP TEMPORARY TABLE _Batch;
 
 COMMIT;
 
-END;
+END$$
 
-DELIMITER $$
+DELIMITER ;
 
 INSERT INTO OrleansQuery
 (
 	QueryKey,
 	QueryText
 )
-SELECT
+VALUES
+(
 	'EvictStreamMessagesKey',
 	'CALL EvictStreamMessages(@ServiceId, @ProviderId, @QueueId, @BatchSize, @MaxAttempts, @RemovalTimeout)'
-;
+)
+ON DUPLICATE KEY UPDATE QueryText = VALUES(QueryText);
+
+DROP PROCEDURE IF EXISTS EvictStreamDeadLetters;
 
 DELIMITER $$
 
@@ -692,9 +771,25 @@ CREATE PROCEDURE EvictStreamDeadLetters
 BEGIN
 
 DECLARE _Now DATETIME(6) DEFAULT UTC_TIMESTAMP();
+DECLARE EXIT HANDLER FOR SQLEXCEPTION
+BEGIN
+    ROLLBACK;
+    RESIGNAL;
+END;
+
+START TRANSACTION;
 
 /* elect the batch of messages to remove */
-CREATE TEMPORARY TABLE _Batch AS
+DROP TEMPORARY TABLE IF EXISTS _Batch;
+CREATE TEMPORARY TABLE _Batch
+(
+    ServiceId NVARCHAR(150) NOT NULL,
+    ProviderId NVARCHAR(150) NOT NULL,
+    QueueId NVARCHAR(150) NOT NULL,
+    MessageId BIGINT NOT NULL
+);
+
+INSERT INTO _Batch (ServiceId, ProviderId, QueueId, MessageId)
 SELECT
     ServiceId,
     ProviderId,
@@ -726,18 +821,20 @@ INNER JOIN _Batch AS B
 
 DROP TEMPORARY TABLE _Batch;
 
-END;
+COMMIT;
 
-DELIMITER $$
+END$$
+
+DELIMITER ;
 
 INSERT INTO OrleansQuery
 (
 	QueryKey,
 	QueryText
 )
-SELECT
+VALUES
+(
 	'EvictStreamDeadLettersKey',
 	'CALL EvictStreamDeadLetters(@ServiceId, @ProviderId, @QueueId, @BatchSize)'
-;
-
-DELIMITER $$
+)
+ON DUPLICATE KEY UPDATE QueryText = VALUES(QueryText);

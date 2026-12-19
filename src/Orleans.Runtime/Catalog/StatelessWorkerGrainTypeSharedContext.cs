@@ -1,6 +1,7 @@
 using System;
 using Microsoft.Extensions.Options;
 using Orleans.Configuration;
+using Orleans.Metadata;
 
 namespace Orleans.Runtime;
 
@@ -11,9 +12,11 @@ internal sealed class StatelessWorkerGrainTypeSharedContext
 {
     public StatelessWorkerGrainTypeSharedContext(
         GrainTypeSharedContext shared,
-        IOptions<StatelessWorkerOptions> statelessWorkerOptions)
+        IOptions<StatelessWorkerOptions> statelessWorkerOptions,
+        GrainInterfaceTypeResolver interfaceTypeResolver)
     {
         Shared = shared;
+        CancellationInterfaceType = interfaceTypeResolver.GetGrainInterfaceType(typeof(IGrainCallCancellationExtension));
         StatelessWorkerOptions = statelessWorkerOptions.Value;
 
         var placement = (StatelessWorkerPlacement)shared.PlacementStrategy;
@@ -29,6 +32,11 @@ internal sealed class StatelessWorkerGrainTypeSharedContext
     /// Gets the general grain-type-wide shared context.
     /// </summary>
     public GrainTypeSharedContext Shared { get; }
+
+    /// <summary>
+    /// Identifies cancellation messages by their headers so ordinary request bodies stay encoded until dispatch.
+    /// </summary>
+    public GrainInterfaceType CancellationInterfaceType { get; }
 
     /// <summary>
     /// Gets the stateless worker options.

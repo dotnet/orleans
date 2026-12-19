@@ -14,7 +14,7 @@ namespace Orleans.Providers
     /// <summary>
     /// Pooled cache for memory stream provider
     /// </summary>
-    public class MemoryPooledCache<TSerializer> : IQueueCache, ICacheDataAdapter
+    public class MemoryPooledCache<TSerializer> : IQueueCache, ICacheDataAdapter, IQueueCacheRegistrationPinning
         where TSerializer : class, IMemoryMessageBodySerializer
     {
         private readonly IObjectPool<FixedSizeBuffer> bufferPool;
@@ -268,10 +268,17 @@ namespace Orleans.Providers
                 _ => throw new InvalidOperationException("The cursor result is not initialized."),
             };
 
+        QueueCacheCursorResult<IDisposable> IQueueCacheRegistrationPinning.TryAcquireRegistrationPin(
+            StreamId streamId,
+            StreamSequenceToken token)
+        {
+            return cache.TryAcquireRegistrationPin(streamId, token);
+        }
+
         /// <inheritdoc/>
         public bool IsUnderPressure()
         {
-            return false;
+            return cache.IsEvictionBlockedByPin;
         }
 
         /// <inheritdoc/>

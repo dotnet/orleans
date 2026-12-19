@@ -12,7 +12,7 @@ namespace Orleans.Streaming.EventHubs
     /// <summary>
     /// EventHub queue cache
     /// </summary>
-    public partial class EventHubQueueCache : IEventHubQueueCache
+    public partial class EventHubQueueCache : IEventHubQueueCache, IQueueCacheRegistrationPinning
     {
         /// <summary>
         /// Gets the Event Hub partition cached by this instance.
@@ -105,13 +105,27 @@ namespace Orleans.Streaming.EventHubs
             this.evictionStrategy.OnPurged = null;
         }
 
+        bool IQueueCacheRegistrationPinning.SupportsRegistrationPinning
+            => this.evictionStrategy is ChronologicalEvictionStrategy;
+
+        QueueCacheCursorResult<IDisposable> IQueueCacheRegistrationPinning.TryAcquireRegistrationPin(
+            StreamId streamId,
+            StreamSequenceToken token)
+        {
+            return this.evictionStrategy is ChronologicalEvictionStrategy
+                ? this.cache.TryAcquireRegistrationPin(streamId, token)
+                : QueueCacheCursorResult<IDisposable>.NotSupported;
+        }
+
         /// <summary>
         /// The limit of the maximum number of items that can be added
         /// </summary>
         /// <returns>The maximum number of items which can currently be added.</returns>
         public int GetMaxAddCount()
         {
-            return cachePressureMonitor.IsUnderPressure(DateTime.UtcNow) ? 0 : defaultMaxAddCount;
+            return this.cache.IsEvictionBlockedByPin || cachePressureMonitor.IsUnderPressure(DateTime.UtcNow)
+                ? 0
+                : defaultMaxAddCount;
         }
 
         /// <summary>

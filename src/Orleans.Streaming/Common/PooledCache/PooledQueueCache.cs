@@ -1,6 +1,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using Microsoft.Extensions.Logging;
@@ -36,6 +37,11 @@ namespace Orleans.Providers.Streams.Common
         private readonly PeriodicAction? periodicMetadaPurging;
 
         private readonly Dictionary<StreamId, (DateTime TimeStamp, StreamSequenceToken Token)> lastPurgedToken = new Dictionary<StreamId, (DateTime TimeStamp, StreamSequenceToken Token)>();
+        private long _headPosition;
+        private long _tailPosition;
+        private SortedDictionary<long, int>? _registrationPins;
+        private long _earliestRegistrationPinPosition;
+        private bool _evictionBlockedByPin;
 
         /// <summary>
         /// Gets the cached message most recently added.
@@ -105,6 +111,153 @@ namespace Orleans.Providers.Streams.Common
         /// Indicates whether the cache is empty
         /// </summary>
         public bool IsEmpty => messageBlocks.Count == 0 || (messageBlocks.Count == 1 && messageBlocks.First!.Value.IsEmpty); // messageBlocks.Count == 1 implies First is non-null.
+
+        /// <summary>
+        /// Gets a value indicating whether the oldest cached message is protected by an active registration pin.
+        /// </summary>
+        internal bool IsOldestMessagePinned
+            => !IsEmpty
+                && _registrationPins is { Count: > 0 }
+                && _headPosition >= _earliestRegistrationPinPosition;
+
+        /// <summary>
+        /// Gets a value indicating whether cache eviction has reached an active registration pin and must apply backpressure.
+        /// </summary>
+        internal bool IsEvictionBlockedByPin => _evictionBlockedByPin && IsOldestMessagePinned;
+
+        internal int RegistrationPinEntryCount => _registrationPins?.Count ?? 0;
+
+        internal void SetEvictionBlockedByPin(bool blocked)
+        {
+            _evictionBlockedByPin = blocked;
+        }
+
+        internal QueueCacheCursorResult<IDisposable> TryAcquireRegistrationPin(
+            StreamId streamId,
+            StreamSequenceToken token)
+        {
+            ArgumentNullException.ThrowIfNull(token);
+
+            if (TryGetCacheMiss(streamId, token, out var cacheMiss))
+            {
+                return QueueCacheCursorResult<IDisposable>.FromCacheMiss(cacheMiss);
+            }
+
+            long pinPosition;
+            if (IsEmpty)
+            {
+                pinPosition = _tailPosition;
+            }
+            else
+            {
+                var cursor = new Cursor(streamId);
+                if (SetCursor(cursor, token) is { } racedCacheMiss)
+                {
+                    return QueueCacheCursorResult<IDisposable>.FromCacheMiss(racedCacheMiss);
+                }
+
+                if (cursor.State == CursorStates.Set)
+                {
+                    var block = cursor.CurrentBlock!;
+                    var index = cursor.Index;
+                    StepBackToEarliestMatchingMessage(ref block, ref index, token);
+                    pinPosition = block.Value.BasePosition + index;
+                }
+                else
+                {
+                    Debug.Assert(cursor.State == CursorStates.Unset);
+                    pinPosition = _tailPosition;
+                }
+            }
+
+            var pin = new RegistrationPin(this, pinPosition);
+            _registrationPins ??= new SortedDictionary<long, int>();
+            if (_registrationPins.Count == 0 || pinPosition < _earliestRegistrationPinPosition)
+            {
+                _earliestRegistrationPinPosition = pinPosition;
+            }
+
+            _registrationPins[pinPosition] = _registrationPins.TryGetValue(pinPosition, out var existingCount)
+                ? existingCount + 1
+                : 1;
+            return QueueCacheCursorResult<IDisposable>.FromCursor(pin);
+        }
+
+        private void StepBackToEarliestMatchingMessage(
+            ref LinkedListNode<CachedMessageBlock> block,
+            ref int index,
+            StreamSequenceToken token)
+        {
+            while (true)
+            {
+                LinkedListNode<CachedMessageBlock> prevBlock;
+                int prevIndex;
+                if (index > block.Value.OldestMessageIndex)
+                {
+                    prevBlock = block;
+                    prevIndex = index - 1;
+                }
+                else if (block.Next is { } olderBlock && !olderBlock.Value.IsEmpty)
+                {
+                    prevBlock = olderBlock;
+                    prevIndex = olderBlock.Value.NewestMessageIndex;
+                }
+                else
+                {
+                    return;
+                }
+
+                CachedMessage prevMessage = prevBlock.Value[prevIndex];
+                if (cacheDataAdapter.Compare(ref prevMessage, token) < 0)
+                {
+                    return;
+                }
+
+                block = prevBlock;
+                index = prevIndex;
+            }
+        }
+
+        private void ReleaseRegistrationPin(RegistrationPin pin)
+        {
+            if (pin.IsDisposed)
+            {
+                return;
+            }
+
+            pin.IsDisposed = true;
+            if (_registrationPins is null || !_registrationPins.TryGetValue(pin.Position, out var count))
+            {
+                Debug.Fail("Active registration pin was not tracked in _registrationPins.");
+                return;
+            }
+
+            if (count > 1)
+            {
+                _registrationPins[pin.Position] = count - 1;
+                return;
+            }
+
+            _registrationPins.Remove(pin.Position);
+            if (_registrationPins.Count == 0)
+            {
+                _evictionBlockedByPin = false;
+                return;
+            }
+
+            if (pin.Position == _earliestRegistrationPinPosition)
+            {
+                using var enumerator = _registrationPins.GetEnumerator();
+                var hasNext = enumerator.MoveNext();
+                Debug.Assert(hasNext);
+                _earliestRegistrationPinPosition = enumerator.Current.Key;
+            }
+
+            if (_evictionBlockedByPin && !IsOldestMessagePinned)
+            {
+                _evictionBlockedByPin = false;
+            }
+        }
 
         /// <summary>
         /// Acquires a cursor to enumerate through the messages in the cache at the provided sequenceToken, 
@@ -644,8 +797,15 @@ namespace Orleans.Providers.Streams.Common
 
             // If new block, add message block to linked list
             if (block != messageBlocks.FirstOrDefault())
+            {
+                block.BasePosition = _tailPosition;
                 messageBlocks.AddFirst(block.Node);
+            }
+
+            Debug.Assert(block.BasePosition + block.NewestMessageIndex == _tailPosition);
+            _tailPosition++;
             ItemCount++;
+            Debug.Assert(_tailPosition - _headPosition == ItemCount);
         }
 
         /// <summary>
@@ -653,17 +813,29 @@ namespace Orleans.Providers.Streams.Common
         /// </summary>
         public void RemoveOldestMessage()
         {
-            TrackAndPurgeMetadata(this.messageBlocks.Last!.Value.OldestMessage); // Only called when the cache is non-empty.
-
-            this.messageBlocks.Last!.Value.Remove(); // Only called when the cache is non-empty.
-            this.ItemCount--;
             CachedMessageBlock lastCachedMessageBlock = this.messageBlocks.Last!.Value; // Only called when the cache is non-empty.
+            Debug.Assert(lastCachedMessageBlock.BasePosition + lastCachedMessageBlock.OldestMessageIndex == _headPosition);
+
+            TrackAndPurgeMetadata(lastCachedMessageBlock.OldestMessage);
+
+            lastCachedMessageBlock.Remove();
+            _headPosition++;
+            this.ItemCount--;
+            Debug.Assert(_tailPosition - _headPosition == ItemCount);
             // if block is currently empty, but all capacity has been exausted, remove
             if (lastCachedMessageBlock.IsEmpty && !lastCachedMessageBlock.HasCapacity)
             {
                 lastCachedMessageBlock.Dispose();
                 this.messageBlocks.RemoveLast();
             }
+        }
+
+        private sealed class RegistrationPin(PooledQueueCache cache, long position) : IDisposable
+        {
+            public long Position { get; } = position;
+            public bool IsDisposed;
+
+            public void Dispose() => cache.ReleaseRegistrationPin(this);
         }
 
         private enum CursorStates
