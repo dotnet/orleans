@@ -6,6 +6,8 @@ namespace Orleans.Streams;
 
 internal interface IWatermarkStreamCheckpointStore : IStreamCheckpointStore
 {
+    bool SupportsWatermark { get; }
+
     ValueTask<(StreamCheckpointStoreState State, long? SequenceNumber)> LoadWithWatermark(
         CancellationToken cancellationToken);
 
@@ -243,14 +245,15 @@ public sealed class StreamQueueCheckpointer : IStreamQueueCheckpointer<string>
             {
                 _persistedState = persistedState;
                 _persistedSequenceNumber = persistedSequenceNumber;
+                if (_store is IWatermarkStreamCheckpointStore ws && !ws.SupportsWatermark)
+                {
+                    _persistsWatermark = false;
+                    sequenceNumber = null;
+                    _latestSequenceNumber = null;
+                }
+
                 if (string.Equals(persistedState.Checkpoint, checkpoint, StringComparison.Ordinal))
                 {
-                    if (sequenceNumber.HasValue && !persistedSequenceNumber.HasValue)
-                    {
-                        _persistsWatermark = false;
-                        return;
-                    }
-
                     if (!_persistsWatermark || persistedSequenceNumber == sequenceNumber)
                     {
                         return;

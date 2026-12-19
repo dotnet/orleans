@@ -109,14 +109,12 @@ namespace Orleans.Streams
             long? currentSequenceNumber,
             IComparer<string>? fallbackComparer)
         {
-            if (string.IsNullOrWhiteSpace(candidateOffset)
-                || string.Equals(candidateOffset, "-1", StringComparison.Ordinal))
+            if (string.IsNullOrEmpty(candidateOffset))
             {
-                return -1;
+                return string.IsNullOrEmpty(currentOffset) ? 0 : -1;
             }
 
-            if (string.IsNullOrEmpty(currentOffset)
-                || string.Equals(currentOffset, "-1", StringComparison.Ordinal))
+            if (string.IsNullOrEmpty(currentOffset))
             {
                 return 1;
             }

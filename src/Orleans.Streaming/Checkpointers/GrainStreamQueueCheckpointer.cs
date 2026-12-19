@@ -206,6 +206,8 @@ namespace Orleans.Streams
                 ?? (grain is GrainReference grainReference ? grainReference.AsReference<IWatermarkStreamCheckpointerGrain>() : null);
             private volatile bool _watermarkUnsupported;
 
+            public bool SupportsWatermark => !_watermarkUnsupported && _watermarkGrain is not null;
+
             public async ValueTask<StreamCheckpointStoreState> Load(CancellationToken cancellationToken)
             {
                 var checkpoint = await grain.Load(cancellationToken).ConfigureAwait(false);
@@ -241,7 +243,7 @@ namespace Orleans.Streams
                 }
 
                 var legacyState = await Load(cancellationToken).ConfigureAwait(false);
-                return (legacyState, null);
+                return (new(legacyState.Checkpoint, FormatVersion(legacyState.Checkpoint, null)), null);
             }
 
             public async ValueTask<(StreamCheckpointStoreState State, long? SequenceNumber)> UpdateWithWatermark(
@@ -271,26 +273,34 @@ namespace Orleans.Streams
                 }
 
                 var legacyState = await Update(checkpoint, expectedCheckpoint, cancellationToken).ConfigureAwait(false);
-                return (legacyState, null);
+                return (new(legacyState.Checkpoint, FormatVersion(legacyState.Checkpoint, null)), null);
             }
 
             private static string FormatVersion(string checkpoint, long? sequenceNumber)
                 => sequenceNumber.HasValue
-                    ? $"{checkpoint.Length}:{checkpoint}:{sequenceNumber.Value.ToString(System.Globalization.CultureInfo.InvariantCulture)}"
-                    : checkpoint;
+                    ? $"1:{checkpoint.Length.ToString(System.Globalization.CultureInfo.InvariantCulture)}:{checkpoint}:{sequenceNumber.Value.ToString(System.Globalization.CultureInfo.InvariantCulture)}"
+                    : $"0:{checkpoint}";
 
             private static (string Checkpoint, long? SequenceNumber) ParseVersion(string version)
             {
-                var firstColon = version.IndexOf(':');
-                if (firstColon > 0
-                    && int.TryParse(version.AsSpan(0, firstColon), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var length))
+                if (version.StartsWith("0:", StringComparison.Ordinal))
                 {
-                    var secondColon = firstColon + 1 + length;
-                    if (secondColon < version.Length
-                        && version[secondColon] == ':'
-                        && long.TryParse(version.AsSpan(secondColon + 1), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var seq))
+                    return (version[2..], null);
+                }
+
+                if (version.StartsWith("1:", StringComparison.Ordinal))
+                {
+                    var secondColon = version.IndexOf(':', 2);
+                    if (secondColon > 2
+                        && int.TryParse(version.AsSpan(2, secondColon - 2), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var length))
                     {
-                        return (version.Substring(firstColon + 1, length), seq);
+                        var thirdColon = secondColon + 1 + length;
+                        if (thirdColon < version.Length
+                            && version[thirdColon] == ':'
+                            && long.TryParse(version.AsSpan(thirdColon + 1), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var seq))
+                        {
+                            return (version.Substring(secondColon + 1, length), seq);
+                        }
                     }
                 }
 

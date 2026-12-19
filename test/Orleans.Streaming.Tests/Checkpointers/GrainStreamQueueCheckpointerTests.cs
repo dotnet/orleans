@@ -605,6 +605,77 @@ public sealed class GrainStreamQueueCheckpointerTests : StreamQueueCheckpointerT
         Assert.Equal(1, grain.WatermarkLoadCalls);
     }
 
+    [Fact]
+    public async Task UnwatermarkedCompoundOffset_RoundTripsAndAdvancesWithSequenceNumber()
+    {
+        var state = new StreamCheckpointerGrainState { Checkpoint = "1:0:50", SequenceNumber = null };
+        var storage = Substitute.For<IPersistentState<StreamCheckpointerGrainState>>();
+        storage.State.Returns(state);
+        var grain = CreateGrain(storage);
+        var checkpointer = new GrainStreamQueueCheckpointer(
+            grain,
+            new GrainStreamQueueCheckpointerOptions
+            {
+                CheckpointComparer = StreamCheckpointComparers.Numeric,
+                PersistInterval = TimeSpan.FromMinutes(1),
+            });
+
+        Assert.Equal("1:0:50", await checkpointer.Load(CancellationToken.None));
+
+        checkpointer.Update("2:0:100", sequenceNumber: 60, DateTime.UtcNow, CancellationToken.None);
+        await checkpointer.FlushAsync(CancellationToken.None);
+
+        Assert.Equal("2:0:100", state.Checkpoint);
+        Assert.Equal(60, state.SequenceNumber);
+        await storage.Received(1).WriteStateAsync(Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task LegacyGrainUpdate_AgainstWatermarkedState_SucceedsAndClearsMetadataOnOffsetChange()
+    {
+        var state = new StreamCheckpointerGrainState { Checkpoint = "20", SequenceNumber = 42 };
+        var storage = Substitute.For<IPersistentState<StreamCheckpointerGrainState>>();
+        storage.State.Returns(state);
+        IStreamCheckpointerGrain grain = CreateGrain(storage);
+
+        Assert.Equal("20", await grain.Update("30", "10", CancellationToken.None));
+        Assert.Equal("20", state.Checkpoint);
+        Assert.Equal(42, state.SequenceNumber);
+
+        Assert.Equal("30", await grain.Update("30", "20", CancellationToken.None));
+        Assert.Equal("30", state.Checkpoint);
+        Assert.Null(state.SequenceNumber);
+        await storage.Received(1).WriteStateAsync(Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task NumericComparer_NegativeOneIsNotSentinelForNonEventHubProviders()
+    {
+        var state = new StreamCheckpointerGrainState { Checkpoint = "-2" };
+        var storage = Substitute.For<IPersistentState<StreamCheckpointerGrainState>>();
+        storage.State.Returns(state);
+        var grain = CreateGrain(storage);
+        var checkpointer = new GrainStreamQueueCheckpointer(
+            grain,
+            new GrainStreamQueueCheckpointerOptions
+            {
+                CheckpointComparer = StreamCheckpointComparers.Numeric,
+                PersistInterval = TimeSpan.FromMinutes(1),
+            });
+
+        Assert.Equal("-2", await checkpointer.Load(CancellationToken.None));
+
+        var now = DateTime.UtcNow;
+        checkpointer.Update("-1", now, CancellationToken.None);
+        await checkpointer.FlushAsync(CancellationToken.None);
+        Assert.Equal("-1", state.Checkpoint);
+
+        checkpointer.Update("-2", now.AddMinutes(2), CancellationToken.None);
+        await checkpointer.FlushAsync(CancellationToken.None);
+        Assert.Equal("-1", state.Checkpoint);
+        await storage.Received(1).WriteStateAsync(Arg.Any<CancellationToken>());
+    }
+
     private sealed class OlderSiloTypeLoadLegacyGrain(string initialCheckpoint)
         : IStreamCheckpointerGrain, IWatermarkStreamCheckpointerGrain
     {

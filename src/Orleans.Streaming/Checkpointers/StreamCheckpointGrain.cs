@@ -52,11 +52,16 @@ namespace Orleans.Streams
             string expectedCheckpoint,
             CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+            var currentSequenceNumber = _state.State.SequenceNumber;
+            var nextSequenceNumber = string.Equals(_state.State.Checkpoint, offset, StringComparison.Ordinal)
+                ? currentSequenceNumber
+                : null;
             var result = await ((IWatermarkStreamCheckpointerGrain)this).UpdateWithWatermark(
                 offset,
-                sequenceNumber: null,
+                nextSequenceNumber,
                 expectedCheckpoint,
-                expectedSequenceNumber: null,
+                currentSequenceNumber,
                 cancellationToken);
             return result.Checkpoint;
         }
