@@ -33,6 +33,24 @@ internal partial class JournaledStateManager
     internal long StagingWriteVersion => _capturedWriteVersion + 1;
 
     /// <summary>
+    /// Returns whether an activation turn can rely on journaled state being durable, with no staged entries or
+    /// captured writes awaiting acknowledgement.
+    /// </summary>
+    internal bool IsStateDurable
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _state is ManagerState.Ready
+                    && _capturedWriteVersion == _committedWriteVersion
+                    && !_journalWriter.HasActiveEntry
+                    && _journalWriter.CommittedLength == 0;
+            }
+        }
+    }
+
+    /// <summary>
     /// Gets the observer hub, creating it for the first watcher.
     /// </summary>
     /// <remarks>Watching requires a recovered manager, so that the first snapshot reflects recovered state.</remarks>

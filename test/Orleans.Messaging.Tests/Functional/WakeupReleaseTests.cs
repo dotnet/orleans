@@ -278,6 +278,42 @@ public sealed class WakeupReleaseTests() : MessagingBehaviorTestBase(receiverOnl
         Assert.True(Assert.Single(await WaitForCancellationsAsync(grain, 1)).Canceled);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Release_WaitsForTheWriteThatClearsRegisteredWork(bool failWrite)
+    {
+        var grain = NewGrain<IAttributedReleaseWorkGrain>();
+        var pump = await ActivateAsync(grain);
+        var context = Fixture.GetGrainContext(grain);
+        await grain.AddWorkAsync(TimeSpan.FromMinutes(10));
+        var jobId = Assert.Single(await KnownWakeupIdsAsync(grain, pump));
+
+        using var write = Fixture.Storage.BlockWrite(JournalId.FromGrainId(grain.GetGrainId()));
+        var completingWork = grain.CompleteWorkAsync();
+        await write.WaitUntilEnteredAsync();
+        await grain.RequestReleaseAsync();
+        await Fixture.RunDuplicatePumpAsync(grain);
+
+        Assert.Equal([jobId], await KnownWakeupIdsAsync(grain, pump));
+        Assert.Empty(Cancellations(grain));
+
+        if (failWrite)
+        {
+            write.Fail();
+            await Assert.ThrowsAsync<IOException>(() => completingWork);
+            await context.Deactivated.WaitAsync(TimeSpan.FromSeconds(30), Token);
+            Assert.Empty(Cancellations(grain));
+            Assert.Equal(1, await grain.GetPendingAsync());
+        }
+        else
+        {
+            write.Release();
+            await completingWork;
+            Assert.Equal((jobId, true), Assert.Single(await WaitForCancellationsAsync(grain, 1)));
+        }
+    }
+
     private T NewGrain<T>() where T : IReleaseWorkGrain => Fixture.Client.GetGrain<T>(Guid.NewGuid());
 
     private async Task<MessagingPump> ActivateAsync(IReleaseWorkGrain grain)

@@ -27,8 +27,9 @@ namespace Orleans.Durable.Messaging;
 /// attribute doesn't need the call.
 /// </para>
 /// <para>
-/// The release is an optimization, and it can't lose work. The activation cancels wake-ups only when no work remains,
-/// and work which starts after the release schedules a new wake-up. The cancellation is best effort:
+/// Release requires the built-in journaled state manager. The activation cancels wake-ups only when no work remains
+/// and the journal has no staged changes or writes awaiting acknowledgement. Work which starts after the release
+/// schedules a new wake-up. The cancellation is best effort:
 /// </para>
 /// <list type="bullet">
 /// <item><description>Only the wake-ups which the current activation scheduled or ran are canceled. Wake-ups which an

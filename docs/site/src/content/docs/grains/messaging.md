@@ -418,8 +418,9 @@ public sealed class PostMatchWorkflowGrain : DurableGrain, IPostMatchWorkflowGra
 }
 ```
 
-The release can't lose work. The activation cancels wake-ups only when no work remains,
-and later work schedules a new wake-up. The cancellation is best effort: it skips
+The activation cancels wake-ups only when no work remains and the journal has no
+staged changes or writes awaiting acknowledgement. Later work schedules a new wake-up.
+Release requires the built-in journaled state manager. The cancellation is best effort: it skips
 wake-ups which an earlier activation left and a wake-up which is running, and a
 cancellation which fails is logged. Each of these wake-ups runs once and completes, as
 it does without the release. A cancellation replaces the write which the wake-up's last

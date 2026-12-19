@@ -323,6 +323,9 @@ internal sealed partial class MessagingPump : IDurableJobFeatureHandler, ILifecy
     {
         if (_shutdown.IsCancellationRequested || !IsReleaseRequested()) return;
         if (GetNextWakeupDelay(Shared.JobTimeProvider.GetUtcNow()) is not null) return;
+        // Wake-up sources can see staged removals. Keep crash coverage until the journal acknowledges them and
+        // signals another pass.
+        if (StateManager is not JournaledStateManager { IsStateDurable: true }) return;
 
         _releaseRequested = false;
         List<DurableJob>? jobs = null;
