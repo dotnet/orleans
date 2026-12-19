@@ -309,6 +309,7 @@ internal sealed class GrainDurableTaskContext : DurableTaskContext
         {
             _segment = null;
             segment.SetResult();
+            if (!IsRunnable) _runtime.OnRunnableEnded();
         }
 
         if (IsDiscarded)

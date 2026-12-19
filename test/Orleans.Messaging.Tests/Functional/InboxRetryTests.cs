@@ -39,7 +39,7 @@ public sealed class InboxRetryTests() : MessagingBehaviorTestBase(new RetryFixtu
 
         // Moving the grain clock past the retry timeout neither retries nor dead-letters the message.
         Fixture.Clock.Advance(RetryTimeout * 2);
-        Assert.Equal(DurableJobRunStatus.RescheduleRequested, (await Fixture.RunPumpAsync(receiver)).Status);
+        await Fixture.AssertWakeupRemainsAsync(receiver, state.NextAttemptAt!.Value);
         var pending = await receiver.GetSnapshotAsync();
         Assert.Equal(1, pending.InboxCount);
         Assert.Empty(pending.Effects);
@@ -67,9 +67,8 @@ public sealed class InboxRetryTests() : MessagingBehaviorTestBase(new RetryFixtu
         Assert.Equal(1, state.AttemptCount);
         Assert.Equal(now + RetryDelay, state.NextAttemptAt);
 
-        // Wake-ups before the retry is due must not run the handler.
-        var early = await Fixture.RunPumpAsync(receiver);
-        Assert.Equal(DurableJobRunStatus.RescheduleRequested, early.Status);
+        // Wake-ups before the retry is due must not run the handler, and leave a wake-up due at the retry.
+        await Fixture.AssertWakeupRemainsAsync(receiver, now + RetryDelay);
         _ = await Fixture.RunPumpAsync(receiver);
         var pending = await receiver.GetSnapshotAsync();
         Assert.Equal(1, pending.InboxCount);

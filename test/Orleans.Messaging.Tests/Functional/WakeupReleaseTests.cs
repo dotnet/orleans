@@ -1,0 +1,418 @@
+using System.Collections.Concurrent;
+using Microsoft.Extensions.DependencyInjection;
+using Orleans.Concurrency;
+using Orleans.Durable.Jobs;
+using Orleans.Durable.Journaling;
+using Orleans.Durable.Messaging.Tests.Support;
+using Orleans.Runtime;
+using Xunit;
+
+namespace Orleans.Durable.Messaging.Tests.Functional;
+
+/// <summary>
+/// The pump keeps the wake-ups it owns, so a superseded owned wake-up still covers later work, and a grain which opts in
+/// cancels its wake-ups once no work remains, so they don't run, and reactivate it, after its work ends.
+/// </summary>
+/// <remarks>Durable Jobs runs each wake-up in real time once it is due, so these tests use short work delays.</remarks>
+[TestSuite("BVT")]
+[TestProvider("None")]
+[TestArea("Messaging")]
+public sealed class WakeupReleaseTests() : MessagingBehaviorTestBase(receiverOnly: false)
+{
+    private static readonly TimeSpan WorkDelay = TimeSpan.FromSeconds(3);
+
+    // A wake-up which isn't due can't run, so a short real-time wait suffices to observe that an action did nothing.
+    private static readonly TimeSpan Settle = TimeSpan.FromMilliseconds(500);
+
+    private static CancellationToken Token => TestContext.Current.CancellationToken;
+
+    [Fact]
+    public async Task SupersededWakeup_StillCoversALaterWakeup()
+    {
+        var grain = NewGrain<IExplicitReleaseWorkGrain>();
+        var pump = await ActivateAsync(grain);
+
+        await grain.AddWorkAsync(TimeSpan.FromMinutes(20));
+        await grain.AddWorkAsync(TimeSpan.FromMinutes(10));
+        Assert.Equal(2, ScheduledCount(grain));
+        Assert.Equal(2, await KnownWakeupsAsync(grain, pump));
+
+        // Both known wake-ups are due within the hour, so this write schedules nothing.
+        await grain.AddWorkAsync(TimeSpan.FromHours(1));
+        Assert.Equal(2, ScheduledCount(grain));
+
+        // The 10-minute wake-up runs, and the remaining work next needs a wake-up within the hour. The superseded 20-minute
+        // wake-up covers that, so the run completes rather than rescheduling.
+        var run = await Fixture.RunPumpAsync(grain);
+        Assert.Equal(DurableJobRunStatus.Completed, run.Status);
+        Assert.Equal(2, ScheduledCount(grain));
+        var remaining = Assert.Single(await KnownWakeupIdsAsync(grain, pump));
+        Assert.Equal(Fixture.JobManagerProbe.GetScheduledJobs(MessagingPump.JobName, grain.GetGrainId())[0].Id, remaining);
+
+        await grain.CompleteWorkAsync();
+    }
+
+    [Fact]
+    public async Task WithoutRelease_WakeupRunsAfterWorkEnds_AndReactivatesTheGrain()
+    {
+        var grain = NewGrain<IExplicitReleaseWorkGrain>();
+        var pump = await ActivateAsync(grain);
+        await grain.AddWorkAsync(WorkDelay);
+        await grain.CompleteWorkAsync();
+        await Task.Delay(Settle, Token);
+        Assert.Equal(1, await KnownWakeupsAsync(grain, pump));
+        Assert.Empty(Cancellations(grain));
+
+        await DeactivateAsync(grain);
+
+        // The wake-up runs although no work remains, which reactivates the grain.
+        await WaitForActivationsAsync(grain, 2);
+    }
+
+    [Fact]
+    public async Task Attribute_ReleasesTheWakeupOnceWorkEnds_SoItDoesNotReactivateTheGrain()
+    {
+        var grain = NewGrain<IAttributedReleaseWorkGrain>();
+        var pump = await ActivateAsync(grain);
+        await grain.AddWorkAsync(WorkDelay);
+        await Task.Delay(Settle, Token);
+        Assert.Empty(Cancellations(grain));
+        Assert.Equal(1, await KnownWakeupsAsync(grain, pump));
+
+        await grain.CompleteWorkAsync();
+
+        var cancellation = Assert.Single(await WaitForCancellationsAsync(grain, 1));
+        Assert.True(cancellation.Canceled);
+        Assert.Equal(ScheduledJobId(grain, 0), cancellation.JobId);
+        Assert.Equal(0, await KnownWakeupsAsync(grain, pump));
+
+        await DeactivateAsync(grain);
+        await Task.Delay(WorkDelay * 2, Token);
+        Assert.Equal(1, ReleaseWorkGrainBase.GetActivationCount(grain.GetGrainId()));
+    }
+
+    [Fact]
+    public async Task ReleaseRequest_WaitsForWorkToEnd_AndAppliesOnce()
+    {
+        var grain = NewGrain<IExplicitReleaseWorkGrain>();
+        var pump = await ActivateAsync(grain);
+        await grain.AddWorkAsync(WorkDelay);
+
+        // Work remains, so the request is deferred.
+        await grain.RequestReleaseAsync();
+        await Task.Delay(Settle, Token);
+        Assert.Empty(Cancellations(grain));
+        Assert.Equal(1, await KnownWakeupsAsync(grain, pump));
+
+        await grain.CompleteWorkAsync();
+        var cancellation = Assert.Single(await WaitForCancellationsAsync(grain, 1));
+        Assert.True(cancellation.Canceled);
+        Assert.Equal(0, await KnownWakeupsAsync(grain, pump));
+
+        // The request applied once, so the next unit of work keeps its wake-up after it ends.
+        await grain.AddWorkAsync(WorkDelay);
+        await grain.CompleteWorkAsync();
+        await Task.Delay(Settle, Token);
+        Assert.Single(Cancellations(grain));
+        Assert.Equal(1, await KnownWakeupsAsync(grain, pump));
+    }
+
+    [Fact]
+    public async Task ReleaseRequest_OnAnIdleGrain_ReleasesAtOnce()
+    {
+        var grain = NewGrain<IExplicitReleaseWorkGrain>();
+        var pump = await ActivateAsync(grain);
+        await grain.AddWorkAsync(WorkDelay);
+        await grain.CompleteWorkAsync();
+        await Task.Delay(Settle, Token);
+        Assert.Equal(1, await KnownWakeupsAsync(grain, pump));
+
+        // No later work would reach the pump's idle point, so the request signals it.
+        await grain.RequestReleaseAsync();
+
+        Assert.True(Assert.Single(await WaitForCancellationsAsync(grain, 1)).Canceled);
+        Assert.Equal(0, await KnownWakeupsAsync(grain, pump));
+    }
+
+    [Fact]
+    public async Task Attribute_ReleasesEachTimeWorkEnds()
+    {
+        var grain = NewGrain<IAttributedReleaseWorkGrain>();
+        await ActivateAsync(grain);
+
+        await grain.AddWorkAsync(WorkDelay);
+        await grain.CompleteWorkAsync();
+        await WaitForCancellationsAsync(grain, 1);
+        await grain.AddWorkAsync(WorkDelay);
+        await grain.CompleteWorkAsync();
+        var cancellations = await WaitForCancellationsAsync(grain, 2);
+
+        Assert.All(cancellations, static cancellation => Assert.True(cancellation.Canceled));
+        Assert.Equal([ScheduledJobId(grain, 0), ScheduledJobId(grain, 1)], cancellations.Select(static c => c.JobId));
+    }
+
+    [Fact]
+    public async Task WorkWhichArrivesDuringARelease_KeepsItsOwnWakeup()
+    {
+        var grain = NewGrain<IAttributedReleaseWorkGrain>();
+        var pump = await ActivateAsync(grain);
+        using var cancel = Fixture.JobManagerProbe.BlockNextCancel(MessagingPump.JobName);
+        await grain.AddWorkAsync(WorkDelay);
+        await grain.CompleteWorkAsync();
+        await cancel.WaitUntilEnteredAsync();
+
+        // The released wake-up no longer counts, so new work schedules its own rather than relying on one being canceled.
+        await grain.AddWorkAsync(WorkDelay);
+        Assert.Equal(2, ScheduledCount(grain));
+        Assert.Equal([ScheduledJobId(grain, 1)], await KnownWakeupIdsAsync(grain, pump));
+
+        cancel.Continue();
+        var cancellation = Assert.Single(await WaitForCancellationsAsync(grain, 1));
+        Assert.Equal(ScheduledJobId(grain, 0), cancellation.JobId);
+        Assert.Equal([ScheduledJobId(grain, 1)], await KnownWakeupIdsAsync(grain, pump));
+
+        // The new work's wake-up survives, so the work isn't stranded when the grain deactivates.
+        await DeactivateAsync(grain);
+        await WaitForActivationsAsync(grain, 2);
+        Assert.Equal(1, await grain.GetPendingAsync());
+        await grain.CompleteWorkAsync();
+    }
+
+    [Fact]
+    public async Task ReleasedWakeup_DoesNotRescheduleWhileFreshWakeupIsScheduling()
+    {
+        var grain = NewGrain<IAttributedReleaseWorkGrain>();
+        var pump = await ActivateAsync(grain);
+        using var cancel = Fixture.JobManagerProbe.BlockNextCancel(MessagingPump.JobName);
+        await grain.AddWorkAsync(WorkDelay);
+        await grain.CompleteWorkAsync();
+        await cancel.WaitUntilEnteredAsync();
+        var releasedJobId = ScheduledJobId(grain, 0);
+
+        using var scheduling = Fixture.JobManagerProbe.BlockNext(MessagingPump.JobName);
+        var addingWork = grain.AddWorkAsync(WorkDelay);
+        await scheduling.WaitUntilEnteredAsync();
+
+        var run = Fixture.RunPumpAsync(grain, releasedJobId);
+        Assert.True(await Fixture.OnGrainAsync(grain, () => InboxTestAccess.IsWakeupRunning(pump, releasedJobId)));
+        await Task.Delay(Settle, Token);
+        Assert.False(run.IsCompleted);
+
+        // The released job must wait for the fresh schedule, then complete instead of rescheduling itself.
+        scheduling.Continue();
+        await addingWork;
+        Assert.Equal(DurableJobRunStatus.Completed, (await run).Status);
+        cancel.Continue();
+
+        var cancellation = Assert.Single(await WaitForCancellationsAsync(grain, 1));
+        Assert.Equal((releasedJobId, true), cancellation);
+        var freshJobId = Assert.Single(await KnownWakeupIdsAsync(grain, pump));
+        Assert.NotEqual(releasedJobId, freshJobId);
+
+        await DeactivateAsync(grain);
+        await WaitForActivationsAsync(grain, 2);
+        Assert.Equal(1, await grain.GetPendingAsync());
+        await grain.CompleteWorkAsync();
+    }
+
+    [Fact]
+    public async Task FailedCancellation_LeavesTheWakeupToRunAndComplete()
+    {
+        var grain = NewGrain<IAttributedReleaseWorkGrain>();
+        var pump = await ActivateAsync(grain);
+        Fixture.JobManagerProbe.FailNextCancel(MessagingPump.JobName);
+        await grain.AddWorkAsync(WorkDelay);
+        await grain.CompleteWorkAsync();
+
+        Assert.False(Assert.Single(await WaitForCancellationsAsync(grain, 1)).Canceled);
+        Assert.Equal(0, await KnownWakeupsAsync(grain, pump));
+
+        // The wake-up runs, as it does without a release, finds no work, and completes.
+        await DeactivateAsync(grain);
+        await WaitForActivationsAsync(grain, 2);
+        Assert.Equal(0, await grain.GetPendingAsync());
+    }
+
+    [Fact]
+    public async Task Release_DoesNotCancelWakeupsWhileWorkRemains()
+    {
+        var grain = NewGrain<IAttributedReleaseWorkGrain>();
+        await ActivateAsync(grain);
+        await grain.AddWorkAsync(WorkDelay);
+
+        await DeactivateAsync(grain);
+        Assert.Empty(Cancellations(grain));
+
+        await WaitForActivationsAsync(grain, 2);
+        Assert.Equal(1, await grain.GetPendingAsync());
+        await grain.CompleteWorkAsync();
+        Assert.True(Assert.Single(await WaitForCancellationsAsync(grain, 1)).Canceled);
+    }
+
+    private T NewGrain<T>() where T : IReleaseWorkGrain => Fixture.Client.GetGrain<T>(Guid.NewGuid());
+
+    private async Task<MessagingPump> ActivateAsync(IReleaseWorkGrain grain)
+    {
+        await grain.GetPendingAsync();
+        return Fixture.GetPump(grain);
+    }
+
+    private Task<int> KnownWakeupsAsync(IAddressable grain, MessagingPump pump) =>
+        Fixture.OnGrainAsync(grain, () => pump.KnownWakeupCount);
+
+    private Task<string[]> KnownWakeupIdsAsync(IAddressable grain, MessagingPump pump) =>
+        Fixture.OnGrainAsync(grain, () => InboxTestAccess.KnownWakeupIds(pump));
+
+    private int ScheduledCount(IAddressable grain) =>
+        Fixture.JobManagerProbe.GetScheduledJobs(MessagingPump.JobName, grain.GetGrainId()).Count;
+
+    private string ScheduledJobId(IAddressable grain, int index) =>
+        Fixture.JobManagerProbe.GetScheduledJobs(MessagingPump.JobName, grain.GetGrainId())[index].Id;
+
+    private IReadOnlyList<(string JobId, bool Canceled)> Cancellations(IAddressable grain) =>
+        Fixture.JobManagerProbe.GetCancellations(MessagingPump.JobName, grain.GetGrainId());
+
+    private async Task<IReadOnlyList<(string JobId, bool Canceled)>> WaitForCancellationsAsync(IAddressable grain, int expected)
+    {
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+        while (true)
+        {
+            var cancellations = Cancellations(grain);
+            if (cancellations.Count >= expected) return cancellations;
+            if (DateTime.UtcNow > deadline)
+            {
+                throw new TimeoutException($"Expected {expected} wake-up cancellations for '{grain.GetGrainId()}', observed {cancellations.Count}.");
+            }
+
+            await Task.Delay(10, Token);
+        }
+    }
+
+    private async Task DeactivateAsync(IReleaseWorkGrain grain)
+    {
+        var context = Fixture.GetGrainContext(grain);
+        await grain.DeactivateAsync();
+        await context.Deactivated.WaitAsync(TimeSpan.FromSeconds(30), Token);
+    }
+
+    private static Task WaitForActivationsAsync(IAddressable grain, int expected) =>
+        ReleaseWorkGrainBase.WaitForActivationsAsync(grain.GetGrainId(), expected).WaitAsync(TimeSpan.FromSeconds(30), Token);
+}
+
+public interface IReleaseWorkGrain : IGrainWithGuidKey
+{
+    Task AddWorkAsync(TimeSpan wakeupDelay);
+    Task CompleteWorkAsync();
+    Task RequestReleaseAsync();
+    Task<int> GetPendingAsync();
+    Task DeactivateAsync();
+}
+
+public interface IExplicitReleaseWorkGrain : IReleaseWorkGrain;
+
+public interface IAttributedReleaseWorkGrain : IReleaseWorkGrain;
+
+/// <summary>Holds pending work in journaled state and reports it through a registered wake-up.</summary>
+public abstract class ReleaseWorkGrainBase : Grain, IReleaseWorkGrain
+{
+    private static readonly ConcurrentDictionary<GrainId, ActivationLog> Activations = new();
+    private readonly IJournaledStateManager _manager;
+    private readonly IDurableValue<int> _pending;
+    private readonly IDurableValue<long> _wakeupDelayTicks;
+
+    protected ReleaseWorkGrainBase(
+        IJournaledStateManager manager,
+        IInbox inbox,
+        IDurableValue<int> pending,
+        IDurableValue<long> wakeupDelayTicks)
+    {
+        _manager = manager;
+        _pending = pending;
+        _wakeupDelayTicks = wakeupDelayTicks;
+        inbox.RegisterWakeup(() => _pending.Value > 0 ? TimeSpan.FromTicks(_wakeupDelayTicks.Value) : null);
+    }
+
+    internal static int GetActivationCount(GrainId grainId) =>
+        Activations.TryGetValue(grainId, out var log) ? Volatile.Read(ref log.Count) : 0;
+
+    /// <summary>Completes once the grain has activated at least <paramref name="expected"/> times.</summary>
+    internal static async Task WaitForActivationsAsync(GrainId grainId, int expected)
+    {
+        var log = Activations.GetOrAdd(grainId, static _ => new());
+        while (true)
+        {
+            Task activated;
+            lock (log)
+            {
+                if (log.Count >= expected) return;
+                activated = log.Activated.Task;
+            }
+
+            await activated;
+        }
+    }
+
+    public override Task OnActivateAsync(CancellationToken cancellationToken)
+    {
+        var log = Activations.GetOrAdd(this.GetGrainId(), static _ => new());
+        TaskCompletionSource activated;
+        lock (log)
+        {
+            log.Count++;
+            activated = log.Activated;
+            log.Activated = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        activated.SetResult();
+        return Task.CompletedTask;
+    }
+
+    public async Task AddWorkAsync(TimeSpan wakeupDelay)
+    {
+        _pending.Value++;
+        _wakeupDelayTicks.Value = wakeupDelay.Ticks;
+        await _manager.WriteStateAsync(CancellationToken.None);
+    }
+
+    public async Task CompleteWorkAsync()
+    {
+        _pending.Value = 0;
+        await _manager.WriteStateAsync(CancellationToken.None);
+    }
+
+    public Task RequestReleaseAsync()
+    {
+        this.ReleaseWakeupsOnIdle();
+        return Task.CompletedTask;
+    }
+
+    public Task<int> GetPendingAsync() => Task.FromResult(_pending.Value);
+
+    public Task DeactivateAsync()
+    {
+        DeactivateOnIdle();
+        return Task.CompletedTask;
+    }
+
+    private sealed class ActivationLog
+    {
+        public int Count;
+        public TaskCompletionSource Activated = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+}
+
+public sealed class ExplicitReleaseWorkGrain(
+    IJournaledStateManager manager,
+    IInbox inbox,
+    [FromKeyedServices("release-pending")] IDurableValue<int> pending,
+    [FromKeyedServices("release-wakeup-delay")] IDurableValue<long> wakeupDelayTicks)
+    : ReleaseWorkGrainBase(manager, inbox, pending, wakeupDelayTicks), IExplicitReleaseWorkGrain;
+
+[ReleaseWakeupsOnIdle]
+[Reentrant]
+public sealed class AttributedReleaseWorkGrain(
+    IJournaledStateManager manager,
+    IInbox inbox,
+    [FromKeyedServices("release-pending")] IDurableValue<int> pending,
+    [FromKeyedServices("release-wakeup-delay")] IDurableValue<long> wakeupDelayTicks)
+    : ReleaseWorkGrainBase(manager, inbox, pending, wakeupDelayTicks), IAttributedReleaseWorkGrain;

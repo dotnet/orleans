@@ -166,6 +166,12 @@ internal interface IDurableTaskGrainRuntime
     GrainId GrainId { get; }
 
     /// <summary>
+    /// Called when an execution stops being runnable, because it parked or its attempt ended, so the work which the
+    /// runtime reports to messaging may have ended.
+    /// </summary>
+    void OnRunnableEnded() { }
+
+    /// <summary>
     /// Starts or reattaches to the child <paramref name="taskId"/>, and waits for the journal write which commits it, and,
     /// when <paramref name="waitForAcceptance"/> is set, for the acceptance of the child's host.
     /// </summary>

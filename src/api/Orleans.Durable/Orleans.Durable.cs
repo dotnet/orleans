@@ -1633,6 +1633,11 @@ namespace Orleans.Durable.Messaging
         public T Decode(Envelope envelope) { throw null; }
     }
 
+    public static partial class MessagingGrainExtensions
+    {
+        public static void ReleaseWakeupsOnIdle(this IGrainBase grain) { }
+    }
+
     [GenerateSerializer]
     [Alias("Orleans.Durable.Messaging.OutboxDeadLetter")]
     public sealed partial class OutboxDeadLetter
@@ -1712,6 +1717,11 @@ namespace Orleans.Durable.Messaging
 
             public string Reason { get { throw null; } }
         }
+    }
+
+    [System.AttributeUsage(System.AttributeTargets.Class, Inherited = true, AllowMultiple = false)]
+    public sealed partial class ReleaseWakeupsOnIdleAttribute : System.Attribute
+    {
     }
 }
 

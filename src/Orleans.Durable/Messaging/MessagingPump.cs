@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
@@ -14,11 +16,19 @@ namespace Orleans.Durable.Messaging;
 /// </summary>
 /// <remarks>
 /// A single loop runs on the activation scheduler and services both queues whenever it is signaled.
-/// One durable job keeps waking the grain while either queue holds work which the activation can perform, or a callback
+/// Durable jobs keep waking the grain while either queue holds work which the activation can perform, or a callback
 /// registered with <see cref="IInbox.RegisterWakeup"/> reports work; inbox messages wait for a handler without a wake-up.
-/// Work staged with an earlier due time than the current wake-up schedules an earlier one, and the job which a newer,
-/// earlier wake-up supersedes completes when it runs.
-/// Wake-ups may be early, late, or duplicated: every pass derives the work to perform from current state.
+/// Work staged with an earlier due time than every known wake-up schedules an earlier one. The activation keeps each
+/// wake-up which it owns in memory until its run completes or a release cancels it; a run which reschedules keeps its
+/// entry with the new due time. A superseded job which is due later therefore still counts as a wake-up: a run
+/// completes, rather than rescheduling, when another known job is due by its next wake-up. A job which the activation
+/// no longer owns, including one released before it ran, never reschedules itself; if work remains, the pump ensures a
+/// fresh known wake-up before that run completes.
+/// Wake-ups may be early, late, or duplicated: every pass derives the work to perform from current state. Jobs from
+/// earlier activations aren't known, so they run once and complete unless current work requires a fresh known wake-up.
+/// A grain which opts in with <see cref="ReleaseWakeupsOnIdleAttribute"/> or
+/// <see cref="MessagingGrainExtensions.ReleaseWakeupsOnIdle"/> cancels its known wake-ups, best effort, once no work
+/// remains, so they don't run, and reactivate the grain, after its work has ended.
 /// The wake-up is crash insurance for work which the live loop performs as soon as it is signaled, so work which is
 /// already due needs a wake-up within <see cref="RecheckDelay"/>, and a write schedules a job only when no tracked or
 /// scheduling job is due by then. A running job re-arms itself once per run, so a busy grain performs no job operation
@@ -45,14 +55,21 @@ internal sealed partial class MessagingPump : IDurableJobFeatureHandler, ILifecy
     private DateTimeOffset _schedulingDueTime;
     private bool _keepingAlive;
 
-    // The job which wakes the grain next, if any, and its due time. A job run which completes clears it.
-    private string? _wakeupJobId;
-    private DateTimeOffset _wakeupDueTime;
+    // The jobs which this activation owns and which haven't completed or been released, with their due times.
+    private readonly Dictionary<string, KnownWakeup> _wakeups = new(StringComparer.Ordinal);
 
-    // Advances whenever a job run completes. A schedule requested in an earlier epoch may belong to a job which has
-    // already run and completed, so it no longer guarantees a wake-up.
+    // Jobs whose runs are in progress. A release doesn't cancel them: each run completes or reschedules itself.
+    private readonly HashSet<string> _runningJobs = new(StringComparer.Ordinal);
+
+    // Advances when an idle decision invalidates earlier schedules, an owned job completes, or wake-ups are released.
+    // A schedule requested in an earlier epoch may no longer guarantee a wake-up.
     private int _wakeupEpoch;
     private int _schedulingEpoch;
+
+    // Release-on-idle: requested once by ReleaseWakeupsOnIdle, or always for a grain class with the attribute.
+    private bool _releaseRequested;
+    private bool? _releaseAlways;
+    private Task? _releasing;
 
     public MessagingPump(IGrainContext grainContext, IJournaledStateManager stateManager, IDurableJobHandlerRegistry jobHandlers, MessagingShared shared)
     {
@@ -67,6 +84,7 @@ internal sealed partial class MessagingPump : IDurableJobFeatureHandler, ILifecy
         StateManager = stateManager;
         Shared = shared;
         GrainTypeTag = shared.GetGrainTypeTag(grainContext.GrainId.Type);
+        grainContext.SetComponent(this);
         jobHandlers.Register(this);
         grainContext.ObservableLifecycle.Subscribe(nameof(MessagingPump), GrainLifecycleStage.Activate, this);
 
@@ -141,7 +159,7 @@ internal sealed partial class MessagingPump : IDurableJobFeatureHandler, ILifecy
         // covers it should the activation fail.
         var earliest = MessagingTime.AddClamped(Shared.JobTimeProvider.GetUtcNow(), RecheckDelay);
         if (dueTime < earliest) dueTime = earliest;
-        if (_wakeupJobId is not null && _wakeupDueTime <= dueTime) return;
+        if (HasWakeupBy(dueTime)) return;
         if (_scheduling is null || _schedulingEpoch != _wakeupEpoch || _schedulingDueTime > dueTime)
         {
             _schedulingEpoch = _wakeupEpoch;
@@ -159,10 +177,9 @@ internal sealed partial class MessagingPump : IDurableJobFeatureHandler, ILifecy
         try
         {
             var job = await scheduling.WaitAsync(cancellationToken).ConfigureAwait(true);
-            if (epoch == _wakeupEpoch && (_wakeupJobId is null || job.DueTime < _wakeupDueTime))
+            if (epoch == _wakeupEpoch && !_wakeups.ContainsKey(job.Id))
             {
-                _wakeupJobId = job.Id;
-                _wakeupDueTime = job.DueTime;
+                _wakeups[job.Id] = new(job, job.DueTime);
             }
         }
         finally
@@ -173,54 +190,210 @@ internal sealed partial class MessagingPump : IDurableJobFeatureHandler, ILifecy
 
     public async ValueTask<DurableJobRunResult> ExecuteJobAsync(IJobRunContext context, CancellationToken cancellationToken)
     {
-        // A running job keeps rescheduling itself until both queues and every registered wake-up report no work.
-        var jobId = context.Job.Id;
-        if (_wakeupJobId is null)
-        {
-            _wakeupJobId = jobId;
-            _wakeupDueTime = context.Job.DueTime;
-        }
-        EnsureStarted();
-        var pass = _nextPass ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
-        _signal.Signal();
+        // A running job keeps rescheduling itself until both queues and every registered wake-up report no work, or
+        // until another known job wakes the grain no later than it would.
+        var job = context.Job;
+        var jobId = job.Id;
+        _runningJobs.Add(jobId);
         try
         {
-            await pass.Task.WaitAsync(cancellationToken).ConfigureAwait(true);
-            // A failed pass can leave only staged removals; its job must survive the activation's failure.
-            _shutdown.Token.ThrowIfCancellationRequested();
+            EnsureStarted();
+            var pass = _nextPass ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
+            _signal.Signal();
+            try
+            {
+                await pass.Task.WaitAsync(cancellationToken).ConfigureAwait(true);
+                // A failed pass can leave only staged removals; its job must survive the activation's failure.
+                _shutdown.Token.ThrowIfCancellationRequested();
+            }
+            catch
+            {
+                // Durable Jobs retries the failed run (see GetRetryTime), which wakes a recovered activation.
+                CompleteWakeup(jobId);
+                throw;
+            }
+
+            var now = Shared.JobTimeProvider.GetUtcNow();
+            if (GetNextWakeupDelay(now) is not { } delay)
+            {
+                // Even an unowned run invalidates schedules which started before this idle decision. They may belong to
+                // staged work, which the journal preparation loop will schedule again before it captures that work.
+                if (!_wakeups.ContainsKey(jobId)) _wakeupEpoch++;
+                CompleteWakeup(jobId);
+                return DurableJobRunResult.Completed;
+            }
+
+            var next = MessagingTime.AddClamped(now, delay > TimeSpan.Zero ? delay : RecheckDelay);
+            if (!_wakeups.ContainsKey(jobId))
+            {
+                // This job was released before it ran, so it no longer owns the right to reschedule itself. A fresh
+                // known wake-up must cover the remaining work before this run completes.
+                if (!HasWakeupBy(next)) await EnsureWakeupAsync(next, cancellationToken).ConfigureAwait(true);
+                CompleteWakeup(jobId);
+                return DurableJobRunResult.Completed;
+            }
+
+            if (HasWakeupBy(next, except: jobId))
+            {
+                // Another known job wakes the grain first, and its run reschedules for any remaining work.
+                CompleteWakeup(jobId);
+                return DurableJobRunResult.Completed;
+            }
+
+            _wakeups[jobId] = new(job, next);
+            return DurableJobRunResult.RescheduleAt(next);
         }
-        catch
+        finally
         {
-            // Durable Jobs retries the failed run (see GetRetryTime), which wakes a recovered activation.
-            CompleteWakeup(jobId);
-            throw;
+            _runningJobs.Remove(jobId);
+        }
+    }
+
+    /// <summary>Gets the ID of the known wake-up which is due first, if any.</summary>
+    internal string? NextWakeupJobId
+    {
+        get
+        {
+            string? id = null;
+            var dueTime = DateTimeOffset.MaxValue;
+            foreach (var (key, wakeup) in _wakeups)
+            {
+                if (wakeup.DueTime < dueTime)
+                {
+                    id = key;
+                    dueTime = wakeup.DueTime;
+                }
+            }
+
+            return id;
+        }
+    }
+
+    /// <summary>Gets the number of wake-ups which this activation knows about.</summary>
+    internal int KnownWakeupCount => _wakeups.Count;
+
+    /// <summary>Gets the IDs of the wake-ups which this activation knows about.</summary>
+    internal string[] KnownWakeupIds => [.. _wakeups.Keys];
+
+    /// <summary>Gets the due time of the known wake-up which is due first, if any.</summary>
+    internal DateTimeOffset? NextWakeupDueTime => _wakeups.Count == 0 ? null : _wakeups.Values.Min(static wakeup => wakeup.DueTime);
+
+    private bool HasWakeupBy(DateTimeOffset dueTime, string? except = null)
+    {
+        foreach (var (id, wakeup) in _wakeups)
+        {
+            if (wakeup.DueTime <= dueTime && !string.Equals(id, except, StringComparison.Ordinal)) return true;
         }
 
-        var now = Shared.JobTimeProvider.GetUtcNow();
-        if (GetNextWakeupDelay(now) is not { } delay)
-        {
-            CompleteWakeup(jobId);
-            return DurableJobRunResult.Completed;
-        }
-
-        var next = MessagingTime.AddClamped(now, delay > TimeSpan.Zero ? delay : RecheckDelay);
-        if (_wakeupJobId is not null && _wakeupJobId != jobId && _wakeupDueTime <= next)
-        {
-            // Another job wakes the grain first, and its run reschedules for any remaining work.
-            CompleteWakeup(jobId);
-            return DurableJobRunResult.Completed;
-        }
-
-        _wakeupJobId = jobId;
-        _wakeupDueTime = next;
-        return DurableJobRunResult.RescheduleAt(next);
+        return false;
     }
 
     private void CompleteWakeup(string jobId)
     {
-        if (_wakeupJobId == jobId) _wakeupJobId = null;
-        _wakeupEpoch++;
+        if (_wakeups.Remove(jobId)) _wakeupEpoch++;
     }
+
+    /// <summary>
+    /// Requests that this activation cancel its known wake-ups the next time no work remains. See
+    /// <see cref="MessagingGrainExtensions.ReleaseWakeupsOnIdle"/>.
+    /// </summary>
+    internal void RequestReleaseOnIdle()
+    {
+        if (_shutdown.IsCancellationRequested) return;
+        _releaseRequested = true;
+
+        // The grain may already be idle, in which case no other signal would reach the idle point.
+        EnsureStarted();
+        _signal.Signal();
+    }
+
+    private bool IsReleaseRequested()
+    {
+        if (_releaseRequested) return true;
+        if (_releaseAlways is { } always) return always;
+        if (GrainContext.GrainInstance is not { } grain) return false;
+        _releaseAlways = grain.GetType().IsDefined(typeof(ReleaseWakeupsOnIdleAttribute), inherit: true);
+        return _releaseAlways.Value;
+    }
+
+    /// <summary>Cancels the known wake-ups, best effort, when release is requested and no work remains.</summary>
+    private void TryReleaseWakeups()
+    {
+        if (_shutdown.IsCancellationRequested || !IsReleaseRequested()) return;
+        if (GetNextWakeupDelay(Shared.JobTimeProvider.GetUtcNow()) is not null) return;
+
+        _releaseRequested = false;
+        List<DurableJob>? jobs = null;
+        List<string>? released = null;
+        foreach (var (id, wakeup) in _wakeups)
+        {
+            // A running job stays known until its run ends; the run completes once it observes that no work remains.
+            if (_runningJobs.Contains(id)) continue;
+            (jobs ??= []).Add(wakeup.Job);
+            (released ??= []).Add(id);
+        }
+
+        if (released is not null)
+        {
+            foreach (var id in released) _wakeups.Remove(id);
+        }
+
+        // A schedule in flight belongs to work which has since ended, so it no longer counts as a wake-up: new work
+        // schedules its own. Its job is released once it is known. Only the latest schedule is tracked: an earlier
+        // schedule which it replaced while both were in flight isn't canceled, and its job runs once and completes.
+        // That needs a narrow race and costs only that run, so tracking every in-flight schedule isn't worthwhile.
+        _wakeupEpoch++;
+        var scheduling = _scheduling;
+        if (jobs is null && scheduling is null) return;
+
+        var previous = _releasing;
+        _releasing = CancelWakeupsAsync(previous, jobs, scheduling);
+    }
+
+    private async Task CancelWakeupsAsync(Task? previous, List<DurableJob>? jobs, Task<DurableJob>? scheduling)
+    {
+        if (previous is not null)
+        {
+            await previous.ConfigureAwait(ConfigureAwaitOptions.ContinueOnCapturedContext | ConfigureAwaitOptions.SuppressThrowing);
+        }
+
+        if (scheduling is not null)
+        {
+            try
+            {
+                var scheduled = await scheduling.ConfigureAwait(true);
+                (jobs ??= []).Add(scheduled);
+            }
+            catch
+            {
+                // The schedule failed, so it has no job to cancel.
+            }
+        }
+
+        if (jobs is null) return;
+        var cancellations = new Task[jobs.Count];
+        for (var index = 0; index < jobs.Count; index++)
+        {
+            cancellations[index] = CancelWakeupAsync(jobs[index]);
+        }
+
+        await Task.WhenAll(cancellations).ConfigureAwait(true);
+    }
+
+    private async Task CancelWakeupAsync(DurableJob job)
+    {
+        try
+        {
+            // A wake-up which isn't canceled runs, finds no work, and completes, so a failed cancellation is harmless.
+            await Shared.JobManager.CancelAsync(job, CancellationToken.None).ConfigureAwait(true);
+        }
+        catch (Exception exception)
+        {
+            LogReleaseFailed(Shared.PumpLogger, exception, job.Id, GrainContext.GrainId);
+        }
+    }
+
+    private readonly record struct KnownWakeup(DurableJob Job, DateTimeOffset DueTime);
 
     // The delay until the inbox, the outbox, or a registered wake-up next holds work, or null when none does.
     private TimeSpan? GetNextWakeupDelay(DateTimeOffset now) =>
@@ -275,6 +448,7 @@ internal sealed partial class MessagingPump : IDurableJobFeatureHandler, ILifecy
             if (!progress)
             {
                 SetKeepAlive(_outbox?.IsDelivering == true);
+                TryReleaseWakeups();
                 await _signal.WaitAsync().ConfigureAwait(true);
             }
         }
@@ -337,6 +511,13 @@ internal sealed partial class MessagingPump : IDurableJobFeatureHandler, ILifecy
             await ((Task)scheduling).ConfigureAwait(ConfigureAwaitOptions.ContinueOnCapturedContext | ConfigureAwaitOptions.SuppressThrowing);
         }
 
+        // A release cancels wake-ups so that they don't reactivate the grain after it deactivates, so let it finish.
+        if (_releasing is { } releasing)
+        {
+            await releasing.WaitAsync(cancellationToken)
+                .ConfigureAwait(ConfigureAwaitOptions.ContinueOnCapturedContext | ConfigureAwaitOptions.SuppressThrowing);
+        }
+
         if (_outbox is { } outbox) await outbox.StopAsync().ConfigureAwait(true);
 
         // The loop and the outbox's deliveries have ended, so no attempt is in progress unless messaging failed.
@@ -392,4 +573,7 @@ internal sealed partial class MessagingPump : IDurableJobFeatureHandler, ILifecy
 
     [LoggerMessage(Level = LogLevel.Error, Message = "A messaging cancellation callback failed during shutdown.")]
     private static partial void LogCancellationFailed(ILogger logger, Exception exception);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Canceling messaging wake-up job {JobId} for grain {GrainId} failed. The job runs and completes instead.")]
+    private static partial void LogReleaseFailed(ILogger logger, Exception exception, string jobId, GrainId grainId);
 }
