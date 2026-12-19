@@ -688,16 +688,27 @@ namespace Orleans.Transactions.State
             async Task ReadyAsync()
             {
                 var recoveredAfterFailure = false;
-                try
+                while (!this.readyTask.IsCompletedSuccessfully)
                 {
-                    await readyTask;
-                }
-                catch (Exception exception)
-                {
-                    recoveredAfterFailure = true;
-                    TransactionDiagnosticEvents.EmitReadyWaitFailed(resource, transactionId, exception, diagnosticIdentity);
-                    LogWarningExceptionInTransactionQueue(exception);
-                    await AbortAndRestore(TransactionalStatus.UnknownException, exception, storageOutcomeInDoubt: false);
+                    var current = this.readyTask;
+                    try
+                    {
+                        await current;
+                    }
+                    catch (Exception exception)
+                    {
+                        recoveredAfterFailure = true;
+                        TransactionDiagnosticEvents.EmitReadyWaitFailed(resource, transactionId, exception, diagnosticIdentity);
+                        LogWarningExceptionInTransactionQueue(exception);
+                        if (ReferenceEquals(this.readyTask, current))
+                        {
+                            await AbortAndRestore(TransactionalStatus.UnknownException, exception, storageOutcomeInDoubt: false);
+                        }
+                        else
+                        {
+                            await this.readyTask;
+                        }
+                    }
                 }
 
                 TransactionDiagnosticEvents.EmitReadyWaitCompleted(
@@ -998,11 +1009,24 @@ namespace Orleans.Transactions.State
 
         private async Task AbortAndRestore(TransactionalStatus status, Exception? exception, bool storageOutcomeInDoubt)
         {
-            var task = this.readyTask = AbortAndRestoreCore(status, exception, storageOutcomeInDoubt: storageOutcomeInDoubt);
+            var previousReadyTask = this.readyTask;
+            var task = this.readyTask = AbortAndRestoreCore(previousReadyTask, status, exception, storageOutcomeInDoubt: storageOutcomeInDoubt);
             await task;
 
-            async Task AbortAndRestoreCore(TransactionalStatus status, Exception? exception, bool storageOutcomeInDoubt)
+            async Task AbortAndRestoreCore(Task previousTask, TransactionalStatus status, Exception? exception, bool storageOutcomeInDoubt)
             {
+                if (!previousTask.IsCompleted)
+                {
+                    try
+                    {
+                        await previousTask;
+                    }
+                    catch
+                    {
+                        // Ignore previous failure.
+                    }
+                }
+
                 var transactionIds = AreRecoveryCorrelationEventsEnabled()
                     ? CaptureTransactionIds()
                     : ImmutableArray<Guid>.Empty;
