@@ -720,9 +720,12 @@ public class TransactionRecoveryLatencyTests
         var observer = new RecordingObserver(transactionId);
         using var subscription = TransactionDiagnosticEvents.AllEvents.Subscribe(observer);
 
-        await queue.NotifyOfPing(transactionId, timeStamp, remote)
-            .WaitAsync(TestContext.Current.CancellationToken);
-        await queue.NotifyOfPing(transactionId, timeStamp, remote)
+        var scheduler = new ConcurrentExclusiveSchedulerPair().ExclusiveScheduler;
+        await Task.Factory.StartNew(async () =>
+        {
+            await queue.NotifyOfPing(transactionId, timeStamp, remote);
+            await queue.NotifyOfPing(transactionId, timeStamp, remote);
+        }, CancellationToken.None, TaskCreationOptions.None, scheduler).Unwrap()
             .WaitAsync(TestContext.Current.CancellationToken);
 
         Assert.Equal(2, observer.Events.OfType<TransactionDiagnosticEvents.CancelSendStarted>().Count());
