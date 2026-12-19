@@ -56,6 +56,12 @@ internal static class InboxTestAccess
 
     public static bool IsWakeupRunning(MessagingPump pump, string jobId) => GetRunningJobs(pump).Contains(jobId);
 
+    /// <summary>Gets the wake-up schedule which the pump started and which it may reuse.</summary>
+    public static Task? Scheduling(MessagingPump pump) => GetScheduling(pump);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_scheduling")]
+    private static extern ref Task<Orleans.Durable.Jobs.DurableJob>? GetScheduling(MessagingPump pump);
+
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_messages")]
     private static extern ref Dictionary<MessageId, InboxEntry> GetMessages(Inbox inbox);
 

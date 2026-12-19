@@ -239,6 +239,77 @@ public sealed class WakeupReleaseTests() : MessagingBehaviorTestBase(new WakeupR
     }
 
     [Fact]
+    public async Task FailedScheduleWhoseCallerCanceled_IsNotReusedByALaterWakeup()
+    {
+        var grain = NewGrain<IExplicitReleaseWorkGrain>();
+        var pump = await ActivateAsync(grain);
+        var dueTime = JobClock.GetUtcNow() + TimeSpan.FromMinutes(10);
+        var scheduling = await StartScheduleWhichCallerCancelsAsync(grain, pump, dueTime, fail: true);
+        await Assert.ThrowsAsync<IOException>(() => scheduling);
+
+        // The failed schedule must not answer a later request: that request schedules a wake-up of its own.
+        var ensuring = await Fixture.OnGrainAsync(grain, () => pump.EnsureWakeupAsync(dueTime, Token).AsTask());
+        await ensuring;
+        Assert.Single(await KnownWakeupIdsAsync(grain, pump));
+    }
+
+    [Fact]
+    public async Task ReleasedSchedule_IsCanceledOnlyOnce()
+    {
+        var grain = NewGrain<IExplicitReleaseWorkGrain>();
+        var pump = await ActivateAsync(grain);
+
+        // A first write makes the journal durable, so a release can proceed.
+        await grain.AddWorkAsync(WorkDelay);
+        var firstJobId = Assert.Single(await KnownWakeupIdsAsync(grain, pump));
+        await grain.CompleteWorkAsync();
+        await grain.RequestReleaseAsync();
+        Assert.Equal((firstJobId, true), Assert.Single(await WaitForCancellationsAsync(grain, 1)));
+
+        var scheduling = await StartScheduleWhichCallerCancelsAsync(grain, pump, JobClock.GetUtcNow() + TimeSpan.FromMinutes(10), fail: false);
+        var staleJobId = (await (Task<DurableJob>)scheduling).Id;
+
+        await grain.RequestReleaseAsync();
+        Assert.Equal((staleJobId, true), (await WaitForCancellationsAsync(grain, 2))[1]);
+
+        // Releases are chained, so the cancellation of later work's wake-up follows any repeated cancellation.
+        await grain.RequestReleaseAsync();
+        await grain.AddWorkAsync(WorkDelay);
+        var laterJobId = Assert.Single(await KnownWakeupIdsAsync(grain, pump));
+        await grain.CompleteWorkAsync();
+        await grain.RequestReleaseAsync();
+
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+        while (!Cancellations(grain).Any(cancellation => cancellation.JobId == laterJobId))
+        {
+            Assert.True(DateTime.UtcNow < deadline, "The later wake-up wasn't canceled.");
+            await Task.Delay(10, Token);
+        }
+
+        Assert.Equal([(firstJobId, true), (staleJobId, true), (laterJobId, true)], Cancellations(grain));
+    }
+
+    /// <summary>
+    /// Starts a wake-up schedule whose caller cancels its wait before the schedule completes, and returns the schedule
+    /// once it completes.
+    /// </summary>
+    private async Task<Task> StartScheduleWhichCallerCancelsAsync(IReleaseWorkGrain grain, MessagingPump pump, DateTimeOffset dueTime, bool fail)
+    {
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        if (fail) Fixture.JobManagerProbe.FailAfterNext(MessagingPump.JobName);
+        using var barrier = Fixture.JobManagerProbe.BlockNext(MessagingPump.JobName);
+        var ensuring = await Fixture.OnGrainAsync(grain, () => pump.EnsureWakeupAsync(dueTime, caller.Token).AsTask());
+        await barrier.WaitUntilEnteredAsync();
+        var scheduling = Assert.IsAssignableFrom<Task>(await Fixture.OnGrainAsync(grain, () => InboxTestAccess.Scheduling(pump)));
+
+        caller.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => ensuring);
+        barrier.Continue();
+        await scheduling.WaitAsync(TimeSpan.FromSeconds(30), Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        return scheduling;
+    }
+
+    [Fact]
     public async Task FailedCancellation_LeavesTheWakeupToRunAndComplete()
     {
         var grain = NewGrain<IAttributedReleaseWorkGrain>();

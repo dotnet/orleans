@@ -12,6 +12,9 @@ internal partial class JournaledStateManager
     private long _capturedWriteVersion;
     private long _committedWriteVersion;
 
+    // Whether a deletion is queued or in flight.
+    private bool _isDeleting;
+
     /// <summary>
     /// Gets this manager's observer hub, or <see langword="null"/> when no state has been watched.
     /// </summary>
@@ -42,7 +45,9 @@ internal partial class JournaledStateManager
         {
             lock (_lock)
             {
+                // Storage keeps the deleted state until its deletion completes, and keeps it if the deletion fails.
                 if (_state is not ManagerState.Ready
+                    || _isDeleting
                     || _capturedWriteVersion != _committedWriteVersion
                     || _journalWriter.HasActiveEntry
                     || _journalWriter.CommittedLength != 0)

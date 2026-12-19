@@ -160,7 +160,9 @@ internal sealed partial class MessagingPump : IDurableJobFeatureHandler, ILifecy
         var earliest = MessagingTime.AddClamped(Shared.JobTimeProvider.GetUtcNow(), RecheckDelay);
         if (dueTime < earliest) dueTime = earliest;
         if (HasWakeupBy(dueTime)) return;
-        if (_scheduling is null || _schedulingEpoch != _wakeupEpoch || _schedulingDueTime > dueTime)
+        // A schedule which completed after its caller stopped waiting is no cover: it may have failed, and its job wasn't
+        // recorded.
+        if (_scheduling is not { IsCompleted: false } || _schedulingEpoch != _wakeupEpoch || _schedulingDueTime > dueTime)
         {
             _schedulingEpoch = _wakeupEpoch;
             _schedulingDueTime = dueTime;
@@ -347,6 +349,7 @@ internal sealed partial class MessagingPump : IDurableJobFeatureHandler, ILifecy
         // That needs a narrow race and costs only that run, so tracking every in-flight schedule isn't worthwhile.
         _wakeupEpoch++;
         var scheduling = _scheduling;
+        _scheduling = null;
         if (jobs is null && scheduling is null) return;
 
         var previous = _releasing;

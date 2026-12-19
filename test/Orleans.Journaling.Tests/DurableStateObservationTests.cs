@@ -386,6 +386,26 @@ public class DurableStateObservationTests : JournalingTestBase
         Assert.True(sut.Manager.AsJournaledStateManager().IsStateDurable);
     });
 
+    [Fact]
+    public Task IsStateDurable_IsFalseWhileDeletionIsInFlight() => RunOnActivationSchedulerAsync(async () =>
+    {
+        var sut = CreateSystem();
+        var dictionary = CreateDictionary(sut.Manager);
+        await sut.Lifecycle.OnStart(CancellationToken);
+        dictionary["a"] = 1;
+        await sut.Manager.WriteStateAsync(CancellationToken);
+        Assert.True(sut.Manager.AsJournaledStateManager().IsStateDurable);
+
+        // Storage still holds the state until the deletion completes, and a failed deletion leaves it in place.
+        sut.Storage.HoldNextWrite();
+        var delete = sut.Manager.DeleteStateAsync(CancellationToken).AsTask();
+        await sut.Storage.WriteStarted.Task;
+        Assert.False(sut.Manager.AsJournaledStateManager().IsStateDurable);
+
+        sut.Storage.Release();
+        await delete;
+    });
+
     [Theory]
     [InlineData("dictionary-set")]
     [InlineData("dictionary-add")]

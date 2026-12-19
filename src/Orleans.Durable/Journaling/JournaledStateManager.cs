@@ -539,6 +539,9 @@ internal partial class JournaledStateManager : IJournaledStateManager, IJournalS
                                         }
 
                                         _deletionGeneration++;
+
+                                        // Another deletion may have been queued while this one was in flight.
+                                        _isDeleting = _workQueue.Any(static item => item is DeleteStateWorkItem);
                                     }
                                     break;
                                 }
@@ -808,6 +811,7 @@ internal partial class JournaledStateManager : IJournaledStateManager, IJournalS
         {
             ThrowIfStateOperationsUnavailable();
             task = EnqueueOrGetPendingWorkItem<DeleteStateWorkItem>(out didEnqueue);
+            _isDeleting = true;
         }
 
         if (didEnqueue)

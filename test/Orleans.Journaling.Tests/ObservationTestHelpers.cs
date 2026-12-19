@@ -103,7 +103,11 @@ internal sealed class GatedJournalStorage(VolatileJournalStorage inner) : IJourn
         await Inner.ReplaceAsync(new ReadOnlySequence<byte>(bytes), cancellationToken);
     }
 
-    public ValueTask DeleteAsync(CancellationToken cancellationToken) => Inner.DeleteAsync(cancellationToken);
+    public async ValueTask DeleteAsync(CancellationToken cancellationToken)
+    {
+        await WaitAsync();
+        await Inner.DeleteAsync(cancellationToken);
+    }
 
     private async Task WaitAsync()
     {

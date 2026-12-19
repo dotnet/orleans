@@ -79,12 +79,18 @@ public abstract class DurableTaskWakeupReleaseTests : IAsyncLifetime
         var grain = _fixture.Client.GetGrain<IAttributedReleaseWorkflowGrain>(Guid.NewGuid());
         var grainId = grain.GetGrainId();
         var scheduled = await grain.DelayAsync(Value).WithId("delayed").ScheduleAsync(Token);
-        await WaitUntilAsync(() => ReleaseWorkflowActivations.GetStarted(grainId) > 0, "the delayed workflow to start");
+
+        // The delay and its resume become durable in one write. Deactivating before then would make the next activation
+        // schedule the delay again, from a later time.
+        await WaitUntilAsync(grain.IsResumeDurableAsync, "the delayed workflow's resume to be durable");
 
         // The delay's resume is pending work, so the release waits; the deactivated grain must still be woken to resume.
         Assert.False(await scheduled.IsCompletedAsync(new PollingOptions { PollTimeout = TimeSpan.Zero }, Token));
         await DeactivateAsync(grain);
-        _fixture.JobClock.Advance(TimeSpan.FromSeconds(10));
+
+        // Durable Tasks stamps the delay from the system clock, and the frozen Durable Jobs clock started when the fixture
+        // was created. Move the job clock past the delay however long the test took to reach it.
+        _fixture.JobClock.Advance(TimeProvider.System.GetUtcNow() - _fixture.JobClock.GetUtcNow() + TimeSpan.FromSeconds(10));
         var response = await scheduled.GetResponseAsync(Token).WaitAsync(TimeSpan.FromSeconds(30), Token);
 
         Assert.Equal(DurableTaskStatus.CompletedSuccessfully, response.Status);
@@ -176,6 +182,7 @@ public interface IReleaseWorkflowGrain : IGrainWithGuidKey
     DurableTask<int> RunAsync(int value);
     DurableTask<int> DelayAsync(int value);
     Task<int> GetKnownWakeupsAsync();
+    Task<bool> IsResumeDurableAsync();
     Task RequestDeactivationAsync();
 }
 
@@ -188,15 +195,10 @@ public interface IExplicitReleaseWorkflowGrain : IReleaseWorkflowGrain;
 internal static class ReleaseWorkflowActivations
 {
     private static readonly ConcurrentDictionary<GrainId, int> Activations = new();
-    private static readonly ConcurrentDictionary<GrainId, int> Started = new();
 
     public static void Record(GrainId grainId) => Activations.AddOrUpdate(grainId, 1, static (_, count) => count + 1);
 
     public static int GetCount(GrainId grainId) => Activations.GetValueOrDefault(grainId);
-
-    public static void RecordStarted(GrainId grainId) => Started.AddOrUpdate(grainId, 1, static (_, count) => count + 1);
-
-    public static int GetStarted(GrainId grainId) => Started.GetValueOrDefault(grainId);
 
     public static Task LongStepAsync(CancellationToken cancellationToken) =>
         Task.Delay(TimeSpan.FromMilliseconds(300), cancellationToken);
@@ -212,6 +214,14 @@ public abstract class ReleaseWorkflowGrainBase : DurableGrain
 
     public Task<int> GetKnownWakeupsAsync() =>
         Task.FromResult(((IGrainBase)this).GrainContext.GetComponent<MessagingPump>()?.KnownWakeupCount ?? 0);
+
+    public Task<bool> IsResumeDurableAsync()
+    {
+        var context = ((IGrainBase)this).GrainContext;
+        return Task.FromResult(
+            context.GetComponent<IMessagingExtension>() is Inbox { Count: > 0 }
+            && context.GetComponent<MessagingPump>()?.StateManager is JournaledStateManager { IsStateDurable: true });
+    }
 
     public Task RequestDeactivationAsync()
     {
@@ -250,9 +260,9 @@ public sealed class AttributedReleaseWorkflowGrain : ReleaseWorkflowGrainBase, I
 
     public async DurableTask<int> DelayAsync(int value)
     {
-        await DurableTask.Run(_ => ReleaseWorkflowActivations.RecordStarted(this.GetGrainId())).WithId("start");
+        var result = await DurableTask.Run(_ => value + 1).WithId("start");
         await DurableTask.Delay(TimeSpan.FromSeconds(2)).WithId("wait");
-        return value + 1;
+        return result;
     }
 }
 
