@@ -115,7 +115,11 @@ namespace Orleans.Streams
         {
             var result = await _dataManager.ReadSingleTableEntryAsync(_entity.PartitionKey, _entity.RowKey);
             var checkpoint = result.Entity?.Offset ?? string.Empty;
-            var sequenceNumber = result.Entity?.SequenceNumber;
+            var sequenceNumber = result.Entity is not null
+                && result.Entity.SequenceNumber.HasValue
+                && string.Equals(result.Entity.SequenceNumberOffset, checkpoint, StringComparison.Ordinal)
+                ? result.Entity.SequenceNumber
+                : null;
             lock (_lock)
             {
                 if (result.Entity is not null)
@@ -245,6 +249,7 @@ namespace Orleans.Streams
         {
             _entity.Offset = checkpoint;
             _entity.SequenceNumber = sequenceNumber;
+            _entity.SequenceNumberOffset = sequenceNumber.HasValue ? checkpoint : null;
             await _dataManager.UpsertTableEntryAsync(_entity);
             lock (_lock)
             {

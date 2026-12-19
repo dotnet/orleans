@@ -1,6 +1,8 @@
 using System.Globalization;
 using System.Reflection;
 using Azure;
+using Azure.Core;
+using Azure.Data.Tables;
 using Azure.Messaging.EventHubs;
 using Microsoft.Extensions.DependencyInjection;
 using Orleans.Providers.Streams.Common;
@@ -893,6 +895,153 @@ public class EventHubCheckpointerTests
         checkpointer.Update("3:0:0", sequenceNumber: 100, now.AddMinutes(6), CancellationToken.None);
         Assert.Equal("3:0:0", GetLatestOffset(checkpointer));
         Assert.Equal(100, entity.SequenceNumber);
+        Assert.Equal("3:0:0", entity.SequenceNumberOffset);
+    }
+
+    [TestSuite("BVT")]
+    [Fact, TestCategory("BVT")]
+    public async Task AzureTableCheckpointer_RollingUpgradeMergeWithMismatchedSequenceNumber_IgnoresStaleSequenceNumber()
+    {
+        var tableClient = new MergeSimulatingTableClient();
+
+        AzureTableStreamQueueCheckpointer CreateWithFakeTable()
+        {
+            var cp = CreateUninitializedCheckpointer();
+            var dataManager = GetField(cp, "_dataManager");
+            dataManager.GetType().GetProperty("Table", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!
+                .SetValue(dataManager, tableClient);
+            return cp;
+        }
+
+        // 1. New writer persists { Offset = "100", SequenceNumber = 100, SequenceNumberOffset = "100" }.
+        var newWriter = CreateWithFakeTable();
+        Assert.Equal(string.Empty, await newWriter.Load());
+        var now = DateTime.UtcNow;
+        newWriter.Update("100", sequenceNumber: 100, now, CancellationToken.None);
+        await newWriter.FlushAsync(CancellationToken.None);
+
+        Assert.Equal("100", tableClient.StoredEntity?.Offset);
+        Assert.Equal(100, tableClient.StoredEntity?.SequenceNumber);
+        Assert.Equal("100", tableClient.StoredEntity?.SequenceNumberOffset);
+
+        // 2. Old silo (without SequenceNumber/SequenceNumberOffset) merges { Offset = "200" }.
+        //    Azure Table Merge preserves SequenceNumber = 100 and SequenceNumberOffset = "100".
+        tableClient.SimulateLegacyMergeUpsert("200");
+        Assert.Equal("200", tableClient.StoredEntity?.Offset);
+        Assert.Equal(100, tableClient.StoredEntity?.SequenceNumber);
+        Assert.Equal("100", tableClient.StoredEntity?.SequenceNumberOffset);
+
+        // 3. New reader loads the merged row: SequenceNumberOffset ("100") != Offset ("200"),
+        //    so it must ignore the stale SequenceNumber (100) and treat SequenceNumber as null.
+        var newReader = CreateWithFakeTable();
+        Assert.Equal("200", await newReader.Load());
+        Assert.Null(GetField(newReader, "_latestSequenceNumber"));
+        Assert.Null(GetField(newReader, "_persistedSequenceNumber"));
+
+        // 4. Subsequent numeric advance (250) or lower-numbered post-reset sequence (50) is not
+        //    blocked by the stale SequenceNumber = 100.
+        newReader.Update("250", now.AddMinutes(2));
+        await newReader.FlushAsync(CancellationToken.None);
+        Assert.Equal("250", tableClient.StoredEntity?.Offset);
+
+        newReader.Update("2:0:50", sequenceNumber: 50, now.AddMinutes(4), CancellationToken.None);
+        await newReader.FlushAsync(CancellationToken.None);
+        Assert.Equal("2:0:50", tableClient.StoredEntity?.Offset);
+        Assert.Equal(50, tableClient.StoredEntity?.SequenceNumber);
+        Assert.Equal("2:0:50", tableClient.StoredEntity?.SequenceNumberOffset);
+    }
+
+    private sealed class MergeSimulatingTableClient : TableClient
+    {
+        public StreamQueueCheckpointEntity? StoredEntity { get; private set; }
+
+        public void SimulateLegacyMergeUpsert(string offset)
+        {
+            StoredEntity ??= new StreamQueueCheckpointEntity();
+            StoredEntity.Offset = offset;
+            // TableUpdateMode.Merge leaves SequenceNumber and SequenceNumberOffset untouched.
+        }
+
+        public override Task<NullableResponse<T>> GetEntityIfExistsAsync<T>(
+            string partitionKey,
+            string rowKey,
+            IEnumerable<string>? select = null,
+            CancellationToken cancellationToken = default)
+        {
+            if (StoredEntity is T typed)
+            {
+                var clone = new StreamQueueCheckpointEntity
+                {
+                    PartitionKey = StoredEntity.PartitionKey,
+                    RowKey = StoredEntity.RowKey,
+                    Offset = StoredEntity.Offset,
+                    SequenceNumber = StoredEntity.SequenceNumber,
+                    SequenceNumberOffset = StoredEntity.SequenceNumberOffset,
+                    ETag = StoredEntity.ETag,
+                };
+                return Task.FromResult<NullableResponse<T>>(new FakeNullableResponse<T>((T)(object)clone));
+            }
+
+            return Task.FromResult<NullableResponse<T>>(new FakeNullableResponse<T>(default));
+        }
+
+        public override Task<Response> UpsertEntityAsync<T>(
+            T entity,
+            TableUpdateMode mode = TableUpdateMode.Merge,
+            CancellationToken cancellationToken = default)
+        {
+            if (entity is StreamQueueCheckpointEntity source)
+            {
+                if (mode == TableUpdateMode.Merge && StoredEntity is not null)
+                {
+                    StoredEntity.PartitionKey = source.PartitionKey;
+                    StoredEntity.RowKey = source.RowKey;
+                    StoredEntity.Offset = source.Offset;
+                    if (source.SequenceNumber.HasValue)
+                    {
+                        StoredEntity.SequenceNumber = source.SequenceNumber;
+                    }
+                    if (source.SequenceNumberOffset is not null)
+                    {
+                        StoredEntity.SequenceNumberOffset = source.SequenceNumberOffset;
+                    }
+                }
+                else
+                {
+                    StoredEntity = new StreamQueueCheckpointEntity
+                    {
+                        PartitionKey = source.PartitionKey,
+                        RowKey = source.RowKey,
+                        Offset = source.Offset,
+                        SequenceNumber = source.SequenceNumber,
+                        SequenceNumberOffset = source.SequenceNumberOffset,
+                        ETag = new ETag("\"etag\""),
+                    };
+                }
+            }
+
+            return Task.FromResult<Response>(new FakeResponse(204));
+        }
+
+        private sealed class FakeNullableResponse<T>(T? value) : NullableResponse<T>
+        {
+            public override bool HasValue => value is not null;
+            public override T Value => value!;
+            public override Response GetRawResponse() => new FakeResponse(value is not null ? 200 : 404);
+        }
+
+        private sealed class FakeResponse(int status) : Response
+        {
+            public override int Status { get; } = status;
+            public override string ReasonPhrase => string.Empty;
+            public override Stream? ContentStream { get; set; }
+            public override string ClientRequestId { get; set; } = string.Empty;
+            public override void Dispose() { }
+            protected override bool ContainsHeader(string name) => false;
+            protected override IEnumerable<HttpHeader> EnumerateHeaders() => [];
+            protected override bool TryGetHeader(string name, out string value) { value = null!; return false; }
+            protected override bool TryGetHeaderValues(string name, out IEnumerable<string> values) { values = null!; return false; }
+        }
     }
 
     [TestSuite("BVT")]
