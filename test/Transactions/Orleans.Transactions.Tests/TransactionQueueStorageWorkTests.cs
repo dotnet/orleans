@@ -115,6 +115,268 @@ public class TransactionQueueStorageWorkTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task RecoveryPing_PersistsVersionFenceBeforeSendingPresumedAbort(bool deactivate)
+    {
+        var storage = new CoordinatedTransactionalStateStorage();
+        var fenceStarted = new TaskCompletionSource<CoordinatedTransactionalStateStorage.StoreCall>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishFence = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var timestamp = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        storage.EnqueueLoad(() => Task.FromResult(new TransactionalStorageLoadResponse<TestState>(
+            "loaded-etag", new TestState(), 0,
+            new TransactionalStateMetaData { TimeStamp = timestamp }, Array.Empty<PendingTransactionState<TestState>>())));
+        storage.EnqueueStore(call =>
+        {
+            fenceStarted.SetResult(call);
+            return finishFence.Task;
+        });
+        var remote = new PendingConfirmation();
+        var participant = new ParticipantId("remote",
+            new TestGrainReference(GrainId.Create("test", "remote"), remote), ParticipantId.Role.Resource);
+        var manager = new ParticipantId("manager",
+            new TestGrainReference(GrainId.Create("test", "manager"), remote), ParticipantId.Role.Manager);
+        var queue = CreateQueue(storage, static () => { }, manager, new NoOpTimerManager());
+        var scheduler = new ControlledTaskScheduler();
+        var test = Task.Factory.StartNew(async () =>
+        {
+            await queue.NotifyOfRestore();
+            await queue.WaitForBackgroundWorkAsync();
+            var ping = queue.NotifyOfPing(Guid.NewGuid(), timestamp, participant);
+            await Task.WhenAny(ping, fenceStarted.Task);
+            Assert.False(ping.IsCompleted);
+            var fence = await fenceStarted.Task;
+            Assert.Empty(remote.Cancellations);
+            Assert.Equal("loaded-etag", fence.ExpectedETag);
+            Assert.True(fence.Metadata.TimeStamp > timestamp);
+            Assert.Empty(fence.StatesToPrepare!);
+            Assert.Null(fence.CommitUpTo);
+            Assert.Null(fence.AbortAfter);
+
+            if (deactivate)
+            {
+                var stopping = queue.StopAsync(TestContext.Current.CancellationToken);
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => ping);
+                Assert.Empty(remote.Cancellations);
+                finishFence.SetResult("fenced-etag");
+                await stopping;
+            }
+            else
+            {
+                finishFence.SetResult("fenced-etag");
+                await ping;
+                Assert.Equal(TransactionalStatus.PresumedAbort, Assert.Single(remote.Cancellations));
+            }
+            Assert.Equal("fenced-etag", queue.CurrentStorageBatch.ETag);
+            await queue.StopAsync(TestContext.Current.CancellationToken);
+        }, CancellationToken.None, TaskCreationOptions.None, scheduler).Unwrap();
+        await scheduler.RunUntilCompletedAsync(test, TestContext.Current.CancellationToken);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RecoveryPing_KnownTransactionSkipsVersionFence(bool confirmed)
+    {
+        var storage = new CoordinatedTransactionalStateStorage();
+        var storeCalled = false;
+        var transactionId = Guid.NewGuid();
+        var timestamp = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        storage.EnqueueLoad(() => Task.FromResult(new TransactionalStorageLoadResponse<TestState>(
+            "loaded-etag", new TestState(), 0,
+            new TransactionalStateMetaData { TimeStamp = timestamp }, Array.Empty<PendingTransactionState<TestState>>())));
+        storage.EnqueueStore(_ =>
+        {
+            storeCalled = true;
+            return Task.FromResult("unexpected-etag");
+        });
+        var remote = new PendingConfirmation();
+        var participant = new ParticipantId("remote",
+            new TestGrainReference(GrainId.Create("test", "remote"), remote), ParticipantId.Role.Resource);
+        var manager = new ParticipantId("manager",
+            new TestGrainReference(GrainId.Create("test", "manager"), remote), ParticipantId.Role.Manager);
+        var queue = CreateQueue(storage, static () => { }, manager, new NoOpTimerManager());
+        var scheduler = new ControlledTaskScheduler();
+        var test = Task.Factory.StartNew(async () =>
+        {
+            await queue.NotifyOfRestore();
+            await queue.WaitForBackgroundWorkAsync();
+            if (confirmed)
+            {
+                queue.AddConfirmation(transactionId, timestamp, [participant]);
+            }
+            else
+            {
+                await queue.EnqueueCommit(new TransactionRecord<TestState>
+                {
+                    Role = CommitRole.LocalCommit,
+                    TransactionId = transactionId,
+                    Timestamp = timestamp,
+                    PromiseForTA = new(TaskCreationOptions.RunContinuationsAsynchronously),
+                    WriteParticipants = [participant],
+                    WaitCount = 1,
+                    WaitingSince = DateTime.UtcNow,
+                });
+            }
+
+            await queue.NotifyOfPing(transactionId, timestamp, participant);
+            await queue.WaitForBackgroundWorkAsync();
+            Assert.False(storeCalled);
+            Assert.Equal(0, queue.CurrentStorageBatch.BatchSize);
+            Assert.Empty(remote.Cancellations);
+            await queue.StopAsync(TestContext.Current.CancellationToken);
+            remote.Completion.TrySetResult();
+        }, CancellationToken.None, TaskCreationOptions.None, scheduler).Unwrap();
+        await scheduler.RunUntilCompletedAsync(test, TestContext.Current.CancellationToken);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RecoveryPing_TransactionKnownDuringVersionFenceIsNotPresumedAborted(bool confirmed)
+    {
+        var storage = new CoordinatedTransactionalStateStorage();
+        var fenceStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishFence = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var transactionId = Guid.NewGuid();
+        var timestamp = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        storage.EnqueueLoad(() => Task.FromResult(new TransactionalStorageLoadResponse<TestState>(
+            "loaded-etag", new TestState(), 0,
+            new TransactionalStateMetaData { TimeStamp = timestamp }, Array.Empty<PendingTransactionState<TestState>>())));
+        storage.EnqueueStore(_ =>
+        {
+            fenceStarted.SetResult();
+            return finishFence.Task;
+        });
+        var remote = new PendingConfirmation();
+        var participant = new ParticipantId("remote",
+            new TestGrainReference(GrainId.Create("test", "remote"), remote), ParticipantId.Role.Resource);
+        var manager = new ParticipantId("manager",
+            new TestGrainReference(GrainId.Create("test", "manager"), remote), ParticipantId.Role.Manager);
+        var queue = CreateQueue(storage, static () => { }, manager, new NoOpTimerManager());
+        var scheduler = new ControlledTaskScheduler();
+        var test = Task.Factory.StartNew(async () =>
+        {
+            await queue.NotifyOfRestore();
+            await queue.WaitForBackgroundWorkAsync();
+            var ping = queue.NotifyOfPing(transactionId, timestamp, participant);
+            await Task.WhenAny(ping, fenceStarted.Task);
+            Assert.False(ping.IsCompleted);
+
+            if (confirmed)
+            {
+                queue.AddConfirmation(transactionId, timestamp, [participant]);
+            }
+            else
+            {
+                await queue.EnqueueCommit(new TransactionRecord<TestState>
+                {
+                    Role = CommitRole.LocalCommit,
+                    TransactionId = transactionId,
+                    Timestamp = timestamp,
+                    PromiseForTA = new(TaskCreationOptions.RunContinuationsAsynchronously),
+                    WriteParticipants = [participant],
+                    WaitCount = 1,
+                    WaitingSince = DateTime.UtcNow,
+                });
+            }
+
+            finishFence.SetResult("fenced-etag");
+            await ping;
+            Assert.Empty(remote.Cancellations);
+            await queue.StopAsync(TestContext.Current.CancellationToken);
+            remote.Completion.TrySetResult();
+        }, CancellationToken.None, TaskCreationOptions.None, scheduler).Unwrap();
+        await scheduler.RunUntilCompletedAsync(test, TestContext.Current.CancellationToken);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RecoveryPing_FailedVersionFenceReloadsLateCommitWithoutCancelingParticipant(bool conflict)
+    {
+        var storage = new CoordinatedTransactionalStateStorage();
+        var transactionId = Guid.NewGuid();
+        var timestamp = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var remote = new PendingConfirmation();
+        var participant = new ParticipantId("remote",
+            new TestGrainReference(GrainId.Create("test", "remote"), remote), ParticipantId.Role.Resource);
+        storage.EnqueueLoad(() => Task.FromResult(new TransactionalStorageLoadResponse<TestState>()));
+        storage.EnqueueStore(_ => Task.FromException<string>(conflict
+            ? new InconsistentStateException("The previous manager committed after Load.")
+            : new InvalidOperationException("The fence write's outcome is unknown.")));
+        var metadata = new TransactionalStateMetaData { TimeStamp = timestamp };
+        metadata.CommitRecords.Add(transactionId, new CommitRecord { Timestamp = timestamp, WriteParticipants = [participant] });
+        storage.EnqueueLoad(() => Task.FromResult(new TransactionalStorageLoadResponse<TestState>(
+            "committed-etag", new TestState { Value = 7 }, 1, metadata, Array.Empty<PendingTransactionState<TestState>>())));
+        var queue = CreateQueue(storage, static () => { });
+        var scheduler = new ControlledTaskScheduler();
+        var test = Task.Factory.StartNew(async () =>
+        {
+            await queue.NotifyOfRestore();
+            await queue.WaitForBackgroundWorkAsync();
+            await queue.NotifyOfPing(transactionId, timestamp, participant);
+            Assert.Empty(remote.Cancellations);
+            Assert.Equal(1, remote.CallCount);
+            Assert.True(queue.IsConfirmationPending(transactionId));
+            queue.GetCommittedState(out var committed, out var sequence);
+            Assert.Equal(7, committed.Value);
+            Assert.Equal(1, sequence);
+            await queue.StopAsync(TestContext.Current.CancellationToken);
+            remote.Completion.SetResult();
+        }, CancellationToken.None, TaskCreationOptions.None, scheduler).Unwrap();
+        await scheduler.RunUntilCompletedAsync(test, TestContext.Current.CancellationToken);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RecoveryPing_FailedVersionFenceDefersPresumedAbortToNextPing(bool conflict)
+    {
+        var storage = new CoordinatedTransactionalStateStorage();
+        var transactionId = Guid.NewGuid();
+        var timestamp = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var remote = new PendingConfirmation();
+        var participant = new ParticipantId("remote",
+            new TestGrainReference(GrainId.Create("test", "remote"), remote), ParticipantId.Role.Resource);
+        storage.EnqueueLoad(() => Task.FromResult(new TransactionalStorageLoadResponse<TestState>()));
+        storage.EnqueueStore(_ => Task.FromException<string>(conflict
+            ? new InconsistentStateException("Another writer changed the state after Load.")
+            : new InvalidOperationException("The fence write's outcome is unknown.")));
+        storage.EnqueueLoad(() => Task.FromResult(new TransactionalStorageLoadResponse<TestState>(
+            "reloaded-etag", new TestState(), 0,
+            new TransactionalStateMetaData { TimeStamp = timestamp }, Array.Empty<PendingTransactionState<TestState>>())));
+        var retriedFence = new TaskCompletionSource<CoordinatedTransactionalStateStorage.StoreCall>(TaskCreationOptions.RunContinuationsAsynchronously);
+        storage.EnqueueStore(call =>
+        {
+            retriedFence.SetResult(call);
+            return Task.FromResult("fenced-etag");
+        });
+        var manager = new ParticipantId("manager",
+            new TestGrainReference(GrainId.Create("test", "manager"), remote), ParticipantId.Role.Manager);
+        var queue = CreateQueue(storage, static () => { }, manager, new NoOpTimerManager());
+        var scheduler = new ControlledTaskScheduler();
+        var test = Task.Factory.StartNew(async () =>
+        {
+            await queue.NotifyOfRestore();
+            await queue.WaitForBackgroundWorkAsync();
+
+            await queue.NotifyOfPing(transactionId, timestamp, participant);
+            Assert.Empty(remote.Cancellations);
+            Assert.False(retriedFence.Task.IsCompleted);
+
+            await queue.NotifyOfPing(transactionId, timestamp, participant);
+            Assert.True(retriedFence.Task.IsCompletedSuccessfully);
+            var fence = await retriedFence.Task;
+            Assert.Equal("reloaded-etag", fence.ExpectedETag);
+            Assert.True(fence.Metadata.TimeStamp > timestamp);
+            Assert.Equal(TransactionalStatus.PresumedAbort, Assert.Single(remote.Cancellations));
+            await queue.StopAsync(TestContext.Current.CancellationToken);
+        }, CancellationToken.None, TaskCreationOptions.None, scheduler).Unwrap();
+        await scheduler.RunUntilCompletedAsync(test, TestContext.Current.CancellationToken);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task ReadCommitted_PendingWriterReturnsCommittedCopyBeforeAbort(bool prepareCommit)
     {
         var storage = new CoordinatedTransactionalStateStorage();
@@ -1145,6 +1407,7 @@ public class TransactionQueueStorageWorkTests
     {
         public TaskCompletionSource Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int CallCount { get; private set; }
+        public List<TransactionalStatus> Cancellations { get; } = [];
 
         public object Cast(IAddressable grain, Type interfaceType)
         {
@@ -1160,7 +1423,11 @@ public class TransactionQueueStorageWorkTests
 
         public Task<TransactionalStatus> CommitReadOnly(string resourceId, Guid transactionId, AccessCounter accessCount, DateTime timeStamp) => throw new NotSupportedException();
         public Task Abort(string resourceId, Guid transactionId) => throw new NotSupportedException();
-        public Task Cancel(string resourceId, Guid transactionId, DateTime timeStamp, TransactionalStatus status) => throw new NotSupportedException();
+        public Task Cancel(string resourceId, Guid transactionId, DateTime timeStamp, TransactionalStatus status)
+        {
+            Cancellations.Add(status);
+            return Task.CompletedTask;
+        }
         public Task Prepare(string resourceId, Guid transactionId, AccessCounter accessCount, DateTime timeStamp, ParticipantId transactionManager) => throw new NotSupportedException();
         public ValueTask<T?> InvokeMethodAsync<T>(GrainReference reference, IInvokable request, InvokeMethodOptions options) => throw new NotSupportedException();
         public ValueTask InvokeMethodAsync(GrainReference reference, IInvokable request, InvokeMethodOptions options) => throw new NotSupportedException();

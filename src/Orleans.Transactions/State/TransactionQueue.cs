@@ -524,29 +524,41 @@ namespace Orleans.Transactions.State
 
         public async Task NotifyOfPing(Guid transactionId, DateTime timeStamp, ParticipantId resource)
         {
+            await Ready(transactionId);
             if (this.commitQueue.Find(transactionId, timeStamp) != -1)
             {
-                // no need to take special action now - the transaction is still
-                // in the commit queue and its status is not yet determined.
-                // confirmation or cancellation will be sent after committing or aborting.
-
+                // The transaction is still processing; its commit or abort will settle the participant.
                 LogTraceReceivedPingIrrelevant(transactionId);
-                this.storageWorker.Notify(); // just in case the worker fell asleep or something
+                this.storageWorker.Notify();
+                return;
             }
-            else
-            {
-                if (!this.confirmationWorker.IsConfirmed(transactionId))
-                {
-                    LogTraceReceivedPingUnknown(transactionId);
 
-                    // we never heard of this transaction - so it must have aborted
-                    await SendCancel(
-                        resource,
-                        transactionId,
-                        timeStamp,
-                        TransactionalStatus.PresumedAbort,
-                        TransactionDiagnosticEvents.CancelReason.RecoveryPing);
-                }
+            if (this.confirmationWorker.IsConfirmed(transactionId))
+                return;
+
+            // Load can overlap the previous activation's final commit. Before presuming abort, fence that
+            // writer with an ETag-conditional storage batch. Advance the timestamp so even a provider which
+            // elides identical writes must publish a new version. The storage worker serializes the fence with
+            // ordinary writes; if the fence fails, the worker has already restored from storage, and the
+            // participant's next periodic ping decides again against the reloaded state.
+            var fenced = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            this.storageBatch.Read(this.Clock.MergeUtcNow(this.storageBatch.MetaData.TimeStamp));
+            this.storageBatch.FollowUpAction(success => fenced.TrySetResult(success));
+            this.storageWorker.Notify();
+            if (!await fenced.Task.WaitAsync(this.onDeactivating.Token))
+                return;
+
+            // A prepare or commit can arrive while the fence is being persisted.
+            if (this.commitQueue.Find(transactionId, timeStamp) == -1
+                && !this.confirmationWorker.IsConfirmed(transactionId))
+            {
+                LogTraceReceivedPingUnknown(transactionId);
+                await SendCancel(
+                    resource,
+                    transactionId,
+                    timeStamp,
+                    TransactionalStatus.PresumedAbort,
+                    TransactionDiagnosticEvents.CancelReason.RecoveryPing);
             }
         }
 
