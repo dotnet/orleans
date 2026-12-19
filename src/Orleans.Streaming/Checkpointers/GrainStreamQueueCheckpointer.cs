@@ -232,7 +232,7 @@ namespace Orleans.Streams
                     try
                     {
                         var watermark = await _watermarkGrain.LoadWithWatermark(cancellationToken).ConfigureAwait(false);
-                        return (new(watermark.Checkpoint, watermark.Checkpoint), watermark.SequenceNumber);
+                        return (new(watermark.Checkpoint, FormatVersion(watermark.Checkpoint, watermark.SequenceNumber)), watermark.SequenceNumber);
                     }
                     catch (Exception ex) when (IsWatermarkUnsupportedException(ex, cancellationToken))
                     {
@@ -250,6 +250,8 @@ namespace Orleans.Streams
                 string expectedVersion,
                 CancellationToken cancellationToken)
             {
+                var (expectedCheckpoint, expectedSequenceNumber) = ParseVersion(expectedVersion);
+
                 if (!_watermarkUnsupported && _watermarkGrain is not null)
                 {
                     try
@@ -257,9 +259,10 @@ namespace Orleans.Streams
                         var watermark = await _watermarkGrain.UpdateWithWatermark(
                             checkpoint,
                             sequenceNumber,
-                            expectedVersion,
+                            expectedCheckpoint,
+                            expectedSequenceNumber,
                             cancellationToken).ConfigureAwait(false);
-                        return (new(watermark.Checkpoint, watermark.Checkpoint), watermark.SequenceNumber);
+                        return (new(watermark.Checkpoint, FormatVersion(watermark.Checkpoint, watermark.SequenceNumber)), watermark.SequenceNumber);
                     }
                     catch (Exception ex) when (IsWatermarkUnsupportedException(ex, cancellationToken))
                     {
@@ -267,13 +270,36 @@ namespace Orleans.Streams
                     }
                 }
 
-                var legacyState = await Update(checkpoint, expectedVersion, cancellationToken).ConfigureAwait(false);
+                var legacyState = await Update(checkpoint, expectedCheckpoint, cancellationToken).ConfigureAwait(false);
                 return (legacyState, null);
+            }
+
+            private static string FormatVersion(string checkpoint, long? sequenceNumber)
+                => sequenceNumber.HasValue
+                    ? $"{checkpoint.Length}:{checkpoint}:{sequenceNumber.Value.ToString(System.Globalization.CultureInfo.InvariantCulture)}"
+                    : checkpoint;
+
+            private static (string Checkpoint, long? SequenceNumber) ParseVersion(string version)
+            {
+                var firstColon = version.IndexOf(':');
+                if (firstColon > 0
+                    && int.TryParse(version.AsSpan(0, firstColon), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var length))
+                {
+                    var secondColon = firstColon + 1 + length;
+                    if (secondColon < version.Length
+                        && version[secondColon] == ':'
+                        && long.TryParse(version.AsSpan(secondColon + 1), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var seq))
+                    {
+                        return (version.Substring(firstColon + 1, length), seq);
+                    }
+                }
+
+                return (version, null);
             }
 
             private static bool IsWatermarkUnsupportedException(Exception ex, CancellationToken cancellationToken)
                 => !cancellationToken.IsCancellationRequested
-                && (ex is InvalidCastException or NotSupportedException
+                && (ex is InvalidCastException or NotSupportedException or TypeLoadException
                     || (ex is InvalidOperationException && ex.Message.Contains("does not implement", StringComparison.Ordinal))
                     || (ex is OrleansException
                         && (ex.Message.Contains("No active nodes are compatible with grain", StringComparison.Ordinal)

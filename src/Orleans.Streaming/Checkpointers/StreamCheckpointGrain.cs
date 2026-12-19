@@ -56,6 +56,7 @@ namespace Orleans.Streams
                 offset,
                 sequenceNumber: null,
                 expectedCheckpoint,
+                expectedSequenceNumber: null,
                 cancellationToken);
             return result.Checkpoint;
         }
@@ -64,10 +65,12 @@ namespace Orleans.Streams
             string offset,
             long? sequenceNumber,
             string expectedCheckpoint,
+            long? expectedSequenceNumber,
             CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (!string.Equals(_state.State.Checkpoint, expectedCheckpoint, StringComparison.Ordinal))
+            if (!string.Equals(_state.State.Checkpoint, expectedCheckpoint, StringComparison.Ordinal)
+                || _state.State.SequenceNumber != expectedSequenceNumber)
             {
                 return new StreamCheckpointWatermark(
                     _state.State.Checkpoint,

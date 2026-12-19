@@ -546,6 +546,111 @@ public sealed class GrainStreamQueueCheckpointerTests : StreamQueueCheckpointerT
         await storage.Received(2).WriteStateAsync(Arg.Any<CancellationToken>());
     }
 
+    [Fact]
+    public async Task TwoWriters_AfterSameOffsetEnrichment_StaleWriterDoesNotOverwriteHigherSequenceNumber()
+    {
+        var state = new StreamCheckpointerGrainState { Checkpoint = "20", SequenceNumber = null };
+        var storage = Substitute.For<IPersistentState<StreamCheckpointerGrainState>>();
+        storage.State.Returns(state);
+        var grain = CreateGrain(storage);
+        var options = new GrainStreamQueueCheckpointerOptions
+        {
+            CheckpointComparer = StreamCheckpointComparers.Numeric,
+            PersistInterval = TimeSpan.FromMinutes(1),
+        };
+
+        var writer1 = new GrainStreamQueueCheckpointer(grain, options);
+        var writer2 = new GrainStreamQueueCheckpointer(grain, options);
+        Assert.Equal("20", await writer1.Load(CancellationToken.None));
+        Assert.Equal("20", await writer2.Load(CancellationToken.None));
+
+        var now = DateTime.UtcNow;
+        writer1.Update("20", sequenceNumber: 42, now, CancellationToken.None);
+        await writer1.FlushAsync(CancellationToken.None);
+        Assert.Equal("20", state.Checkpoint);
+        Assert.Equal(42, state.SequenceNumber);
+
+        // Stale writer2 tries to advance to ("30", 30) with expected ("20", null).
+        // Must be rejected because persisted state is now ("20", 42) with higher SequenceNumber.
+        writer2.Update("30", sequenceNumber: 30, now, CancellationToken.None);
+        await writer2.FlushAsync(CancellationToken.None);
+
+        Assert.Equal("20", state.Checkpoint);
+        Assert.Equal(42, state.SequenceNumber);
+        await storage.Received(1).WriteStateAsync(Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task OlderSiloTypeLoadException_FallsBackToLegacyCheckpointing()
+    {
+        var grain = new OlderSiloTypeLoadLegacyGrain("10");
+        var checkpointer = new GrainStreamQueueCheckpointer(
+            grain,
+            new GrainStreamQueueCheckpointerOptions
+            {
+                CheckpointComparer = StreamCheckpointComparers.Numeric,
+                PersistInterval = TimeSpan.FromMinutes(1),
+            });
+
+        Assert.Equal("10", await checkpointer.Load(CancellationToken.None));
+
+        checkpointer.Update("2:0:100", sequenceNumber: 42, DateTime.UtcNow, CancellationToken.None);
+        await checkpointer.FlushAsync(CancellationToken.None);
+
+        Assert.Equal(1, grain.WatermarkLoadCalls);
+        Assert.Equal(0, grain.WatermarkUpdateCalls);
+        Assert.Equal(1, grain.LegacyLoadCalls);
+        Assert.Equal(1, grain.LegacyUpdateCalls);
+        Assert.Equal("2:0:100", await checkpointer.Load(CancellationToken.None));
+        Assert.Equal(1, grain.WatermarkLoadCalls);
+    }
+
+    private sealed class OlderSiloTypeLoadLegacyGrain(string initialCheckpoint)
+        : IStreamCheckpointerGrain, IWatermarkStreamCheckpointerGrain
+    {
+        private string _checkpoint = initialCheckpoint;
+        public int WatermarkLoadCalls { get; private set; }
+        public int WatermarkUpdateCalls { get; private set; }
+        public int LegacyLoadCalls { get; private set; }
+        public int LegacyUpdateCalls { get; private set; }
+
+        public ValueTask<string> Load(CancellationToken cancellationToken)
+        {
+            LegacyLoadCalls++;
+            return ValueTask.FromResult(_checkpoint);
+        }
+
+        public ValueTask<string> Update(string offset, string expectedCheckpoint, CancellationToken cancellationToken)
+        {
+            LegacyUpdateCalls++;
+            if (string.Equals(_checkpoint, expectedCheckpoint, StringComparison.Ordinal))
+            {
+                _checkpoint = offset;
+            }
+
+            return ValueTask.FromResult(_checkpoint);
+        }
+
+        public ValueTask<StreamCheckpointWatermark> LoadWithWatermark(CancellationToken cancellationToken)
+        {
+            WatermarkLoadCalls++;
+            return ValueTask.FromException<StreamCheckpointWatermark>(
+                new TypeLoadException("Could not load type 'Orleans.Streams.StreamCheckpointWatermark'"));
+        }
+
+        public ValueTask<StreamCheckpointWatermark> UpdateWithWatermark(
+            string offset,
+            long? sequenceNumber,
+            string expectedCheckpoint,
+            long? expectedSequenceNumber,
+            CancellationToken cancellationToken)
+        {
+            WatermarkUpdateCalls++;
+            return ValueTask.FromException<StreamCheckpointWatermark>(
+                new TypeLoadException("Could not load type 'Orleans.Streams.StreamCheckpointWatermark'"));
+        }
+    }
+
     private sealed class TransientStorageErrorGrain(string initialCheckpoint, OrleansException failure)
         : IStreamCheckpointerGrain, IWatermarkStreamCheckpointerGrain
     {
@@ -568,6 +673,7 @@ public sealed class GrainStreamQueueCheckpointerTests : StreamQueueCheckpointerT
             string offset,
             long? sequenceNumber,
             string expectedCheckpoint,
+            long? expectedSequenceNumber,
             CancellationToken cancellationToken)
         {
             WatermarkUpdateCalls++;
@@ -612,6 +718,7 @@ public sealed class GrainStreamQueueCheckpointerTests : StreamQueueCheckpointerT
             string offset,
             long? sequenceNumber,
             string expectedCheckpoint,
+            long? expectedSequenceNumber,
             CancellationToken cancellationToken)
         {
             WatermarkUpdateCalls++;

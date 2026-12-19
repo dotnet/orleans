@@ -248,9 +248,13 @@ public sealed class StreamQueueCheckpointer : IStreamQueueCheckpointer<string>
                     if (sequenceNumber.HasValue && !persistedSequenceNumber.HasValue)
                     {
                         _persistsWatermark = false;
+                        return;
                     }
 
-                    return;
+                    if (!_persistsWatermark || persistedSequenceNumber == sequenceNumber)
+                    {
+                        return;
+                    }
                 }
 
                 if (_options.CheckpointComparer is not { } comparer

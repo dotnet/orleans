@@ -1,6 +1,7 @@
 using System;
 using System.Threading;
 using System.Threading.Tasks;
+using Orleans.CodeGeneration;
 using Orleans.Metadata;
 
 namespace Orleans.Streams
@@ -31,6 +32,7 @@ namespace Orleans.Streams
             CancellationToken cancellationToken);
     }
 
+    [Version(1)]
     internal interface IWatermarkStreamCheckpointerGrain : IGrainWithStringKey
     {
         ValueTask<StreamCheckpointWatermark> LoadWithWatermark(
@@ -40,6 +42,7 @@ namespace Orleans.Streams
             string offset,
             long? sequenceNumber,
             string expectedCheckpoint,
+            long? expectedSequenceNumber,
             CancellationToken cancellationToken);
     }
 
