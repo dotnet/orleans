@@ -2,7 +2,7 @@ import React from 'react';
 import { Line as Chart } from 'react-chartjs-2';
 
 interface TimeSeriesChartProps {
-  timepoints: string[];
+  timepoints: (string | number)[];
   series: number[][];
 }
 
@@ -55,7 +55,7 @@ export default class TimeSeriesChart extends React.Component<TimeSeriesChartProp
           display: true,
           position: 'left',
           grid: { drawOnChartArea: false },
-          ticks: { beginAtZero: true }
+          beginAtZero: true
         },
         y2: {
           type: 'linear',
@@ -76,7 +76,7 @@ export default class TimeSeriesChart extends React.Component<TimeSeriesChartProp
     this.getWidth();
   }
 
-  componentDidUpdate(prevProps: TimeSeriesChartProps, prevState: TimeSeriesChartState) {
+  componentDidUpdate(_prevProps: TimeSeriesChartProps, prevState: TimeSeriesChartState) {
     if (prevState.width === 0 && this.state.width === 0) {
       this.getWidth();
     }

@@ -1,4 +1,3 @@
-import React from 'react';
 
 // Served from public/ so the build copies it verbatim, keeping the bundle and source map deterministic.
 const logo = `${import.meta.env.BASE_URL}img/OrleansLogo.png`;

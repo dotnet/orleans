@@ -11,6 +11,29 @@ test.afterEach(async ({ page }) => {
   expect(await page.pageErrors()).toEqual([]);
 });
 
+test('grain visibility preferences refresh counters and persist across reloads', async ({ page }) => {
+  await page.goto('/#/preferences');
+  const hidden = page.getByRole('link', { name: 'Hidden', exact: true });
+  const visible = page.getByRole('link', { name: 'Visible', exact: true });
+  await hidden.nth(0).click();
+  await expect(hidden.nth(0)).toHaveClass(/btn-primary/);
+  await expect.poll(() => page.evaluate(() => localStorage.getItem('dashboardGrains'))).toBe('hidden');
+  const counters = page.waitForRequest(request =>
+    request.url().includes('/DashboardCounters?') &&
+    new URL(request.url()).searchParams.getAll('exclude').includes('Orleans.Runtime') &&
+    new URL(request.url()).searchParams.getAll('exclude').includes('Orleans.Dashboard'));
+  await hidden.nth(1).click();
+  await counters;
+  await expect(page).toHaveURL(/#\/preferences$/);
+  await page.reload();
+  await expect(hidden.nth(0)).toHaveClass(/btn-primary/);
+  await expect(hidden.nth(1)).toHaveClass(/btn-primary/);
+  await visible.nth(0).click();
+  await expect(visible.nth(0)).toHaveClass(/btn-primary/);
+  await expect.poll(() => page.evaluate(() => localStorage.getItem('dashboardGrains'))).toBe('visible');
+  await expect(hidden.nth(1)).toHaveClass(/btn-primary/);
+});
+
 for (const theme of ['light', 'dark']) {
   test(`production lifecycle diagrams use the single bundle in the ${theme} theme`, async ({ page }) => {
     await page.addInitScript(value => localStorage.setItem('theme', value), theme);

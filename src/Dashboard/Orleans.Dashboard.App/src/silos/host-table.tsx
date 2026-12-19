@@ -11,8 +11,8 @@ interface Silo {
   siloAddress: string;
   status: string;
   siloName: string;
-  hostName: string;
-  startTime?: string;
+  hostName: string | null;
+  startTime?: string | null;
 }
 
 interface DashboardCounters {
@@ -88,9 +88,7 @@ export default class HostTable extends React.Component<HostTableProps> {
         <tbody>
           {this.props.dashboardCounters.hosts
             .sort(sortFunction)
-            .map(function(silo) {
-              return this.renderHost(silo.siloAddress, silo);
-            }, this)}
+            .map(silo => this.renderHost(silo.siloAddress, silo))}
         </tbody>
       </table>
     );

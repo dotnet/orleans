@@ -1,15 +1,10 @@
 import React from 'react';
+import type { DashboardCounters } from '../lib/dashboard-types';
 import CounterWidget from '../components/counter-widget';
 import ChartWidget from '../components/multi-series-chart-widget';
 import HostsWidget from './host-table';
 import SiloGrid from './silo-grid';
 import Panel from '../components/panel';
-
-interface DashboardCounters {
-  totalActiveHostCount: number;
-  totalActiveHostCountHistory: number[];
-  [key: string]: any;
-}
 
 interface SilosProps {
   dashboardCounters: DashboardCounters;

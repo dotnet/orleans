@@ -1,18 +1,9 @@
 import React from 'react';
+import type { DashboardCounters } from '../lib/dashboard-types';
 import CounterWidget from '../components/counter-widget';
 import ChartWidget from '../components/multi-series-chart-widget';
 import GrainBreakdown from '../components/grain-table';
 import Panel from '../components/panel';
-
-interface SimpleGrainStat {
-  activationCount: number;
-  [key: string]: any;
-}
-
-interface DashboardCounters {
-  simpleGrainStats: SimpleGrainStat[];
-  totalActivationCountHistory: number[];
-}
 
 interface GrainsProps {
   dashboardCounters: DashboardCounters;

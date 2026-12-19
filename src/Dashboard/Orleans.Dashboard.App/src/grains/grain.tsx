@@ -1,4 +1,5 @@
 import React from 'react';
+import type { DashboardCounters } from '../lib/dashboard-types';
 import Chart from '../components/time-series-chart';
 import CounterWidget from '../components/counter-widget';
 import SiloBreakdown from './silo-table';
@@ -39,20 +40,6 @@ interface GrainStats {
   [grainMethod: string]: {
     [key: string]: GrainMethodValue;
   };
-}
-
-interface SimpleGrainStat {
-  grainType: string;
-  activationCount: number;
-  totalSeconds: number;
-  totalAwaitTime: number;
-  totalCalls: number;
-  totalExceptions: number;
-  [key: string]: any;
-}
-
-interface DashboardCounters {
-  simpleGrainStats: SimpleGrainStat[];
 }
 
 interface GrainProps {

@@ -31,10 +31,9 @@ ChartJS.register(
 );
 
 import http from './lib/http';
-import React from 'react';
 import ReactDom from 'react-dom';
 import routie from './lib/routie';
-import Silo from './silos/silo';
+import Silo, { type SiloStatsData } from './silos/silo';
 import events from 'eventthing';
 import Grain from './grains/grain';
 import GrainDetails from './grains/grain-details';
@@ -49,7 +48,7 @@ import SiloState from './silos/silo-state-label';
 import Alert from './components/alert';
 import LogStream from './logstream/log-stream';
 import SiloCounters, { type Counter } from './silos/silo-counters';
-import Reminders from './reminders/reminders';
+import Reminders, { type RemindersData } from './reminders/reminders';
 import Preferences from './components/preferences';
 import storage from './lib/storage';
 import initializeSidebar from './lib/sidebar';
@@ -98,7 +97,7 @@ function scroll() {
   }
 }
 
-let errorTimer: NodeJS.Timeout | null;
+let errorTimer: ReturnType<typeof setTimeout> | null;
 function showError(message: string) {
   ReactDom.render(
     <Alert onClose={closeError}>{message}</Alert>,
@@ -118,13 +117,13 @@ http.onError(showError);
 
 function setIntervalDebounced(action: () => Promise<any>, interval: number) {
   Promise.resolve(action()).finally(() => {
-    setTimeout(setIntervalDebounced.bind(this, action, interval), interval);
+    setTimeout(() => setIntervalDebounced(action, interval), interval);
   });
 }
 
 // continually poll the dashboard counters
 function loadDashboardCounters() {
-    return http.get(`DashboardCounters${getFilter(settings)}`, function (err, data) {
+    return http.get(`DashboardCounters${getFilter(settings)}`, function (_err, data) {
     dashboardCounters = data;
     events.emit('dashboard-counters', dashboardCounters);
   });
@@ -152,7 +151,7 @@ function getVersion() {
   };
 
   const loadData = function () {
-    http.get('version', function (err, data) {
+    http.get('version', function (_err, data) {
       version = data.version;
       renderVersion();
     });
@@ -197,9 +196,9 @@ function renderPage(jsx: JSX.Element, path: string) {
   const loadData = function () {
     if (!loadDataIsPending) {
       loadDataIsPending = true;
-      http.get('ClusterStats', function (err, data) {
+      http.get('ClusterStats', function (_err, data) {
         clusterStats = data;
-          http.get(`TopGrainMethods${getFilter(settings)}`, function (err, grainMethodsData) {
+          http.get(`TopGrainMethods${getFilter(settings)}`, function (_err, grainMethodsData) {
           grainMethodStats = grainMethodsData;
           render();
         }).finally(() => loadDataIsPending = false);
@@ -280,7 +279,7 @@ function renderPage(jsx: JSX.Element, path: string) {
   let siloMetadata: any = {};
 
   let siloData: any[] = [];
-  let siloStats: any[] = [];
+  let siloStats: SiloStatsData = {};
   let siloCounters: Counter[] = [];
   let historicalStatsIsPending = false;
   let siloStatsIsPending = false;
@@ -288,7 +287,7 @@ function renderPage(jsx: JSX.Element, path: string) {
   const loadData = function () {
     if (!historicalStatsIsPending) {
       historicalStatsIsPending = true;
-      http.get(`HistoricalStats/${host}`, (err, data) => {
+      http.get(`HistoricalStats/${host}`, (_err, data) => {
         if (routeIndex != thisRouteIndex) return;
         siloData = data;
         render();
@@ -296,7 +295,7 @@ function renderPage(jsx: JSX.Element, path: string) {
     }
     if (!siloStatsIsPending) {
       siloStatsIsPending = true;
-      http.get(`SiloStats/${host}`, (err, data) => {
+      http.get(`SiloStats/${host}`, (_err, data) => {
         if (routeIndex != thisRouteIndex) return;
         siloStats = data;
         render();
@@ -353,12 +352,12 @@ function renderPage(jsx: JSX.Element, path: string) {
   events.on('dashboard-counters', render);
   events.on('refresh', loadData);
 
-  http.get('SiloProperties/' + host, function (err, data) {
+  http.get('SiloProperties/' + host, function (_err, data) {
     siloProperties = data;
     loadData();
   });
 
-  http.get('SiloMetadata/' + host, function (err, data) {
+  http.get('SiloMetadata/' + host, function (_err, data) {
     siloMetadata = data;
     loadData();
   });
@@ -375,7 +374,7 @@ function renderPage(jsx: JSX.Element, path: string) {
   const loadData = function () {
     if (loadDataIsPending) return;
     loadDataIsPending = true;
-    http.get(`SiloCounters/${host}`, (err, data) => {
+    http.get(`SiloCounters/${host}`, (_err, data) => {
       if (routeIndex != thisRouteIndex) return;
       counters = data;
       render();
@@ -408,7 +407,7 @@ function renderPage(jsx: JSX.Element, path: string) {
   const loadData = function () {
     if (!loadDataIsPending) {
       loadDataIsPending = true;
-      http.get('GrainStats/' + grainType, function (err, data) {
+      http.get('GrainStats/' + grainType, function (_err, data) {
         grainStats = data;
         render();
       }).finally(() => loadDataIsPending = false).catch(() => {});
@@ -443,7 +442,7 @@ function renderPage(jsx: JSX.Element, path: string) {
   let loadDataIsPending = false;
   const loadData = function () {
     if (!loadDataIsPending) {
-      http.get(`GrainTypes${getFilter(settings)}`, function (err, data) {
+      http.get(`GrainTypes${getFilter(settings)}`, function (_err, data) {
         grainTypes = data;
         render();
       }).finally(() => loadDataIsPending = false);
@@ -467,7 +466,7 @@ function renderPage(jsx: JSX.Element, path: string) {
   scroll();
   renderLoading();
 
-  let remindersData: any[] = [];
+  let remindersData: RemindersData = { count: 0, reminders: [] };
   let pageNum: number;
   if (page) {
     pageNum = parseInt(page);
@@ -489,7 +488,7 @@ function renderPage(jsx: JSX.Element, path: string) {
   const loadData = function () {
     if (!loadDataIsPending) {
       loadDataIsPending = true;
-      http.get(`Reminders/${pageNum}`, function (err, data) {
+      http.get(`Reminders/${pageNum}`, function (_err, data) {
         remindersData = data;
         renderReminders();
       }).finally(() => loadDataIsPending = false);
@@ -527,7 +526,7 @@ function renderPage(jsx: JSX.Element, path: string) {
     );
   };
 
-  http.get('LifecycleStages', function (err, data) {
+  http.get('LifecycleStages', function (_err, data) {
     if (routeIndex != thisRouteIndex) return;
     stages = (data as LifecycleStageInfo[]) || [];
     render();
