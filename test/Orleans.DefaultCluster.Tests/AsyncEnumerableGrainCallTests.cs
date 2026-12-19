@@ -940,6 +940,7 @@ public class AsyncEnumerableGrainCallTests(AsyncEnumerableTestFixture fixture)
             await Task.Yield();
         }
 
+        readinessTimeout.Token.ThrowIfCancellationRequested();
         var stopwatch = Stopwatch.StartNew();
         await grain.Deactivate();
         await Assert.ThrowsAsync<EnumerationAbortedException>(() => enumeration).WaitAsync(cancellationToken);
