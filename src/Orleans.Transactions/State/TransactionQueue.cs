@@ -1013,17 +1013,27 @@ namespace Orleans.Transactions.State
             var task = this.readyTask = AbortAndRestoreCore(previousReadyTask, status, exception, storageOutcomeInDoubt: storageOutcomeInDoubt);
             await task;
 
-            async Task AbortAndRestoreCore(Task previousTask, TransactionalStatus status, Exception? exception, bool storageOutcomeInDoubt)
+            async Task AbortAndRestoreCore(Task previousReadyTask, TransactionalStatus status, Exception? exception, bool storageOutcomeInDoubt)
             {
-                if (!previousTask.IsCompleted)
+                var deactivationRequested = false;
+                if (status == TransactionalStatus.StorageConflict && !previousReadyTask.IsCompleted)
+                {
+                    var conflictTransactionIds = AreRecoveryCorrelationEventsEnabled()
+                        ? CaptureTransactionIds()
+                        : ImmutableArray<Guid>.Empty;
+                    RequestDeactivation(failCounter + 1, conflictTransactionIds);
+                }
+
+                if (!previousReadyTask.IsCompleted)
                 {
                     try
                     {
-                        await previousTask;
+                        await previousReadyTask;
                     }
                     catch
                     {
-                        // Ignore previous failure.
+                        // The previous recovery's callers still observe its failure; this recovery must continue.
+                        // Waiting prevents overlapping restores from duplicating prepared commitQueue entries.
                     }
                 }
 
@@ -1065,16 +1075,9 @@ namespace Orleans.Transactions.State
 
                 await Task.WhenAll(pending);
                 var failureCount = ++failCounter;
-                if (failureCount >= 10 || status == TransactionalStatus.StorageConflict)
+                if (!deactivationRequested && (failureCount >= 10 || status == TransactionalStatus.StorageConflict))
                 {
-                    LogDebugStorageWorkerTriggeringGrainDeactivation();
-                    TransactionDiagnosticEvents.EmitDeactivationRequested(
-                        resource,
-                        status,
-                        failureCount,
-                        transactionIds,
-                        diagnosticIdentity);
-                    this.deactivate();
+                    RequestDeactivation(failureCount, transactionIds);
                 }
                 StorageBatch<TState>? discardedBatch = this.storageBatch;
                 await this.Restore(transactionIds);
@@ -1088,6 +1091,19 @@ namespace Orleans.Transactions.State
                     storageOutcomeInDoubt,
                     transactionIds,
                     diagnosticIdentity);
+
+                void RequestDeactivation(int failureCount, ImmutableArray<Guid> deactivationTransactionIds)
+                {
+                    deactivationRequested = true;
+                    LogDebugStorageWorkerTriggeringGrainDeactivation();
+                    TransactionDiagnosticEvents.EmitDeactivationRequested(
+                        resource,
+                        status,
+                        failureCount,
+                        deactivationTransactionIds,
+                        diagnosticIdentity);
+                    this.deactivate();
+                }
             }
         }
 
