@@ -884,6 +884,370 @@ public class TransactionQueueStorageWorkTests
         Assert.Equal("restored-etag-3", restoredBatch.ETag);
     }
 
+    [Fact]
+    public async Task ConcurrentReadyWaitersAfterFailedRestore_RecoverOnceAndConfirmCompletes()
+    {
+        var transactionId = Guid.NewGuid();
+        var timestamp = DateTime.UtcNow;
+        var participant = new ParticipantId("resource", null!, ParticipantId.Role.Resource);
+        var tm = new ParticipantId("tm", new TestGrainReference(GrainId.Create("test", "tm"), new NoOpTransactionManagerExtension()), ParticipantId.Role.Manager);
+        var storage = new CoordinatedTransactionalStateStorage();
+
+        var firstStoreStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failFirstStore = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstRestoreStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failFirstRestore = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondRestoreStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishSecondRestore = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var loadCalls = 0;
+        storage.EnqueueStore(async _ =>
+        {
+            firstStoreStarted.TrySetResult();
+            await failFirstStore.Task.WaitAsync(TestContext.Current.CancellationToken);
+            throw new InvalidOperationException("store failed");
+        });
+        storage.EnqueueLoad(async () =>
+        {
+            Interlocked.Increment(ref loadCalls);
+            firstRestoreStarted.TrySetResult();
+            await failFirstRestore.Task.WaitAsync(TestContext.Current.CancellationToken);
+            throw new InvalidOperationException("first restore failed");
+        });
+        storage.EnqueueLoad(async () =>
+        {
+            Interlocked.Increment(ref loadCalls);
+            secondRestoreStarted.TrySetResult();
+            await finishSecondRestore.Task.WaitAsync(TestContext.Current.CancellationToken);
+            return CreateLoadResponseWithPending(transactionId, timestamp, tm, sequenceId: 1, value: 42, etag: "restored-etag");
+        });
+        storage.EnqueueLoad(() =>
+        {
+            Interlocked.Increment(ref loadCalls);
+            return Task.FromResult(CreateLoadResponseWithPending(transactionId, timestamp, tm, sequenceId: 1, value: 42, etag: "restored-etag-extra"));
+        });
+        storage.EnqueueStore(call =>
+        {
+            Assert.Equal(1, call.CommitUpTo);
+            return Task.FromResult("confirmed-etag");
+        });
+
+        var scheduler = new ControlledTaskScheduler();
+        var test = Task.Factory.StartNew(async () =>
+        {
+            var queue = CreateQueue(storage, deactivate: static () => { }, participant, new NoOpTimerManager());
+            queue.SetStorageBatch(CreateDirtyBatch());
+
+            var work = queue.StartStorageWorkAsync();
+            await firstStoreStarted.Task.WaitAsync(TestContext.Current.CancellationToken);
+            failFirstStore.TrySetResult();
+            await firstRestoreStarted.Task.WaitAsync(TestContext.Current.CancellationToken);
+
+            var waiter1 = queue.Ready(Guid.NewGuid());
+            var waiter2 = queue.Ready(Guid.NewGuid());
+
+            failFirstRestore.TrySetResult();
+            await Assert.ThrowsAsync<InvalidOperationException>(() => work);
+            await secondRestoreStarted.Task.WaitAsync(TestContext.Current.CancellationToken);
+
+            finishSecondRestore.TrySetResult();
+            await Task.WhenAll(waiter1, waiter2).WaitAsync(TestContext.Current.CancellationToken);
+
+            Assert.Equal(2, Volatile.Read(ref loadCalls));
+            Assert.Equal(1, queue.CommitQueueCount);
+
+            await queue.NotifyOfConfirm(transactionId, timestamp).WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            Assert.Equal(0, queue.CommitQueueCount);
+            queue.GetCommittedState(out var committedState, out var committedSeq);
+            Assert.Equal(1, committedSeq);
+            Assert.Equal(42, committedState.Value);
+            await queue.StopAsync(TestContext.Current.CancellationToken);
+        }, TestContext.Current.CancellationToken, TaskCreationOptions.None, scheduler).Unwrap();
+
+        await scheduler.RunUntilCompletedAsync(test, TestContext.Current.CancellationToken);
+    }
+
+    [Fact]
+    public async Task OverlappingAbortAndRestore_SerializesRecoveryWithoutDuplicateCommitQueueEntries()
+    {
+        var transactionId = Guid.NewGuid();
+        var timestamp = DateTime.UtcNow;
+        var participant = new ParticipantId("resource", null!, ParticipantId.Role.Resource);
+        var tm = new ParticipantId("tm", new TestGrainReference(GrainId.Create("test", "tm"), new NoOpTransactionManagerExtension()), ParticipantId.Role.Manager);
+        var storage = new CoordinatedTransactionalStateStorage();
+
+        var firstLoadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishFirstLoad = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondLoadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishSecondLoad = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        storage.EnqueueLoad(async () =>
+        {
+            firstLoadStarted.TrySetResult();
+            await finishFirstLoad.Task.WaitAsync(TestContext.Current.CancellationToken);
+            return CreateLoadResponseWithPending(transactionId, timestamp, tm, sequenceId: 1, value: 77, etag: "restored-etag-1");
+        });
+        storage.EnqueueLoad(async () =>
+        {
+            secondLoadStarted.TrySetResult();
+            await finishSecondLoad.Task.WaitAsync(TestContext.Current.CancellationToken);
+            return CreateLoadResponseWithPending(transactionId, timestamp, tm, sequenceId: 1, value: 77, etag: "restored-etag-2");
+        });
+
+        var scheduler = new ControlledTaskScheduler();
+        var test = Task.Factory.StartNew(async () =>
+        {
+            var queue = CreateQueue(storage, deactivate: static () => { }, participant, new NoOpTimerManager());
+            queue.SetStorageBatch(CreateDirtyBatch());
+
+            var recovery1 = queue.InvokeAbortAndRestoreAsync(TransactionalStatus.UnknownException, new InvalidOperationException("first"), storageOutcomeInDoubt: false);
+            await firstLoadStarted.Task.WaitAsync(TestContext.Current.CancellationToken);
+
+            var readyWait = queue.Ready(Guid.NewGuid());
+            var recovery2 = queue.InvokeAbortAndRestoreAsync(TransactionalStatus.UnknownException, new InvalidOperationException("second"), storageOutcomeInDoubt: false);
+            Assert.False(secondLoadStarted.Task.IsCompleted);
+
+            finishFirstLoad.TrySetResult();
+            await recovery1.WaitAsync(TestContext.Current.CancellationToken);
+            await secondLoadStarted.Task.WaitAsync(TestContext.Current.CancellationToken);
+            Assert.False(readyWait.IsCompleted);
+
+            finishSecondLoad.TrySetResult();
+            await Task.WhenAll(recovery2, readyWait).WaitAsync(TestContext.Current.CancellationToken);
+
+            Assert.Equal(1, queue.CommitQueueCount);
+            Assert.Equal("restored-etag-2", queue.CurrentStorageBatch.ETag);
+            await queue.StopAsync(TestContext.Current.CancellationToken);
+        }, TestContext.Current.CancellationToken, TaskCreationOptions.None, scheduler).Unwrap();
+
+        await scheduler.RunUntilCompletedAsync(test, TestContext.Current.CancellationToken);
+    }
+
+    [Fact]
+    public async Task StorageConflictWhileReadyRecoveryBlocked_DeactivatesImmediatelyAndPreservesInDoubtOutcome()
+    {
+        var transactionId = Guid.NewGuid();
+        var timestamp = DateTime.UtcNow;
+        var participant = new ParticipantId("resource", new TestGrainReference(GrainId.Create("test", "resource"), new NoOpTransactionalResourceExtension()), ParticipantId.Role.Resource | ParticipantId.Role.Manager);
+        var remoteResource = new RecordingCancelResourceExtension();
+        var otherParticipant = new ParticipantId("other", new TestGrainReference(GrainId.Create("test", "other"), remoteResource), ParticipantId.Role.Resource);
+        var tm = new ParticipantId("tm", new TestGrainReference(GrainId.Create("test", "tm"), new NoOpTransactionManagerExtension()), ParticipantId.Role.Manager);
+        var storage = new CoordinatedTransactionalStateStorage();
+
+        var readyLoadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishReadyLoad = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var storeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failStore = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var conflictLoadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishConflictLoad = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        storage.EnqueueLoad(() => Task.FromException<TransactionalStorageLoadResponse<TestState>>(new InvalidOperationException("initial load failed")));
+        storage.EnqueueLoad(async () =>
+        {
+            readyLoadStarted.TrySetResult();
+            await finishReadyLoad.Task.WaitAsync(TestContext.Current.CancellationToken);
+            return CreateLoadResponseWithPending(transactionId, timestamp.AddMilliseconds(10), tm, sequenceId: 1, value: 10, etag: "ready-etag");
+        });
+        storage.EnqueueLoad(async () =>
+        {
+            conflictLoadStarted.TrySetResult();
+            await finishConflictLoad.Task.WaitAsync(TestContext.Current.CancellationToken);
+            return CreateLoadResponseWithPending(transactionId, timestamp.AddMilliseconds(10), tm, sequenceId: 1, value: 10, etag: "conflict-etag");
+        });
+        storage.EnqueueStore(async _ =>
+        {
+            storeStarted.TrySetResult();
+            await failStore.Task.WaitAsync(TestContext.Current.CancellationToken);
+            throw new InconsistentStateException("etag mismatch");
+        });
+
+        var deactivateCount = 0;
+        var deactivated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var scheduler = new ControlledTaskScheduler();
+        var test = Task.Factory.StartNew(async () =>
+        {
+            var queue = CreateQueue(
+                storage,
+                () =>
+                {
+                    deactivateCount++;
+                    deactivated.TrySetResult();
+                },
+                participant,
+                new NoOpTimerManager());
+            await Assert.ThrowsAsync<InvalidOperationException>(queue.NotifyOfRestore);
+
+            var readyWait = queue.Ready(Guid.NewGuid());
+            await readyLoadStarted.Task.WaitAsync(TestContext.Current.CancellationToken);
+
+            var localRecord = new TransactionRecord<TestState>
+            {
+                TransactionId = Guid.NewGuid(),
+                Timestamp = timestamp,
+                Role = CommitRole.LocalCommit,
+                SequenceNumber = 2,
+                State = new TestState { Value = 99 },
+                NumberWrites = 1,
+                WaitCount = 1,
+                WaitingSince = DateTime.UtcNow,
+                WriteParticipants = [participant, otherParticipant],
+                PromiseForTA = new TaskCompletionSource<TransactionalStatus>(TaskCreationOptions.RunContinuationsAsynchronously),
+            };
+            await queue.EnqueueCommit(localRecord);
+            queue.SetStorageBatch(CreateDirtyBatch());
+
+            var storeWork = queue.StartStorageWorkAsync();
+            await storeStarted.Task.WaitAsync(TestContext.Current.CancellationToken);
+            bool? replacementFollowUpSuccess = null;
+            queue.CurrentStorageBatch.FollowUpAction(success => replacementFollowUpSuccess = success);
+            failStore.TrySetResult();
+
+            await deactivated.Task.WaitAsync(TestContext.Current.CancellationToken);
+            await Assert.ThrowsAsync<InconsistentStateException>(() => localRecord.PromiseForTA.Task.WaitAsync(TestContext.Current.CancellationToken));
+            Assert.False(conflictLoadStarted.Task.IsCompleted);
+            Assert.Equal(0, remoteResource.CancelCalls);
+
+            finishReadyLoad.TrySetResult();
+            await conflictLoadStarted.Task.WaitAsync(TestContext.Current.CancellationToken);
+            Assert.Equal(false, replacementFollowUpSuccess);
+            Assert.False(readyWait.IsCompleted);
+
+            finishConflictLoad.TrySetResult();
+            await Task.WhenAll(readyWait, storeWork).WaitAsync(TestContext.Current.CancellationToken);
+
+            Assert.Equal(1, deactivateCount);
+            Assert.Equal(0, remoteResource.CancelCalls);
+            Assert.Equal(1, queue.CommitQueueCount);
+            Assert.Equal("conflict-etag", queue.CurrentStorageBatch.ETag);
+            await queue.StopAsync(TestContext.Current.CancellationToken);
+        }, TestContext.Current.CancellationToken, TaskCreationOptions.None, scheduler).Unwrap();
+
+        await scheduler.RunUntilCompletedAsync(test, TestContext.Current.CancellationToken);
+    }
+
+    [Fact]
+    public async Task OverlappingRecoveryWhenPredecessorFails_ContinuesAndRestoresOnce()
+    {
+        var transactionId = Guid.NewGuid();
+        var timestamp = DateTime.UtcNow;
+        var participant = new ParticipantId("resource", null!, ParticipantId.Role.Resource);
+        var tm = new ParticipantId("tm", new TestGrainReference(GrainId.Create("test", "tm"), new NoOpTransactionManagerExtension()), ParticipantId.Role.Manager);
+        var storage = new CoordinatedTransactionalStateStorage();
+
+        var firstLoadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failFirstLoad = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondLoadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishSecondLoad = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        storage.EnqueueLoad(async () =>
+        {
+            firstLoadStarted.TrySetResult();
+            await failFirstLoad.Task.WaitAsync(TestContext.Current.CancellationToken);
+            throw new InvalidOperationException("first recovery failed");
+        });
+        storage.EnqueueLoad(async () =>
+        {
+            secondLoadStarted.TrySetResult();
+            await finishSecondLoad.Task.WaitAsync(TestContext.Current.CancellationToken);
+            return CreateLoadResponseWithPending(transactionId, timestamp, tm, sequenceId: 1, value: 55, etag: "restored-after-fault");
+        });
+
+        var scheduler = new ControlledTaskScheduler();
+        var test = Task.Factory.StartNew(async () =>
+        {
+            var queue = CreateQueue(storage, deactivate: static () => { }, participant, new NoOpTimerManager());
+            queue.SetStorageBatch(CreateDirtyBatch());
+
+            var recovery1 = queue.InvokeAbortAndRestoreAsync(TransactionalStatus.UnknownException, new InvalidOperationException("first"), storageOutcomeInDoubt: false);
+            await firstLoadStarted.Task.WaitAsync(TestContext.Current.CancellationToken);
+
+            var recovery2 = queue.InvokeAbortAndRestoreAsync(TransactionalStatus.UnknownException, new InvalidOperationException("second"), storageOutcomeInDoubt: false);
+            var waiter = queue.Ready(Guid.NewGuid());
+            Assert.False(secondLoadStarted.Task.IsCompleted);
+
+            failFirstLoad.TrySetResult();
+            await Assert.ThrowsAsync<InvalidOperationException>(() => recovery1);
+            await secondLoadStarted.Task.WaitAsync(TestContext.Current.CancellationToken);
+
+            finishSecondLoad.TrySetResult();
+            await Task.WhenAll(recovery2, waiter).WaitAsync(TestContext.Current.CancellationToken);
+
+            Assert.Equal(1, queue.CommitQueueCount);
+            Assert.Equal("restored-after-fault", queue.CurrentStorageBatch.ETag);
+            await queue.StopAsync(TestContext.Current.CancellationToken);
+        }, TestContext.Current.CancellationToken, TaskCreationOptions.None, scheduler).Unwrap();
+
+        await scheduler.RunUntilCompletedAsync(test, TestContext.Current.CancellationToken);
+    }
+
+    [Fact]
+    public async Task SharedReplacementRecoveryFails_FaultsBothWaitersAndNextReadyRecoversOnce()
+    {
+        var transactionId = Guid.NewGuid();
+        var timestamp = DateTime.UtcNow;
+        var participant = new ParticipantId("resource", null!, ParticipantId.Role.Resource);
+        var tm = new ParticipantId("tm", new TestGrainReference(GrainId.Create("test", "tm"), new NoOpTransactionManagerExtension()), ParticipantId.Role.Manager);
+        var storage = new CoordinatedTransactionalStateStorage();
+
+        var firstLoadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failFirstLoad = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondLoadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failSecondLoad = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var loadCalls = 0;
+        storage.EnqueueLoad(async () =>
+        {
+            Interlocked.Increment(ref loadCalls);
+            firstLoadStarted.TrySetResult();
+            await failFirstLoad.Task.WaitAsync(TestContext.Current.CancellationToken);
+            throw new InvalidOperationException("first restore failed");
+        });
+        storage.EnqueueLoad(async () =>
+        {
+            Interlocked.Increment(ref loadCalls);
+            secondLoadStarted.TrySetResult();
+            await failSecondLoad.Task.WaitAsync(TestContext.Current.CancellationToken);
+            throw new InvalidOperationException("shared restore failed");
+        });
+        storage.EnqueueLoad(() =>
+        {
+            Interlocked.Increment(ref loadCalls);
+            return Task.FromResult(CreateLoadResponseWithPending(transactionId, timestamp, tm, sequenceId: 1, value: 88, etag: "restored-third"));
+        });
+
+        var scheduler = new ControlledTaskScheduler();
+        var test = Task.Factory.StartNew(async () =>
+        {
+            var queue = CreateQueue(storage, deactivate: static () => { }, participant, new NoOpTimerManager());
+            queue.SetStorageBatch(CreateDirtyBatch());
+
+            var initialRestore = queue.NotifyOfRestore();
+            await firstLoadStarted.Task.WaitAsync(TestContext.Current.CancellationToken);
+
+            var waiter1 = queue.Ready(Guid.NewGuid());
+            var waiter2 = queue.Ready(Guid.NewGuid());
+
+            failFirstLoad.TrySetResult();
+            await Assert.ThrowsAsync<InvalidOperationException>(() => initialRestore);
+            await secondLoadStarted.Task.WaitAsync(TestContext.Current.CancellationToken);
+
+            failSecondLoad.TrySetResult();
+            var ex1 = await Assert.ThrowsAsync<InvalidOperationException>(() => waiter1);
+            var ex2 = await Assert.ThrowsAsync<InvalidOperationException>(() => waiter2);
+            Assert.Equal("shared restore failed", ex1.Message);
+            Assert.Equal("shared restore failed", ex2.Message);
+            Assert.Equal(2, Volatile.Read(ref loadCalls));
+
+            await queue.Ready(Guid.NewGuid()).WaitAsync(TestContext.Current.CancellationToken);
+            Assert.Equal(3, Volatile.Read(ref loadCalls));
+            Assert.Equal(1, queue.CommitQueueCount);
+            Assert.Equal("restored-third", queue.CurrentStorageBatch.ETag);
+            await queue.StopAsync(TestContext.Current.CancellationToken);
+        }, TestContext.Current.CancellationToken, TaskCreationOptions.None, scheduler).Unwrap();
+
+        await scheduler.RunUntilCompletedAsync(test, TestContext.Current.CancellationToken);
+    }
+
     private static async Task RunStoreFailureCyclesAsync(
         TestTransactionQueue queue,
         ScriptedTransactionalStateStorage storage,
@@ -978,12 +1342,39 @@ public class TransactionQueueStorageWorkTests
             pendingStates: Array.Empty<PendingTransactionState<TestState>>());
     }
 
+    private static TransactionalStorageLoadResponse<TestState> CreateLoadResponseWithPending(
+        Guid transactionId,
+        DateTime timestamp,
+        ParticipantId transactionManager,
+        long sequenceId,
+        int value,
+        string etag)
+    {
+        return new TransactionalStorageLoadResponse<TestState>(
+            etag,
+            committedState: new TestState(),
+            committedSequenceId: 0,
+            new TransactionalStateMetaData { TimeStamp = timestamp },
+            pendingStates:
+            [
+                new PendingTransactionState<TestState>
+                {
+                    SequenceId = sequenceId,
+                    TransactionId = transactionId.ToString(),
+                    TimeStamp = timestamp,
+                    TransactionManager = transactionManager,
+                    State = new TestState { Value = value },
+                }
+            ]);
+    }
+
     private sealed class TestTransactionQueue : TransactionQueue<TestState>
     {
         private static readonly MethodInfo StorageWorkMethod = typeof(TransactionQueue<TestState>).GetMethod("StorageWork", BindingFlags.Instance | BindingFlags.NonPublic)!;
         private static readonly MethodInfo AbortAndRestoreMethod = typeof(TransactionQueue<TestState>).GetMethod("AbortAndRestore", BindingFlags.Instance | BindingFlags.NonPublic)!;
         private static readonly FieldInfo ConfirmationWorkerField = typeof(TransactionQueue<TestState>).GetField("confirmationWorker", BindingFlags.Instance | BindingFlags.NonPublic)!;
         private static readonly FieldInfo StorageWorkerField = typeof(TransactionQueue<TestState>).GetField("storageWorker", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        private static readonly FieldInfo CommitQueueField = typeof(TransactionQueue<TestState>).GetField("commitQueue", BindingFlags.Instance | BindingFlags.NonPublic)!;
 
         public TestTransactionQueue(
             IOptions<TransactionalStateOptions> options,
@@ -1019,6 +1410,8 @@ public class TransactionQueueStorageWorkTests
             => (Task)AbortAndRestoreMethod.Invoke(this, new object?[] { status, exception, storageOutcomeInDoubt })!;
 
         public Task WaitForBackgroundWorkAsync() => ((BatchWorker)StorageWorkerField.GetValue(this)!).WaitForCurrentWorkToBeServiced();
+
+        public int CommitQueueCount => ((CommitQueue<TestState>)CommitQueueField.GetValue(this)!).Count;
 
         public Task WaitForLockWorkAsync() => ((BatchWorker)typeof(ReadWriteLock<TestState>)
             .GetField("lockWorker", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(RWLock)!).WaitForCurrentWorkToBeServiced();
@@ -1162,6 +1555,65 @@ public class TransactionQueueStorageWorkTests
         public Task Abort(string resourceId, Guid transactionId) => throw new NotSupportedException();
         public Task Cancel(string resourceId, Guid transactionId, DateTime timeStamp, TransactionalStatus status) => throw new NotSupportedException();
         public Task Prepare(string resourceId, Guid transactionId, AccessCounter accessCount, DateTime timeStamp, ParticipantId transactionManager) => throw new NotSupportedException();
+        public ValueTask<T?> InvokeMethodAsync<T>(GrainReference reference, IInvokable request, InvokeMethodOptions options) => throw new NotSupportedException();
+        public ValueTask InvokeMethodAsync(GrainReference reference, IInvokable request, InvokeMethodOptions options) => throw new NotSupportedException();
+        public void InvokeMethod(GrainReference reference, IInvokable request, InvokeMethodOptions options) => throw new NotSupportedException();
+    }
+
+    private sealed class NoOpTransactionalResourceExtension : IGrainReferenceRuntime, ITransactionalResourceExtension
+    {
+        public object Cast(IAddressable grain, Type interfaceType)
+        {
+            Assert.Equal(typeof(ITransactionalResourceExtension), interfaceType);
+            return this;
+        }
+
+        public Task<TransactionalStatus> CommitReadOnly(string resourceId, Guid transactionId, AccessCounter accessCount, DateTime timeStamp) => Task.FromResult(TransactionalStatus.Ok);
+        public Task Abort(string resourceId, Guid transactionId) => Task.CompletedTask;
+        public Task Cancel(string resourceId, Guid transactionId, DateTime timeStamp, TransactionalStatus status) => Task.CompletedTask;
+        public Task Confirm(string resourceId, Guid transactionId, DateTime timeStamp) => Task.CompletedTask;
+        public Task Prepare(string resourceId, Guid transactionId, AccessCounter accessCount, DateTime timeStamp, ParticipantId transactionManager) => Task.CompletedTask;
+        public ValueTask<T?> InvokeMethodAsync<T>(GrainReference reference, IInvokable request, InvokeMethodOptions options) => throw new NotSupportedException();
+        public ValueTask InvokeMethodAsync(GrainReference reference, IInvokable request, InvokeMethodOptions options) => throw new NotSupportedException();
+        public void InvokeMethod(GrainReference reference, IInvokable request, InvokeMethodOptions options) => throw new NotSupportedException();
+    }
+
+    private sealed class RecordingCancelResourceExtension : IGrainReferenceRuntime, ITransactionalResourceExtension
+    {
+        public int CancelCalls { get; private set; }
+
+        public object Cast(IAddressable grain, Type interfaceType)
+        {
+            Assert.Equal(typeof(ITransactionalResourceExtension), interfaceType);
+            return this;
+        }
+
+        public Task<TransactionalStatus> CommitReadOnly(string resourceId, Guid transactionId, AccessCounter accessCount, DateTime timeStamp) => Task.FromResult(TransactionalStatus.Ok);
+        public Task Abort(string resourceId, Guid transactionId) => Task.CompletedTask;
+        public Task Cancel(string resourceId, Guid transactionId, DateTime timeStamp, TransactionalStatus status)
+        {
+            CancelCalls++;
+            return Task.CompletedTask;
+        }
+
+        public Task Confirm(string resourceId, Guid transactionId, DateTime timeStamp) => Task.CompletedTask;
+        public Task Prepare(string resourceId, Guid transactionId, AccessCounter accessCount, DateTime timeStamp, ParticipantId transactionManager) => Task.CompletedTask;
+        public ValueTask<T?> InvokeMethodAsync<T>(GrainReference reference, IInvokable request, InvokeMethodOptions options) => throw new NotSupportedException();
+        public ValueTask InvokeMethodAsync(GrainReference reference, IInvokable request, InvokeMethodOptions options) => throw new NotSupportedException();
+        public void InvokeMethod(GrainReference reference, IInvokable request, InvokeMethodOptions options) => throw new NotSupportedException();
+    }
+
+    private sealed class NoOpTransactionManagerExtension : IGrainReferenceRuntime, ITransactionManagerExtension
+    {
+        public object Cast(IAddressable grain, Type interfaceType)
+        {
+            Assert.Equal(typeof(ITransactionManagerExtension), interfaceType);
+            return this;
+        }
+
+        public Task<TransactionalStatus> PrepareAndCommit(string resourceId, Guid transactionId, AccessCounter accessCount, DateTime timeStamp, List<ParticipantId> writeResources, int totalResources) => throw new NotSupportedException();
+        public Task Prepared(string resourceId, Guid transactionId, DateTime timeStamp, ParticipantId resource, TransactionalStatus status) => Task.CompletedTask;
+        public Task Ping(string resourceId, Guid transactionId, DateTime timeStamp, ParticipantId resource) => Task.CompletedTask;
         public ValueTask<T?> InvokeMethodAsync<T>(GrainReference reference, IInvokable request, InvokeMethodOptions options) => throw new NotSupportedException();
         public ValueTask InvokeMethodAsync(GrainReference reference, IInvokable request, InvokeMethodOptions options) => throw new NotSupportedException();
         public void InvokeMethod(GrainReference reference, IInvokable request, InvokeMethodOptions options) => throw new NotSupportedException();
