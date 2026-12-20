@@ -185,6 +185,122 @@ public class FaultInjectionAzureTableTransactionStateStorageTests
         Assert.Equal(TableTransactionActionType.UpdateReplace, committedSeq3Action.ActionType);
     }
 
+    [Fact]
+    public async Task Store_ConsecutiveReplaceAndCancel_RefreshesCachedRowETags()
+    {
+        var events = new List<string>();
+        var table = new RecordingTableClient(events)
+        {
+            PersistTransactions = true,
+            EnforceRowETags = true,
+        };
+        var injector = new RecordingFaultInjector(events);
+        var storage = CreateStorage(table, injector);
+
+        var initial = await storage.Load();
+        var timestamp = DateTime.UtcNow;
+        var firstETag = await storage.Store(
+            initial.ETag,
+            new TransactionalStateMetaData { TimeStamp = timestamp.AddMilliseconds(2) },
+            [
+                CreatePendingState(1, timestamp, "v1"),
+                CreatePendingState(2, timestamp.AddMilliseconds(1), "v2"),
+                CreatePendingState(3, timestamp.AddMilliseconds(2), "v3"),
+            ],
+            commitUpTo: null,
+            abortAfter: null);
+
+        var loaded = await storage.Load();
+        Assert.Equal(firstETag, loaded.ETag);
+
+        var secondETag = await storage.Store(
+            loaded.ETag,
+            new TransactionalStateMetaData { TimeStamp = timestamp.AddMilliseconds(10) },
+            [CreatePendingState(3, timestamp.AddMilliseconds(10), "v3-replaced")],
+            commitUpTo: null,
+            abortAfter: 1);
+
+        var thirdETag = await storage.Store(
+            secondETag,
+            new TransactionalStateMetaData { TimeStamp = timestamp.AddMilliseconds(20) },
+            [],
+            commitUpTo: null,
+            abortAfter: 1);
+
+        var reloaded = await storage.Load();
+        Assert.Equal(thirdETag, reloaded.ETag);
+        var remaining = Assert.Single(reloaded.PendingStates);
+        Assert.Equal(1, remaining.SequenceId);
+        Assert.Equal("v1", remaining.State.Value);
+    }
+
+    [Fact]
+    public async Task Store_SplitBatchCancelAndReplaceFailsSecondPhysicalBatch_ReloadPreservesCommittedAndResumes()
+    {
+        var events = new List<string>();
+        var table = new RecordingTableClient(events)
+        {
+            PersistTransactions = true,
+            EnforceRowETags = true,
+        };
+        var injector = new RecordingFaultInjector(events);
+        var storage = CreateStorage(table, injector);
+
+        var initial = await storage.Load();
+        var timestamp = DateTime.UtcNow;
+        var initialStates = Enumerable.Range(1, 105)
+            .Select(seq => CreatePendingState(seq, timestamp.AddMilliseconds(seq), $"v{seq}"))
+            .ToList();
+        var seededETag = await storage.Store(
+            initial.ETag,
+            new TransactionalStateMetaData { TimeStamp = timestamp.AddMilliseconds(105) },
+            initialStates,
+            commitUpTo: 1,
+            abortAfter: null);
+
+        var batchesBeforeSplit = table.SubmittedTransactions.Count;
+        table.FailTransactionNumber = batchesBeforeSplit + 2;
+
+        var replacement = CreatePendingState(105, timestamp.AddMilliseconds(200), "v105-replaced");
+        await Assert.ThrowsAsync<RequestFailedException>(() => storage.Store(
+            seededETag,
+            new TransactionalStateMetaData { TimeStamp = timestamp.AddMilliseconds(200) },
+            [replacement],
+            commitUpTo: null,
+            abortAfter: 2));
+
+        Assert.Equal(batchesBeforeSplit + 2, table.SubmittedTransactions.Count);
+
+        table.FailTransactionNumber = null;
+        var reloaded = await storage.Load();
+        Assert.Equal(1, reloaded.CommittedSequenceId);
+        Assert.Equal("v1", reloaded.CommittedState.Value);
+        Assert.Contains(reloaded.PendingStates, ps => ps.SequenceId == 2 && ps.State.Value == "v2");
+
+        await storage.Store(
+            reloaded.ETag,
+            new TransactionalStateMetaData { TimeStamp = timestamp.AddMilliseconds(201) },
+            [replacement],
+            commitUpTo: null,
+            abortAfter: 2);
+
+        var final = await storage.Load();
+        Assert.Equal(1, final.CommittedSequenceId);
+        Assert.Equal("v1", final.CommittedState.Value);
+        Assert.Collection(
+            final.PendingStates,
+            ps =>
+            {
+                Assert.Equal(2, ps.SequenceId);
+                Assert.Equal("v2", ps.State.Value);
+            },
+            ps =>
+            {
+                Assert.Equal(105, ps.SequenceId);
+                Assert.Equal("v105-replaced", ps.State.Value);
+            });
+    }
+
     private static PendingTransactionState<TestState> CreatePendingState(long sequenceId, DateTime timestamp, string value) => new()
     {
         SequenceId = sequenceId,
@@ -356,7 +472,15 @@ public class FaultInjectionAzureTableTransactionStateStorageTests
 
     private sealed class RecordingTableClient(List<string> events) : TableClient
     {
+        private readonly Dictionary<string, TableEntity> _durableEntities = new(StringComparer.Ordinal);
+
         public override string Name => "transactional-state";
+
+        public bool PersistTransactions { get; set; }
+
+        public bool EnforceRowETags { get; set; }
+
+        public int? FailTransactionNumber { get; set; }
 
         public int QueryCallCount { get; private set; }
 
@@ -374,6 +498,15 @@ public class FaultInjectionAzureTableTransactionStateStorageTests
         {
             cancellationToken.ThrowIfCancellationRequested();
             QueryCallCount++;
+            if (PersistTransactions && typeof(T) == typeof(TableEntity))
+            {
+                var values = _durableEntities.Values
+                    .OrderBy(entity => entity.RowKey, StringComparer.Ordinal)
+                    .Select(entity => (T)(object)CloneEntity(entity, entity.ETag))
+                    .ToList();
+                return AsyncPageable<T>.FromPages([Page<T>.FromValues(values, null, new StubResponse(default))]);
+            }
+
             var page = Page<T>.FromValues([], null, new StubResponse(default));
             return AsyncPageable<T>.FromPages([page]);
         }
@@ -384,8 +517,10 @@ public class FaultInjectionAzureTableTransactionStateStorageTests
         {
             cancellationToken.ThrowIfCancellationRequested();
             events.Add("storage");
-            var etag = new ETag($"etag-{SubmittedTransactions.Count + 1}");
-            var actions = transactionActions
+            var rawActions = transactionActions.ToList();
+            var transactionNumber = SubmittedTransactions.Count + 1;
+            var etag = new ETag($"etag-{transactionNumber}");
+            var actions = rawActions
                 .Select(action => new SubmittedAction(
                     action.ActionType,
                     action.Entity.RowKey,
@@ -396,11 +531,93 @@ public class FaultInjectionAzureTableTransactionStateStorageTests
                             ?? string.Empty))
                 .ToList();
             SubmittedTransactions.Add(actions);
+
+            if (FailTransactionNumber == transactionNumber)
+            {
+                throw new RequestFailedException(500, $"Injected failure for batch {transactionNumber}.");
+            }
+
+            if (PersistTransactions)
+            {
+                if (rawActions.Select(action => action.Entity.RowKey).Distinct(StringComparer.Ordinal).Count() != rawActions.Count)
+                {
+                    throw new RequestFailedException(400, "Duplicate RowKey in transaction.");
+                }
+
+                if (EnforceRowETags)
+                {
+                    foreach (var action in rawActions)
+                    {
+                        if (action.ActionType is TableTransactionActionType.UpdateReplace or TableTransactionActionType.Delete)
+                        {
+                            if (!_durableEntities.TryGetValue(action.Entity.RowKey, out var existing))
+                            {
+                                throw new RequestFailedException(404, $"Entity {action.Entity.RowKey} not found.");
+                            }
+
+                            if (action.ETag != default && action.ETag != ETag.All && action.ETag != existing.ETag)
+                            {
+                                throw new RequestFailedException(412, $"ETag mismatch for {action.Entity.RowKey}.");
+                            }
+                        }
+                    }
+                }
+
+                foreach (var action in rawActions)
+                {
+                    if (action.ActionType == TableTransactionActionType.Delete)
+                    {
+                        _durableEntities.Remove(action.Entity.RowKey);
+                    }
+                    else
+                    {
+                        _durableEntities[action.Entity.RowKey] = CloneEntity(action.Entity, etag);
+                    }
+                }
+            }
+
             IReadOnlyList<Response> responses = actions
                 .Select(_ => (Response)new StubResponse(etag))
                 .ToList();
             return Task.FromResult(
                 Response.FromValue(responses, new StubResponse(default)));
+        }
+
+        private static TableEntity CloneEntity(ITableEntity source, ETag etag)
+        {
+            var copy = new TableEntity(source.PartitionKey, source.RowKey)
+            {
+                ETag = etag,
+                Timestamp = source.Timestamp,
+            };
+
+            if (source is TableEntity tableEntity)
+            {
+                foreach (var (key, value) in tableEntity)
+                {
+                    if (key is not ("PartitionKey" or "RowKey" or "Timestamp" or "odata.etag"))
+                    {
+                        copy[key] = value;
+                    }
+                }
+            }
+            else
+            {
+                foreach (var property in source.GetType().GetProperties())
+                {
+                    if (property.CanRead
+                        && property.Name is not (nameof(ITableEntity.PartitionKey)
+                            or nameof(ITableEntity.RowKey)
+                            or nameof(ITableEntity.Timestamp)
+                            or nameof(ITableEntity.ETag))
+                        && property.GetValue(source) is { } value)
+                    {
+                        copy[property.Name] = value;
+                    }
+                }
+            }
+
+            return copy;
         }
 
         public override Task<Response<TableItem>> CreateIfNotExistsAsync(

@@ -1067,9 +1067,15 @@ public class TransactionQueueStorageWorkTests
 
         var t2 = DateTime.UtcNow;
         var t3 = t2.AddMilliseconds(20);
+        var t3b = t2.AddMilliseconds(30);
         var t4 = t2.AddMilliseconds(40);
+        var tLater = t2.AddMilliseconds(50);
+        var tNullManager = t2.AddMilliseconds(100);
         var txB = Guid.NewGuid();
         var txC = Guid.NewGuid();
+        var txC2 = Guid.NewGuid();
+        var txNull = Guid.NewGuid();
+        var txLater = Guid.NewGuid();
         var txD = Guid.NewGuid();
 
         var backingStorage = new InMemoryPendingTransactionalStateStorage();
@@ -1081,13 +1087,39 @@ public class TransactionQueueStorageWorkTests
             TransactionManager = tmC,
             State = new TestState { Value = 30 },
         });
+        // A pending record with a null manager reference must be ignored without advancing the timestamp bound.
         backingStorage.SeedPending(new PendingTransactionState<TestState>
         {
             SequenceId = 2,
+            TransactionId = txNull.ToString(),
+            TimeStamp = tNullManager,
+            TransactionManager = default,
+            State = new TestState { Value = 999 },
+        });
+        backingStorage.SeedPending(new PendingTransactionState<TestState>
+        {
+            SequenceId = 3,
+            TransactionId = txC2.ToString(),
+            TimeStamp = t3b,
+            TransactionManager = tmC,
+            State = new TestState { Value = 35 },
+        });
+        backingStorage.SeedPending(new PendingTransactionState<TestState>
+        {
+            SequenceId = 4,
             TransactionId = txB.ToString(),
             TimeStamp = t2,
             TransactionManager = tmB,
             State = new TestState { Value = 20 },
+        });
+        // A higher-sequence record after the stale record must also be truncated rather than recovered.
+        backingStorage.SeedPending(new PendingTransactionState<TestState>
+        {
+            SequenceId = 5,
+            TransactionId = txLater.ToString(),
+            TimeStamp = tLater,
+            TransactionManager = tmB,
+            State = new TestState { Value = 50 },
         });
 
         var scheduler = new ControlledTaskScheduler();
@@ -1097,19 +1129,20 @@ public class TransactionQueueStorageWorkTests
             await queue1.NotifyOfRestore();
             await queue1.WaitForBackgroundWorkAsync();
 
-            Assert.Equal(1, queue1.CommitQueueCount);
+            Assert.Equal(2, queue1.CommitQueueCount);
             queue1.GetCommittedState(out _, out var stableSeq);
-            Assert.Equal(1, stableSeq);
-            Assert.DoesNotContain(backingStorage.PendingStates, ps => ps.SequenceId == 2);
+            Assert.Equal(3, stableSeq);
+            Assert.DoesNotContain(backingStorage.PendingStates, ps => ps.SequenceId >= 4);
 
             await queue1.NotifyOfConfirm(txC, t3).WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            await queue1.NotifyOfConfirm(txC2, t3b).WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
             await queue1.WaitForBackgroundWorkAsync();
 
-            Assert.Equal(1, backingStorage.CommittedSequenceId);
-            Assert.Equal(30, backingStorage.CommittedState.Value);
+            Assert.Equal(3, backingStorage.CommittedSequenceId);
+            Assert.Equal(35, backingStorage.CommittedState.Value);
             await queue1.StopAsync(TestContext.Current.CancellationToken);
 
-            // Re-restoring after confirmation must not revive the discarded stale record.
+            // Re-restoring after confirmation must not revive the discarded stale suffix.
             var queue2 = CreateQueue(backingStorage, deactivate: static () => { }, participant, new NoOpTimerManager());
             await queue2.NotifyOfRestore();
             await queue2.WaitForBackgroundWorkAsync();
@@ -1120,7 +1153,7 @@ public class TransactionQueueStorageWorkTests
                 TransactionId = txD,
                 Timestamp = t4,
                 Role = CommitRole.RemoteCommit,
-                SequenceNumber = 2,
+                SequenceNumber = 4,
                 State = new TestState { Value = 40 },
                 NumberWrites = 1,
                 TransactionManager = tmD,
@@ -1130,7 +1163,7 @@ public class TransactionQueueStorageWorkTests
             await queue2.NotifyOfConfirm(txD, t4).WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
             await queue2.WaitForBackgroundWorkAsync();
 
-            Assert.Equal(2, backingStorage.CommittedSequenceId);
+            Assert.Equal(4, backingStorage.CommittedSequenceId);
             Assert.Equal(40, backingStorage.CommittedState.Value);
             await queue2.StopAsync(TestContext.Current.CancellationToken);
         }, TestContext.Current.CancellationToken, TaskCreationOptions.None, scheduler).Unwrap();

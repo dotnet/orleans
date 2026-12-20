@@ -765,7 +765,9 @@ namespace Orleans.Transactions.State
                 {
                     if (pr.TimeStamp < lastRecoveredTimestamp)
                     {
-                        LogDebugDiscardStalePrepareRecord(pr.SequenceId, pr.TransactionId, new(pr.TimeStamp), new(lastRecoveredTimestamp));
+                        // Stop at the first timestamp inversion: Cancel truncates the storage suffix from this
+                        // sequence onward, and no later record behind a stale sequence can already have voted OK.
+                        LogWarningDiscardStalePrepareRecord(pr.SequenceId, pr.TransactionId, new(pr.TimeStamp), new(lastRecoveredTimestamp));
                         this.storageBatch.Cancel(pr.SequenceId);
                         break;
                     }
@@ -1446,8 +1448,9 @@ namespace Orleans.Transactions.State
             {
                 var entry = commitQueue[i];
                 // NotifyOfCancel already cancels the root at `from`, and other callers abort an unprepared LocalCommit.
-                // Only cancel cascaded remote writers; read-only entries have no prepare and can share a prior sequence.
-                if (i > from && entry.Role == CommitRole.RemoteCommit && entry.NumberWrites > 0)
+                // Cancel only the first cascaded remote writer since Cancel truncates the entire suffix; read-only
+                // entries have no prepare and can share a prior sequence.
+                if (!cancelStorage && i > from && entry.Role == CommitRole.RemoteCommit && entry.NumberWrites > 0)
                 {
                     this.storageBatch.Cancel(entry.SequenceNumber);
                     cancelStorage = true;
@@ -1595,10 +1598,10 @@ namespace Orleans.Transactions.State
         private partial void LogDebugRecoverTwoPhaseCommit(string transactionId);
 
         [LoggerMessage(
-            Level = LogLevel.Debug,
-            Message = "Discard stale prepare record v{SequenceId} {TransactionId} ({Timestamp} < {LastRecoveredTimestamp})"
+            Level = LogLevel.Warning,
+            Message = "Discard stale prepare record v{SequenceId} {TransactionId} and subsequent pending records ({Timestamp} < {LastRecoveredTimestamp})"
         )]
-        private partial void LogDebugDiscardStalePrepareRecord(long sequenceId, string transactionId, DateTimeLogRecord timestamp, DateTimeLogRecord lastRecoveredTimestamp);
+        private partial void LogWarningDiscardStalePrepareRecord(long sequenceId, string transactionId, DateTimeLogRecord timestamp, DateTimeLogRecord lastRecoveredTimestamp);
 
         [LoggerMessage(
             Level = LogLevel.Debug,

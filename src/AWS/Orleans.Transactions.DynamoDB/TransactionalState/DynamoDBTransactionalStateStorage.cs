@@ -179,9 +179,22 @@ public partial class DynamoDBTransactionalStateStorage<TState> : ITransactionalS
             var obsoleteBefore = commitUpTo ?? key.CommittedSequenceId;
             if (abortAfter.HasValue && states.Count != 0)
             {
+                HashSet<long>? replacedSequences = null;
+                if (statesToPrepare is { Count: > 0 })
+                {
+                    foreach (var state in statesToPrepare)
+                    {
+                        if (state.SequenceId > abortAfter.Value && state.SequenceId >= obsoleteBefore)
+                        {
+                            replacedSequences ??= new HashSet<long>();
+                            replacedSequences.Add(state.SequenceId);
+                        }
+                    }
+                }
+
                 for (var i = states.Count - 1; i >= 0 && states[i].Key > abortAfter.Value; i--)
                 {
-                    if (WillReplaceState(statesToPrepare, states[i].Key, obsoleteBefore))
+                    if (replacedSequences?.Contains(states[i].Key) is true)
                     {
                         continue;
                     }
@@ -490,24 +503,6 @@ public partial class DynamoDBTransactionalStateStorage<TState> : ITransactionalS
         }
 
         return itemSize;
-    }
-
-    private static bool WillReplaceState(List<PendingTransactionState<TState>>? statesToPrepare, long sequenceId, long obsoleteBefore)
-    {
-        if (statesToPrepare is null || sequenceId < obsoleteBefore)
-        {
-            return false;
-        }
-
-        foreach (var state in statesToPrepare)
-        {
-            if (state.SequenceId == sequenceId)
-            {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     private bool FindState(long sequenceId, out int pos)

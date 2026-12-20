@@ -123,13 +123,7 @@ namespace Orleans.Transactions
         }
 
         public StorageBatch(TransactionalStorageLoadResponse<TState> loadresponse)
-            : this(
-                loadresponse.Metadata,
-                loadresponse.ETag,
-                loadresponse.CommittedSequenceId,
-                loadresponse.PendingStates.Count > 0
-                    ? Math.Max(loadresponse.CommittedSequenceId, loadresponse.PendingStates.Max(ps => ps.SequenceId))
-                    : loadresponse.CommittedSequenceId)
+            : this(loadresponse.Metadata, loadresponse.ETag, loadresponse.CommittedSequenceId, loadresponse.PendingStates.LastOrDefault()?.SequenceId ?? loadresponse.CommittedSequenceId)
         {
         }
 

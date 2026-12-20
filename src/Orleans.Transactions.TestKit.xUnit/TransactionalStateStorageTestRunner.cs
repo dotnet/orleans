@@ -96,6 +96,13 @@ namespace Orleans.Transactions.TestKit.xUnit
             return base.ShrinkingBatch();
         }
 
+        /// <inheritdoc cref="TransactionalStateStorageTestRunner{TState}.AbortAfterAndReplaceWithGap"/>
+        [Fact]
+        public override Task AbortAfterAndReplaceWithGap()
+        {
+            return base.AbortAfterAndReplaceWithGap();
+        }
+
         /// <inheritdoc cref="TransactionalStateStorageTestRunner{TState}.PrepareMany(int)"/>
         [Theory]
         [InlineData(99)]
