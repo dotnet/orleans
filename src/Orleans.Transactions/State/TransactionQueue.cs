@@ -1015,28 +1015,6 @@ namespace Orleans.Transactions.State
 
             async Task AbortAndRestoreCore(Task previousReadyTask, TransactionalStatus status, Exception? exception, bool storageOutcomeInDoubt)
             {
-                var deactivationRequested = false;
-                if (status == TransactionalStatus.StorageConflict && !previousReadyTask.IsCompleted)
-                {
-                    var conflictTransactionIds = AreRecoveryCorrelationEventsEnabled()
-                        ? CaptureTransactionIds()
-                        : ImmutableArray<Guid>.Empty;
-                    RequestDeactivation(failCounter + 1, conflictTransactionIds);
-                }
-
-                if (!previousReadyTask.IsCompleted)
-                {
-                    try
-                    {
-                        await previousReadyTask;
-                    }
-                    catch
-                    {
-                        // The previous recovery's callers still observe its failure; this recovery must continue.
-                        // Waiting prevents overlapping restores from duplicating prepared commitQueue entries.
-                    }
-                }
-
                 var transactionIds = AreRecoveryCorrelationEventsEnabled()
                     ? CaptureTransactionIds()
                     : ImmutableArray<Guid>.Empty;
@@ -1048,32 +1026,43 @@ namespace Orleans.Transactions.State
                     transactionIds,
                     diagnosticIdentity);
 
-                List<Task> pending =
-                [
-                    RWLock.AbortExecutingTransactions(
-                        exception,
-                        TransactionDiagnosticEvents.LockBreakReason.StorageRecovery)
-                ];
-                this.RWLock.AbortQueuedTransactions();
-
-                foreach (var entry in commitQueue.Elements)
+                var deactivationRequested = false;
+                if (!previousReadyTask.IsCompleted)
                 {
-                    if (storageOutcomeInDoubt)
+                    var batchBeforeWait = this.storageBatch;
+                    if (status == TransactionalStatus.StorageConflict)
                     {
-                        // The storage write may have committed before the exception surfaced, or a later action may
-                        // have failed after the write completed. Do not send abort/cancel messages from stale
-                        // in-memory state; restore from storage and let recovery confirm or abort.
-                        CompleteInDoubtEntryLocally(entry, status, exception);
+                        // Do not wait for a blocked recovery before requesting deactivation on an ETag conflict.
+                        // The reported count is provisional if the predecessor has not incremented failCounter yet.
+                        RequestDeactivation(failCounter + 1, transactionIds);
                     }
-                    else
+
+                    try
                     {
-                        pending.Add(NotifyOfAbort(entry, status, exception: exception));
+                        // Notify locally blocked locks and queue entries before waiting on a blocked restore so
+                        // they do not stall behind it, while preserving remote-abort suppression for in-doubt writes.
+                        await AbortLocalStateAsync();
+
+                        try
+                        {
+                            await previousReadyTask;
+                        }
+                        catch
+                        {
+                            // The previous recovery's callers still observe its failure; this recovery must continue.
+                            // Waiting prevents overlapping restores from duplicating prepared commitQueue entries.
+                        }
+                    }
+                    finally
+                    {
+                        if (batchBeforeWait is not null && !ReferenceEquals(batchBeforeWait, this.storageBatch))
+                        {
+                            batchBeforeWait.Complete(success: false);
+                        }
                     }
                 }
 
-                commitQueue.Clear();
-
-                await Task.WhenAll(pending);
+                await AbortLocalStateAsync();
                 var failureCount = ++failCounter;
                 if (!deactivationRequested && (failureCount >= 10 || status == TransactionalStatus.StorageConflict))
                 {
@@ -1091,6 +1080,36 @@ namespace Orleans.Transactions.State
                     storageOutcomeInDoubt,
                     transactionIds,
                     diagnosticIdentity);
+
+                async Task AbortLocalStateAsync()
+                {
+                    List<Task> pending =
+                    [
+                        RWLock.AbortExecutingTransactions(
+                            exception,
+                            TransactionDiagnosticEvents.LockBreakReason.StorageRecovery)
+                    ];
+                    this.RWLock.AbortQueuedTransactions();
+
+                    foreach (var entry in commitQueue.Elements)
+                    {
+                        if (storageOutcomeInDoubt)
+                        {
+                            // The storage write may have committed before the exception surfaced, or a later action may
+                            // have failed after the write completed. Do not send abort/cancel messages from stale
+                            // in-memory state; restore from storage and let recovery confirm or abort.
+                            CompleteInDoubtEntryLocally(entry, status, exception);
+                        }
+                        else
+                        {
+                            pending.Add(NotifyOfAbort(entry, status, exception: exception));
+                        }
+                    }
+
+                    commitQueue.Clear();
+
+                    await Task.WhenAll(pending);
+                }
 
                 void RequestDeactivation(int failureCount, ImmutableArray<Guid> deactivationTransactionIds)
                 {

@@ -1003,15 +1003,17 @@ public class TransactionQueueStorageWorkTests
             var recovery1 = queue.InvokeAbortAndRestoreAsync(TransactionalStatus.UnknownException, new InvalidOperationException("first"), storageOutcomeInDoubt: false);
             await firstLoadStarted.Task.WaitAsync(TestContext.Current.CancellationToken);
 
+            var readyWait = queue.Ready(Guid.NewGuid());
             var recovery2 = queue.InvokeAbortAndRestoreAsync(TransactionalStatus.UnknownException, new InvalidOperationException("second"), storageOutcomeInDoubt: false);
             Assert.False(secondLoadStarted.Task.IsCompleted);
 
             finishFirstLoad.TrySetResult();
             await recovery1.WaitAsync(TestContext.Current.CancellationToken);
             await secondLoadStarted.Task.WaitAsync(TestContext.Current.CancellationToken);
+            Assert.False(readyWait.IsCompleted);
 
             finishSecondLoad.TrySetResult();
-            await recovery2.WaitAsync(TestContext.Current.CancellationToken);
+            await Task.WhenAll(recovery2, readyWait).WaitAsync(TestContext.Current.CancellationToken);
 
             Assert.Equal(1, queue.CommitQueueCount);
             Assert.Equal("restored-etag-2", queue.CurrentStorageBatch.ETag);
@@ -1096,20 +1098,23 @@ public class TransactionQueueStorageWorkTests
 
             var storeWork = queue.StartStorageWorkAsync();
             await storeStarted.Task.WaitAsync(TestContext.Current.CancellationToken);
+            bool? replacementFollowUpSuccess = null;
+            queue.CurrentStorageBatch.FollowUpAction(success => replacementFollowUpSuccess = success);
             failStore.TrySetResult();
 
             await deactivated.Task.WaitAsync(TestContext.Current.CancellationToken);
+            await Assert.ThrowsAsync<InconsistentStateException>(() => localRecord.PromiseForTA.Task.WaitAsync(TestContext.Current.CancellationToken));
             Assert.False(conflictLoadStarted.Task.IsCompleted);
             Assert.Equal(0, remoteResource.CancelCalls);
 
             finishReadyLoad.TrySetResult();
             await conflictLoadStarted.Task.WaitAsync(TestContext.Current.CancellationToken);
+            Assert.Equal(false, replacementFollowUpSuccess);
             Assert.False(readyWait.IsCompleted);
 
             finishConflictLoad.TrySetResult();
             await Task.WhenAll(readyWait, storeWork).WaitAsync(TestContext.Current.CancellationToken);
 
-            await Assert.ThrowsAsync<InconsistentStateException>(() => localRecord.PromiseForTA.Task.WaitAsync(TestContext.Current.CancellationToken));
             Assert.Equal(1, deactivateCount);
             Assert.Equal(0, remoteResource.CancelCalls);
             Assert.Equal(1, queue.CommitQueueCount);
