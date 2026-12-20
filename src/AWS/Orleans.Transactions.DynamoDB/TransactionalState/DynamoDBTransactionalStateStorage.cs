@@ -175,12 +175,31 @@ public partial class DynamoDBTransactionalStateStorage<TState> : ITransactionalS
             // these operations must commit in sequence, but not necessarily atomically
             // so we can split this up if needed
 
-            // first, clean up aborted records
+            // first, clean up aborted records that are not replaced in this store
+            var obsoleteBefore = commitUpTo ?? key.CommittedSequenceId;
             if (abortAfter.HasValue && states.Count != 0)
             {
-                while (states.Count > 0 && states[states.Count - 1].Key > abortAfter)
+                HashSet<long>? replacedSequences = null;
+                if (statesToPrepare is { Count: > 0 })
                 {
-                    var entity = states[states.Count - 1].Value;
+                    foreach (var state in statesToPrepare)
+                    {
+                        if (state.SequenceId > abortAfter.Value && state.SequenceId >= obsoleteBefore)
+                        {
+                            replacedSequences ??= new HashSet<long>();
+                            replacedSequences.Add(state.SequenceId);
+                        }
+                    }
+                }
+
+                for (var i = states.Count - 1; i >= 0 && states[i].Key > abortAfter.Value; i--)
+                {
+                    if (replacedSequences?.Contains(states[i].Key) is true)
+                    {
+                        continue;
+                    }
+
+                    var entity = states[i].Value;
                     var delete = new Amazon.DynamoDBv2.Model.Delete
                     {
                         TableName = this.tableName,
@@ -201,13 +220,12 @@ public partial class DynamoDBTransactionalStateStorage<TState> : ITransactionalS
                         entity.RowKey,
                         entity.StorageSize).ConfigureAwait(false);
 
-                    states.RemoveAt(states.Count - 1);
+                    states.RemoveAt(i);
                     LogTraceDeleteTransaction(entity.PartitionKey, entity.RowKey, entity.TransactionId);
                 }
             }
 
             // second, persist non-obsolete prepare records
-            var obsoleteBefore = commitUpTo ?? key.CommittedSequenceId;
             if (statesToPrepare != null)
                 foreach (var s in statesToPrepare)
                 {

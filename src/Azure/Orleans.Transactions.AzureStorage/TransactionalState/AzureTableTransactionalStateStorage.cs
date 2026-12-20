@@ -176,22 +176,40 @@ namespace Orleans.Transactions.AzureStorage
             // so we can split this up if needed
             var batchOperation = new BatchOperation(logger, key, table);
 
-            // first, clean up aborted records
+            // first, clean up aborted records that are not replaced in this store
+            var obsoleteBefore = commitUpTo.HasValue ? commitUpTo.Value : key.CommittedSequenceId;
             if (abortAfter.HasValue && states.Count != 0)
             {
-                while (states.Count > 0 && states[states.Count - 1].Key > abortAfter)
+                HashSet<long>? replacedSequences = null;
+                if (statesToPrepare is { Count: > 0 })
                 {
-                    var entity = states[states.Count - 1].Value;
+                    foreach (var state in statesToPrepare)
+                    {
+                        if (state.SequenceId > abortAfter.Value && state.SequenceId >= obsoleteBefore)
+                        {
+                            replacedSequences ??= new HashSet<long>();
+                            replacedSequences.Add(state.SequenceId);
+                        }
+                    }
+                }
+
+                for (var i = states.Count - 1; i >= 0 && states[i].Key > abortAfter.Value; i--)
+                {
+                    if (replacedSequences?.Contains(states[i].Key) is true)
+                    {
+                        continue;
+                    }
+
+                    var entity = states[i].Value;
                     await batchOperation.Add(new TableTransactionAction(TableTransactionActionType.Delete, entity.Entity, entity.ETag)).ConfigureAwait(false);
                     key.ETag = batchOperation.KeyETag;
-                    states.RemoveAt(states.Count - 1);
+                    states.RemoveAt(i);
 
                     LogTraceDeleteTransaction(partition, entity.RowKey);
                 }
             }
 
             // second, persist non-obsolete prepare records
-            var obsoleteBefore = commitUpTo.HasValue ? commitUpTo.Value : key.CommittedSequenceId;
             if (statesToPrepare != null)
                 foreach (var s in statesToPrepare)
                     if (s.SequenceId >= obsoleteBefore)
@@ -440,9 +458,12 @@ namespace Orleans.Transactions.AzureStorage
                         var batchResponse = await table.SubmitTransactionAsync(batchOperation).ConfigureAwait(false);
                         if (batchResponse?.Value is { Count: > 0 } responses)
                         {
-                            if (BatchHasKey && responses.Count > keyIndex && responses[keyIndex].Headers.ETag is { } etag)
+                            for (var i = 0; i < batchOperation.Count && i < responses.Count; i++)
                             {
-                                key.ETag = etag;
+                                if (responses[i].Headers.ETag is { } etag)
+                                {
+                                    batchOperation[i].Entity.ETag = etag;
+                                }
                             }
                         }
 

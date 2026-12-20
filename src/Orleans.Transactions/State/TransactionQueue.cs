@@ -758,10 +758,21 @@ namespace Orleans.Transactions.State
 
             // resume prepared transactions (not TM)
             var recoveredPendingCount = 0;
-            foreach (var pr in loadresponse.PendingStates.OrderBy(ps => ps.TimeStamp))
+            var lastRecoveredTimestamp = DateTime.MinValue;
+            foreach (var pr in loadresponse.PendingStates.OrderBy(ps => ps.SequenceId))
             {
                 if (pr.SequenceId > loadresponse.CommittedSequenceId && pr.TransactionManager.Reference != null)
                 {
+                    if (pr.TimeStamp < lastRecoveredTimestamp)
+                    {
+                        // Stop at the first timestamp inversion: Cancel truncates the storage suffix from this
+                        // sequence onward, and no later record behind a stale sequence can already have voted OK.
+                        LogWarningDiscardStalePrepareRecord(pr.SequenceId, pr.TransactionId, new(pr.TimeStamp), new(lastRecoveredTimestamp));
+                        this.storageBatch.Cancel(pr.SequenceId);
+                        break;
+                    }
+
+                    lastRecoveredTimestamp = pr.TimeStamp;
                     LogDebugRecoverTwoPhaseCommit(pr.TransactionId);
                     ParticipantId tm = pr.TransactionManager;
                     var transactionId = Guid.Parse(pr.TransactionId);
@@ -1431,12 +1442,27 @@ namespace Orleans.Transactions.State
         private async Task AbortCommits(TransactionalStatus status, int from = 0)
         {
             List<Task> pending = new List<Task>();
+            var cancelStorage = false;
             // emtpy the back of the commit queue, starting at specified position
             for (int i = from; i < commitQueue.Count; i++)
             {
-                pending.Add(NotifyOfAbort(commitQueue[i], i == from ? status : TransactionalStatus.CascadingAbort, exception: null));
+                var entry = commitQueue[i];
+                // NotifyOfCancel already cancels the root at `from`, and other callers abort an unprepared LocalCommit.
+                // Cancel only the first cascaded remote writer since Cancel truncates the entire suffix; read-only
+                // entries have no prepare and can share a prior sequence.
+                if (!cancelStorage && i > from && entry.Role == CommitRole.RemoteCommit && entry.NumberWrites > 0)
+                {
+                    this.storageBatch.Cancel(entry.SequenceNumber);
+                    cancelStorage = true;
+                }
+                pending.Add(NotifyOfAbort(entry, i == from ? status : TransactionalStatus.CascadingAbort, exception: null));
             }
             commitQueue.RemoveFromBack(commitQueue.Count - from);
+
+            if (cancelStorage)
+            {
+                this.storageWorker.Notify();
+            }
 
             pending.Add(this.RWLock.AbortExecutingTransactions(
                 exception: null,
@@ -1570,6 +1596,12 @@ namespace Orleans.Transactions.State
             Message = "Recover two-phase-commit {TransactionId}"
         )]
         private partial void LogDebugRecoverTwoPhaseCommit(string transactionId);
+
+        [LoggerMessage(
+            Level = LogLevel.Warning,
+            Message = "Discard stale prepare record v{SequenceId} {TransactionId} and subsequent pending records ({Timestamp} < {LastRecoveredTimestamp})"
+        )]
+        private partial void LogWarningDiscardStalePrepareRecord(long sequenceId, string transactionId, DateTimeLogRecord timestamp, DateTimeLogRecord lastRecoveredTimestamp);
 
         [LoggerMessage(
             Level = LogLevel.Debug,

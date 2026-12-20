@@ -58,6 +58,14 @@ namespace Orleans.Transactions.Abstractions
         /// rather than silently overwrite a different durable version. The exception type used to report a mismatch is
         /// provider-specific.
         /// <para>
+        /// When both <paramref name="abortAfter"/> and <paramref name="statesToPrepare"/> are supplied in the same call,
+        /// <paramref name="abortAfter"/> is logically applied before <paramref name="statesToPrepare"/>: existing pending
+        /// records with sequence numbers greater than <paramref name="abortAfter"/> that are not replaced by
+        /// <paramref name="statesToPrepare"/> are removed, while replacement records in <paramref name="statesToPrepare"/>
+        /// are persisted. Providers must coalesce or sequence operations so that no atomic batch contains conflicting
+        /// operations for the same record.
+        /// </para>
+        /// <para>
         /// Implementations may split an operation into provider-sized atomic batches. Those batches are applied in an
         /// order which preserves recoverability, but the <see cref="Store"/> call as a whole is not required to be
         /// atomic: if it throws, zero, some, or all requested changes may already be durable, including changes from

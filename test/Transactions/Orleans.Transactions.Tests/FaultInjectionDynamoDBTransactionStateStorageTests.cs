@@ -137,6 +137,148 @@ public class FaultInjectionDynamoDBTransactionStateStorageTests
     }
 
     [Fact]
+    public async Task Store_AbortAfterWithReplacementPrepare_EmitsSingleOperationPerRowKey()
+    {
+        var events = new List<string>();
+        using var client = new RecordingAmazonDynamoDBClient(events);
+        var injector = new RecordingFaultInjector(events);
+        var storage = CreateStorage(client, injector);
+
+        var loaded = await storage.Load();
+        var timestamp = DateTime.UtcNow;
+        var initialStates = new List<PendingTransactionState<TestState>>
+        {
+            CreatePendingState(1, timestamp, "v1"),
+            CreatePendingState(2, timestamp.AddMilliseconds(1), "v2"),
+            CreatePendingState(3, timestamp.AddMilliseconds(2), "v3"),
+        };
+        var firstETag = await storage.Store(
+            loaded.ETag,
+            new TransactionalStateMetaData { TimeStamp = timestamp.AddMilliseconds(2) },
+            initialStates,
+            commitUpTo: null,
+            abortAfter: null);
+
+        var replacement = CreatePendingState(3, timestamp.AddMilliseconds(10), "v3-new");
+        var secondETag = await storage.Store(
+            firstETag,
+            new TransactionalStateMetaData { TimeStamp = timestamp.AddMilliseconds(10) },
+            [replacement],
+            commitUpTo: null,
+            abortAfter: 1);
+
+        var secondItems = client.TransactWriteItemsCalls[1].TransactItems;
+        var secondRowKeys = secondItems.Select(GetRowKey).ToList();
+        Assert.Equal(secondRowKeys.Count, secondRowKeys.Distinct(StringComparer.Ordinal).Count());
+        var seq2Item = Assert.Single(secondItems, item => GetRowKey(item) == $"state_{2L:x16}");
+        Assert.NotNull(seq2Item.Delete);
+        var seq3Item = Assert.Single(secondItems, item => GetRowKey(item) == $"state_{3L:x16}");
+        Assert.NotNull(seq3Item.Put);
+        Assert.Contains("ETag = :currentETag", seq3Item.Put.ConditionExpression);
+
+        var thirdBatchPreparations = new List<PendingTransactionState<TestState>>
+        {
+            CreatePendingState(2, timestamp.AddMilliseconds(20), "v2-obsolete"),
+            CreatePendingState(3, timestamp.AddMilliseconds(21), "v3-commit"),
+        };
+        await storage.Store(
+            secondETag,
+            new TransactionalStateMetaData { TimeStamp = timestamp.AddMilliseconds(21) },
+            thirdBatchPreparations,
+            commitUpTo: 3,
+            abortAfter: 1);
+
+        var thirdItems = client.TransactWriteItemsCalls[2].TransactItems;
+        var thirdRowKeys = thirdItems.Select(GetRowKey).ToList();
+        Assert.Equal(thirdRowKeys.Count, thirdRowKeys.Distinct(StringComparer.Ordinal).Count());
+        var seq1Item = Assert.Single(thirdItems, item => GetRowKey(item) == $"state_{1L:x16}");
+        Assert.NotNull(seq1Item.Delete);
+        var committedSeq3Item = Assert.Single(thirdItems, item => GetRowKey(item) == $"state_{3L:x16}");
+        Assert.NotNull(committedSeq3Item.Put);
+        Assert.Contains("ETag = :currentETag", committedSeq3Item.Put.ConditionExpression);
+    }
+
+    [Fact]
+    public async Task Store_SplitBatchCancelAndReplaceFailsSecondPhysicalBatch_ReloadPreservesCommittedAndResumes()
+    {
+        var events = new List<string>();
+        using var client = new RecordingAmazonDynamoDBClient(events)
+        {
+            PersistTransactions = true,
+        };
+        var injector = new RecordingFaultInjector(events);
+        var storage = CreateStorage(client, injector);
+
+        var initial = await storage.Load();
+        var timestamp = DateTime.UtcNow;
+        var initialStates = Enumerable.Range(1, 105)
+            .Select(seq => CreatePendingState(seq, timestamp.AddMilliseconds(seq), $"v{seq}"))
+            .ToList();
+        var seededETag = await storage.Store(
+            initial.ETag,
+            new TransactionalStateMetaData { TimeStamp = timestamp.AddMilliseconds(105) },
+            initialStates,
+            commitUpTo: 1,
+            abortAfter: null);
+
+        var batchesBeforeSplit = client.TransactWriteItemsCalls.Count;
+        client.FailTransactionNumber = batchesBeforeSplit + 2;
+
+        var replacement = CreatePendingState(105, timestamp.AddMilliseconds(200), "v105-replaced");
+        await Assert.ThrowsAsync<AmazonDynamoDBException>(() => storage.Store(
+            seededETag,
+            new TransactionalStateMetaData { TimeStamp = timestamp.AddMilliseconds(200) },
+            [replacement],
+            commitUpTo: null,
+            abortAfter: 2));
+
+        Assert.Equal(batchesBeforeSplit + 2, client.TransactWriteItemsCalls.Count);
+
+        client.FailTransactionNumber = null;
+        var reloaded = await storage.Load();
+        Assert.Equal(1, reloaded.CommittedSequenceId);
+        Assert.Equal("v1", reloaded.CommittedState.Value);
+        Assert.Contains(reloaded.PendingStates, ps => ps.SequenceId == 2 && ps.State.Value == "v2");
+
+        await storage.Store(
+            reloaded.ETag,
+            new TransactionalStateMetaData { TimeStamp = timestamp.AddMilliseconds(201) },
+            [replacement],
+            commitUpTo: null,
+            abortAfter: 2);
+
+        var final = await storage.Load();
+        Assert.Equal(1, final.CommittedSequenceId);
+        Assert.Equal("v1", final.CommittedState.Value);
+        Assert.Collection(
+            final.PendingStates,
+            ps =>
+            {
+                Assert.Equal(2, ps.SequenceId);
+                Assert.Equal("v2", ps.State.Value);
+            },
+            ps =>
+            {
+                Assert.Equal(105, ps.SequenceId);
+                Assert.Equal("v105-replaced", ps.State.Value);
+            });
+    }
+
+    private static PendingTransactionState<TestState> CreatePendingState(long sequenceId, DateTime timestamp, string value) => new()
+    {
+        SequenceId = sequenceId,
+        TransactionId = Guid.NewGuid().ToString(),
+        TimeStamp = timestamp,
+        TransactionManager = new ParticipantId("tm", null!, ParticipantId.Role.Manager),
+        State = new TestState { Value = value },
+    };
+
+    private static string GetRowKey(TransactWriteItem item) =>
+        item.Put is not null
+            ? item.Put.Item[DynamoDBTransactionalStateConstants.ROW_KEY_PROPERTY_NAME].S
+            : item.Delete.Key[DynamoDBTransactionalStateConstants.ROW_KEY_PROPERTY_NAME].S;
+
+    [Fact]
     public void FactoryCreate_RegisteredNamedOptions_ReturnsWrapperFactoryWithoutStorageAccess()
     {
         using var services = CreateServices();
@@ -299,6 +441,12 @@ public class FaultInjectionDynamoDBTransactionStateStorageTests
                 ServiceURL = "http://127.0.0.1:65535",
             })
     {
+        private readonly Dictionary<(string PartitionKey, string RowKey), Dictionary<string, AttributeValue>> _items = [];
+
+        public bool PersistTransactions { get; set; }
+
+        public int? FailTransactionNumber { get; set; }
+
         public List<GetItemRequest> GetItemCalls { get; } = [];
 
         public List<QueryRequest> QueryCalls { get; } = [];
@@ -311,6 +459,18 @@ public class FaultInjectionDynamoDBTransactionStateStorageTests
         {
             cancellationToken.ThrowIfCancellationRequested();
             GetItemCalls.Add(request);
+            if (PersistTransactions
+                && request.Key.TryGetValue(DynamoDBTransactionalStateConstants.PARTITION_KEY_PROPERTY_NAME, out var pk)
+                && request.Key.TryGetValue(DynamoDBTransactionalStateConstants.ROW_KEY_PROPERTY_NAME, out var rk)
+                && _items.TryGetValue((pk.S, rk.S), out var item))
+            {
+                return Task.FromResult(new GetItemResponse
+                {
+                    Item = CloneItem(item),
+                    IsItemSet = true,
+                });
+            }
+
             return Task.FromResult(new GetItemResponse());
         }
 
@@ -320,6 +480,25 @@ public class FaultInjectionDynamoDBTransactionStateStorageTests
         {
             cancellationToken.ThrowIfCancellationRequested();
             QueryCalls.Add(request);
+            if (PersistTransactions
+                && request.ExpressionAttributeValues.TryGetValue(":partitionKey", out var pk)
+                && request.ExpressionAttributeValues.TryGetValue(":minRowKeyPrefix", out var minRk)
+                && request.ExpressionAttributeValues.TryGetValue(":maxRowKeyPrefix", out var maxRk))
+            {
+                var matching = _items
+                    .Where(entry => string.Equals(entry.Key.PartitionKey, pk.S, StringComparison.Ordinal)
+                        && string.CompareOrdinal(entry.Key.RowKey, minRk.S) >= 0
+                        && string.CompareOrdinal(entry.Key.RowKey, maxRk.S) <= 0)
+                    .OrderBy(entry => entry.Key.RowKey, StringComparer.Ordinal)
+                    .Select(entry => CloneItem(entry.Value))
+                    .ToList();
+                return Task.FromResult(new QueryResponse
+                {
+                    Items = matching,
+                    LastEvaluatedKey = [],
+                });
+            }
+
             return Task.FromResult(new QueryResponse
             {
                 Items = [],
@@ -334,7 +513,86 @@ public class FaultInjectionDynamoDBTransactionStateStorageTests
             cancellationToken.ThrowIfCancellationRequested();
             TransactWriteItemsCalls.Add(request);
             events.Add("storage");
+            var transactionNumber = TransactWriteItemsCalls.Count;
+            if (FailTransactionNumber == transactionNumber)
+            {
+                throw new AmazonDynamoDBException($"Injected failure for batch {transactionNumber}.");
+            }
+
+            if (PersistTransactions)
+            {
+                var seenKeys = new HashSet<(string PartitionKey, string RowKey)>();
+                foreach (var item in request.TransactItems)
+                {
+                    var ((partitionKey, rowKey), condition, values) = item.Put is not null
+                        ? ((item.Put.Item[DynamoDBTransactionalStateConstants.PARTITION_KEY_PROPERTY_NAME].S,
+                            item.Put.Item[DynamoDBTransactionalStateConstants.ROW_KEY_PROPERTY_NAME].S),
+                            item.Put.ConditionExpression,
+                            item.Put.ExpressionAttributeValues)
+                        : ((item.Delete.Key[DynamoDBTransactionalStateConstants.PARTITION_KEY_PROPERTY_NAME].S,
+                            item.Delete.Key[DynamoDBTransactionalStateConstants.ROW_KEY_PROPERTY_NAME].S),
+                            item.Delete.ConditionExpression,
+                            item.Delete.ExpressionAttributeValues);
+                    var key = (partitionKey, rowKey);
+
+                    if (!seenKeys.Add(key))
+                    {
+                        throw new AmazonDynamoDBException($"Duplicate item in transaction: {rowKey}.");
+                    }
+
+                    if (condition is not null && condition.Contains("attribute_not_exists", StringComparison.Ordinal))
+                    {
+                        if (_items.ContainsKey(key))
+                        {
+                            throw new AmazonDynamoDBException($"ConditionalCheckFailed: {rowKey} already exists.");
+                        }
+                    }
+                    else if (values is not null
+                        && values.TryGetValue(DynamoDBTransactionalStateConstants.CURRENT_ETAG_ALIAS, out var expectedEtag))
+                    {
+                        if (!_items.TryGetValue(key, out var existing)
+                            || !string.Equals(existing[DynamoDBTransactionalStateConstants.ETAG_PROPERTY_NAME].N, expectedEtag.N, StringComparison.Ordinal))
+                        {
+                            throw new AmazonDynamoDBException($"ConditionalCheckFailed: ETag mismatch for {rowKey}.");
+                        }
+                    }
+                }
+
+                foreach (var item in request.TransactItems)
+                {
+                    if (item.Put is not null)
+                    {
+                        var key = (item.Put.Item[DynamoDBTransactionalStateConstants.PARTITION_KEY_PROPERTY_NAME].S,
+                            item.Put.Item[DynamoDBTransactionalStateConstants.ROW_KEY_PROPERTY_NAME].S);
+                        _items[key] = CloneItem(item.Put.Item);
+                    }
+                    else if (item.Delete is not null)
+                    {
+                        var key = (item.Delete.Key[DynamoDBTransactionalStateConstants.PARTITION_KEY_PROPERTY_NAME].S,
+                            item.Delete.Key[DynamoDBTransactionalStateConstants.ROW_KEY_PROPERTY_NAME].S);
+                        _items.Remove(key);
+                    }
+                }
+            }
+
             return Task.FromResult(new TransactWriteItemsResponse());
+        }
+
+        private static Dictionary<string, AttributeValue> CloneItem(Dictionary<string, AttributeValue> source)
+        {
+            var copy = new Dictionary<string, AttributeValue>(source.Count, StringComparer.Ordinal);
+            foreach (var (key, value) in source)
+            {
+                copy[key] = value.B is not null
+                    ? new AttributeValue { B = new MemoryStream(value.B.ToArray()) }
+                    : value.S is not null
+                        ? new AttributeValue { S = value.S }
+                        : value.N is not null
+                            ? new AttributeValue { N = value.N }
+                            : value;
+            }
+
+            return copy;
         }
     }
 

@@ -67,6 +67,7 @@ namespace Orleans.Transactions
         // watermarks for commit, prepare, abort
         private long confirmUpTo;
         private long cancelAbove;
+        private long abortAfter;
         private readonly long cancelAboveStart;
 
         // prepare records
@@ -108,6 +109,7 @@ namespace Orleans.Transactions
             this.ETag = etag;
             this.confirmUpTo = confirmUpTo;
             this.cancelAbove = cancelAbove;
+            this.abortAfter = cancelAbove;
             this.cancelAboveStart = cancelAbove;
             this.followUpActions = new List<Action<bool>>();
             this.storeConditions = new List<Func<Task<bool>>>();
@@ -128,9 +130,15 @@ namespace Orleans.Transactions
         public async Task<string> Store(ITransactionalStateStorage<TState> storage)
         {
             List<PendingTransactionState<TState>> list = this.prepares.Values.ToList();
+            long effectiveAbortAfter = this.abortAfter;
+            while (effectiveAbortAfter < this.cancelAboveStart && this.prepares.ContainsKey(effectiveAbortAfter + 1))
+            {
+                effectiveAbortAfter++;
+            }
+
             return await storage.Store(ETag, this.MetaData, list,
                 (confirm > 0) ? confirmUpTo : (long?)null,
-                (cancelAbove < cancelAboveStart) ? cancelAbove : (long?)null);
+                (effectiveAbortAfter < cancelAboveStart) ? effectiveAbortAfter : (long?)null);
         }
 
         public void Complete(bool success)
@@ -186,11 +194,35 @@ namespace Orleans.Transactions
             cancel++;
             total++;
 
-            this.prepares.Remove(sequenceNumber);
+            if (this.prepares.Count > 0)
+            {
+                List<long>? toRemove = null;
+                foreach (var key in this.prepares.Keys)
+                {
+                    if (key >= sequenceNumber)
+                    {
+                        toRemove ??= new List<long>();
+                        toRemove.Add(key);
+                    }
+                }
+
+                if (toRemove is not null)
+                {
+                    foreach (var key in toRemove)
+                    {
+                        this.prepares.Remove(key);
+                    }
+                }
+            }
 
             if (cancelAbove > sequenceNumber - 1)
             {
                 cancelAbove = sequenceNumber - 1;
+            }
+
+            if (abortAfter > sequenceNumber - 1)
+            {
+                abortAfter = sequenceNumber - 1;
             }
         }
 

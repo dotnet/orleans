@@ -712,5 +712,49 @@ namespace Orleans.Transactions.TestKit
             AssertTState(loadresponse.PendingStates[0].State, expectedState4b);
         }
 
+        /// <summary>
+        /// Verifies that an <c>abortAfter</c> cutoff is logically applied before overlapping replacement prepares
+        /// without conflicting operations on the same sequence record.
+        /// </summary>
+        /// <returns>A task which represents the storage test.</returns>
+        public virtual async Task AbortAfterAndReplaceWithGap()
+        {
+            var stateStorage = await this.stateStorageFactory();
+            var loadresponse = await stateStorage.Load();
+            var etag = loadresponse.ETag;
+            var metadata = loadresponse.Metadata;
+
+            var expectedState1 = this.stateFactory(11);
+            var expectedState3b = this.stateFactory(33);
+            var expectedState3c = this.stateFactory(34);
+            var expectedState3d = this.stateFactory(35);
+            var pendingstate1 = MakePendingState(1, expectedState1, false);
+            var pendingstate2 = MakePendingState(2, this.stateFactory(22), false);
+            var pendingstate3a = MakePendingState(3, this.stateFactory(333), false);
+            var pendingstate3b = MakePendingState(3, expectedState3b, false);
+            var pendingstate3c = MakePendingState(3, expectedState3c, false);
+            var pendingstate3d = MakePendingState(3, expectedState3d, false);
+
+            etag = await stateStorage.Store(etag, metadata, new List<PendingTransactionState<TState>>() { pendingstate1, pendingstate2, pendingstate3a }, null, null);
+            etag = await stateStorage.Store(etag, metadata, new List<PendingTransactionState<TState>>() { pendingstate3b }, null, 1);
+
+            loadresponse = await stateStorage.Load();
+            loadresponse.CommittedSequenceId.Should().Be(0);
+            loadresponse.PendingStates.Count.Should().Be(2);
+            loadresponse.PendingStates[0].SequenceId.Should().Be(1);
+            AssertTState(loadresponse.PendingStates[0].State, expectedState1);
+            loadresponse.PendingStates[1].SequenceId.Should().Be(3);
+            loadresponse.PendingStates[1].TransactionId.Should().Be(pendingstate3b.TransactionId);
+            AssertTState(loadresponse.PendingStates[1].State, expectedState3b);
+
+            etag = await stateStorage.Store(loadresponse.ETag, loadresponse.Metadata, new List<PendingTransactionState<TState>>() { pendingstate3c }, null, 1);
+            _ = await stateStorage.Store(etag, loadresponse.Metadata, new List<PendingTransactionState<TState>>() { pendingstate3d }, 3, 1);
+
+            loadresponse = await stateStorage.Load();
+            loadresponse.CommittedSequenceId.Should().Be(3);
+            AssertTState(loadresponse.CommittedState, expectedState3d);
+            loadresponse.PendingStates.Count.Should().Be(0);
+        }
+
     }
 }
