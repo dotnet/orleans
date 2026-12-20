@@ -1058,16 +1058,19 @@ public class TransactionQueueStorageWorkTests
     }
 
     [Fact]
-    public async Task Restore_DiscardsStaleHigherSequenceRecordWithEarlierTimestamp()
+    public async Task Restore_DiscardsAndCancelsStaleHigherSequenceRecordWithEarlierTimestamp()
     {
         var participant = new ParticipantId("resource", null!, ParticipantId.Role.Resource);
         var tmB = new ParticipantId("tmB", new TestGrainReference(GrainId.Create("test", "tmB"), new NoOpTransactionManagerExtension()), ParticipantId.Role.Manager);
         var tmC = new ParticipantId("tmC", new TestGrainReference(GrainId.Create("test", "tmC"), new NoOpTransactionManagerExtension()), ParticipantId.Role.Manager);
+        var tmD = new ParticipantId("tmD", new TestGrainReference(GrainId.Create("test", "tmD"), new NoOpTransactionManagerExtension()), ParticipantId.Role.Manager);
 
         var t2 = DateTime.UtcNow;
         var t3 = t2.AddMilliseconds(20);
+        var t4 = t2.AddMilliseconds(40);
         var txB = Guid.NewGuid();
         var txC = Guid.NewGuid();
+        var txD = Guid.NewGuid();
 
         var backingStorage = new InMemoryPendingTransactionalStateStorage();
         backingStorage.SeedPending(new PendingTransactionState<TestState>
@@ -1090,20 +1093,293 @@ public class TransactionQueueStorageWorkTests
         var scheduler = new ControlledTaskScheduler();
         var test = Task.Factory.StartNew(async () =>
         {
+            var queue1 = CreateQueue(backingStorage, deactivate: static () => { }, participant, new NoOpTimerManager());
+            await queue1.NotifyOfRestore();
+            await queue1.WaitForBackgroundWorkAsync();
+
+            Assert.Equal(1, queue1.CommitQueueCount);
+            queue1.GetCommittedState(out _, out var stableSeq);
+            Assert.Equal(1, stableSeq);
+            Assert.DoesNotContain(backingStorage.PendingStates, ps => ps.SequenceId == 2);
+
+            await queue1.NotifyOfConfirm(txC, t3).WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            await queue1.WaitForBackgroundWorkAsync();
+
+            Assert.Equal(1, backingStorage.CommittedSequenceId);
+            Assert.Equal(30, backingStorage.CommittedState.Value);
+            await queue1.StopAsync(TestContext.Current.CancellationToken);
+
+            // Re-restoring after confirmation must not revive the discarded stale record.
+            var queue2 = CreateQueue(backingStorage, deactivate: static () => { }, participant, new NoOpTimerManager());
+            await queue2.NotifyOfRestore();
+            await queue2.WaitForBackgroundWorkAsync();
+            Assert.Equal(0, queue2.CommitQueueCount);
+
+            var recordD = new TransactionRecord<TestState>
+            {
+                TransactionId = txD,
+                Timestamp = t4,
+                Role = CommitRole.RemoteCommit,
+                SequenceNumber = 2,
+                State = new TestState { Value = 40 },
+                NumberWrites = 1,
+                TransactionManager = tmD,
+            };
+            await queue2.EnqueueCommit(recordD);
+            await queue2.StartStorageWorkAsync();
+            await queue2.NotifyOfConfirm(txD, t4).WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            await queue2.WaitForBackgroundWorkAsync();
+
+            Assert.Equal(2, backingStorage.CommittedSequenceId);
+            Assert.Equal(40, backingStorage.CommittedState.Value);
+            await queue2.StopAsync(TestContext.Current.CancellationToken);
+        }, TestContext.Current.CancellationToken, TaskCreationOptions.None, scheduler).Unwrap();
+
+        await scheduler.RunUntilCompletedAsync(test, TestContext.Current.CancellationToken);
+    }
+
+    [Fact]
+    public async Task StorageBatch_PrepareAfterCancel_PreservesAbortAfterAndCancelsHigherBufferedPrepares()
+    {
+        var tm = new ParticipantId("tm", new TestGrainReference(GrainId.Create("test", "tm"), new NoOpTransactionManagerExtension()), ParticipantId.Role.Manager);
+        var timestamp = DateTime.UtcNow;
+        var txNew = Guid.NewGuid();
+
+        var storage = new CoordinatedTransactionalStateStorage();
+        CoordinatedTransactionalStateStorage.StoreCall? firstStore = null;
+        CoordinatedTransactionalStateStorage.StoreCall? secondStore = null;
+        CoordinatedTransactionalStateStorage.StoreCall? thirdStore = null;
+        CoordinatedTransactionalStateStorage.StoreCall? fourthStore = null;
+        CoordinatedTransactionalStateStorage.StoreCall? fifthStore = null;
+        storage.EnqueueStore(call =>
+        {
+            firstStore = call;
+            return Task.FromResult("etag-1");
+        });
+        storage.EnqueueStore(call =>
+        {
+            secondStore = call;
+            return Task.FromResult("etag-2");
+        });
+        storage.EnqueueStore(call =>
+        {
+            thirdStore = call;
+            return Task.FromResult("etag-3");
+        });
+        storage.EnqueueStore(call =>
+        {
+            fourthStore = call;
+            return Task.FromResult("etag-4");
+        });
+        storage.EnqueueStore(call =>
+        {
+            fifthStore = call;
+            return Task.FromResult("etag-5");
+        });
+
+        var batch = new StorageBatch<TestState>(new TransactionalStateMetaData(), etag: "etag-0", confirmUpTo: 1, cancelAbove: 3);
+        batch.Cancel(2);
+        batch.Cancel(3);
+        batch.Prepare(3, txNew, timestamp, tm, new TestState { Value = 99 });
+
+        await batch.Store(storage);
+
+        Assert.NotNull(firstStore);
+        Assert.Equal(1, firstStore.AbortAfter);
+        var prepared = Assert.Single(firstStore.StatesToPrepare!);
+        Assert.Equal(3, prepared.SequenceId);
+        Assert.Equal(txNew.ToString(), prepared.TransactionId);
+
+        // Next batch inherits cancelAbove=3 from the replacement prepare, so cancelling seq=3 still emits abortAfter=2.
+        var nextBatch = new StorageBatch<TestState>(batch);
+        nextBatch.Cancel(3);
+        await nextBatch.Store(storage);
+
+        Assert.NotNull(secondStore);
+        Assert.Equal(2, secondStore.AbortAfter);
+        Assert.Empty(secondStore.StatesToPrepare!);
+
+        // Cancelling seq=2 in the same batch removes buffered prepares at seq >= 2.
+        var sameBatch = new StorageBatch<TestState>(new TransactionalStateMetaData(), etag: "etag-2", confirmUpTo: 1, cancelAbove: 1);
+        sameBatch.Prepare(2, Guid.NewGuid(), timestamp.AddMilliseconds(1), tm, new TestState { Value = 20 });
+        sameBatch.Prepare(3, Guid.NewGuid(), timestamp.AddMilliseconds(2), tm, new TestState { Value = 30 });
+        sameBatch.Cancel(2);
+        await sameBatch.Store(storage);
+
+        Assert.NotNull(thirdStore);
+        Assert.Null(thirdStore.AbortAfter);
+        Assert.Empty(thirdStore.StatesToPrepare!);
+
+        // Contiguous replacement advances abortAfter past replaced sequences to avoid redundant overlap.
+        var contiguousBatch = new StorageBatch<TestState>(new TransactionalStateMetaData(), etag: "etag-3", confirmUpTo: 1, cancelAbove: 3);
+        contiguousBatch.Cancel(2);
+        contiguousBatch.Cancel(3);
+        contiguousBatch.Prepare(2, Guid.NewGuid(), timestamp.AddMilliseconds(3), tm, new TestState { Value = 22 });
+        await contiguousBatch.Store(storage);
+
+        Assert.NotNull(fourthStore);
+        Assert.Equal(2, fourthStore.AbortAfter);
+        var replacedSeq2 = Assert.Single(fourthStore.StatesToPrepare!);
+        Assert.Equal(2, replacedSeq2.SequenceId);
+
+        var fullReplacementBatch = new StorageBatch<TestState>(new TransactionalStateMetaData(), etag: "etag-4", confirmUpTo: 1, cancelAbove: 2);
+        fullReplacementBatch.Cancel(2);
+        fullReplacementBatch.Prepare(2, Guid.NewGuid(), timestamp.AddMilliseconds(4), tm, new TestState { Value = 25 });
+        await fullReplacementBatch.Store(storage);
+
+        Assert.NotNull(fifthStore);
+        Assert.Null(fifthStore.AbortAfter);
+        var replacedFullSeq2 = Assert.Single(fifthStore.StatesToPrepare!);
+        Assert.Equal(2, replacedFullSeq2.SequenceId);
+    }
+
+    [Fact]
+    public async Task RemoteCancel_CascadesToQueuedRemoteWriter_CancelsBothInStorage()
+    {
+        var participant = new ParticipantId("resource", new TestGrainReference(GrainId.Create("test", "resource"), new NoOpTransactionalResourceExtension()), ParticipantId.Role.Resource);
+        var tmA = new ParticipantId("tmA", new TestGrainReference(GrainId.Create("test", "tmA"), new NoOpTransactionManagerExtension()), ParticipantId.Role.Manager);
+        var tmB = new ParticipantId("tmB", new TestGrainReference(GrainId.Create("test", "tmB"), new NoOpTransactionManagerExtension()), ParticipantId.Role.Manager);
+        var backingStorage = new InMemoryPendingTransactionalStateStorage();
+
+        var t1 = DateTime.UtcNow;
+        var t2 = t1.AddMilliseconds(10);
+        var txA = Guid.NewGuid();
+        var txB = Guid.NewGuid();
+
+        var scheduler = new ControlledTaskScheduler();
+        var test = Task.Factory.StartNew(async () =>
+        {
             var queue = CreateQueue(backingStorage, deactivate: static () => { }, participant, new NoOpTimerManager());
             await queue.NotifyOfRestore();
             await queue.WaitForBackgroundWorkAsync();
 
-            Assert.Equal(1, queue.CommitQueueCount);
-            queue.GetCommittedState(out _, out var stableSeq);
-            Assert.Equal(1, stableSeq);
+            var recordA = new TransactionRecord<TestState>
+            {
+                TransactionId = txA,
+                Timestamp = t1,
+                Role = CommitRole.RemoteCommit,
+                SequenceNumber = 1,
+                State = new TestState { Value = 10 },
+                NumberWrites = 1,
+                TransactionManager = tmA,
+            };
+            var recordB = new TransactionRecord<TestState>
+            {
+                TransactionId = txB,
+                Timestamp = t2,
+                Role = CommitRole.RemoteCommit,
+                SequenceNumber = 2,
+                State = new TestState { Value = 20 },
+                NumberWrites = 1,
+                TransactionManager = tmB,
+            };
 
-            await queue.NotifyOfCancel(txB, t2, TransactionalStatus.PresumedAbort);
-            await queue.NotifyOfConfirm(txC, t3).WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            await queue.EnqueueCommit(recordA);
+            await queue.EnqueueCommit(recordB);
+            await queue.StartStorageWorkAsync();
+            Assert.Equal(2, backingStorage.PendingStates.Count);
+
+            await queue.NotifyOfCancel(txA, t1, TransactionalStatus.PresumedAbort);
+            await queue.WaitForBackgroundWorkAsync();
+
+            Assert.Equal(0, queue.CommitQueueCount);
+            Assert.Empty(backingStorage.PendingStates);
+            await queue.StopAsync(TestContext.Current.CancellationToken);
+        }, TestContext.Current.CancellationToken, TaskCreationOptions.None, scheduler).Unwrap();
+
+        await scheduler.RunUntilCompletedAsync(test, TestContext.Current.CancellationToken);
+    }
+
+    [Fact]
+    public async Task CascadedAbortOverReadOnlyRemoteEntry_PreservesPrecedingWriterAndCancelsLaterWriter()
+    {
+        var participant = new ParticipantId("resource", new TestGrainReference(GrainId.Create("test", "resource"), new NoOpTransactionalResourceExtension()), ParticipantId.Role.Resource | ParticipantId.Role.Manager);
+        var otherParticipant = new ParticipantId("other", new TestGrainReference(GrainId.Create("test", "other"), new NoOpTransactionalResourceExtension()), ParticipantId.Role.Resource);
+        var tm0 = new ParticipantId("tm0", new TestGrainReference(GrainId.Create("test", "tm0"), new NoOpTransactionManagerExtension()), ParticipantId.Role.Manager);
+        var tmRO = new ParticipantId("tmRO", new TestGrainReference(GrainId.Create("test", "tmRO"), new NoOpTransactionManagerExtension()), ParticipantId.Role.Manager);
+        var tmW = new ParticipantId("tmW", new TestGrainReference(GrainId.Create("test", "tmW"), new NoOpTransactionManagerExtension()), ParticipantId.Role.Manager);
+        var backingStorage = new InMemoryPendingTransactionalStateStorage();
+
+        var t0 = DateTime.UtcNow;
+        var tA = t0.AddMilliseconds(10);
+        var tRO = t0.AddMilliseconds(20);
+        var tW = t0.AddMilliseconds(30);
+        var tx0 = Guid.NewGuid();
+        var txA = Guid.NewGuid();
+        var txRO = Guid.NewGuid();
+        var txW = Guid.NewGuid();
+
+        var scheduler = new ControlledTaskScheduler();
+        var test = Task.Factory.StartNew(async () =>
+        {
+            var queue = CreateQueue(backingStorage, deactivate: static () => { }, participant, new NoOpTimerManager());
+            await queue.NotifyOfRestore();
+            await queue.WaitForBackgroundWorkAsync();
+
+            var record0 = new TransactionRecord<TestState>
+            {
+                TransactionId = tx0,
+                Timestamp = t0,
+                Role = CommitRole.RemoteCommit,
+                SequenceNumber = 1,
+                State = new TestState { Value = 10 },
+                NumberWrites = 1,
+                TransactionManager = tm0,
+            };
+            var recordA = new TransactionRecord<TestState>
+            {
+                TransactionId = txA,
+                Timestamp = tA,
+                Role = CommitRole.LocalCommit,
+                SequenceNumber = 1,
+                State = new TestState { Value = 10 },
+                NumberWrites = 0,
+                WaitCount = 1,
+                WaitingSince = DateTime.UtcNow,
+                WriteParticipants = [otherParticipant],
+                PromiseForTA = new TaskCompletionSource<TransactionalStatus>(TaskCreationOptions.RunContinuationsAsynchronously),
+            };
+            var recordRO = new TransactionRecord<TestState>
+            {
+                TransactionId = txRO,
+                Timestamp = tRO,
+                Role = CommitRole.RemoteCommit,
+                SequenceNumber = 1,
+                State = new TestState { Value = 10 },
+                NumberWrites = 0,
+                TransactionManager = tmRO,
+            };
+            var recordW = new TransactionRecord<TestState>
+            {
+                TransactionId = txW,
+                Timestamp = tW,
+                Role = CommitRole.RemoteCommit,
+                SequenceNumber = 2,
+                State = new TestState { Value = 20 },
+                NumberWrites = 1,
+                TransactionManager = tmW,
+            };
+
+            await queue.EnqueueCommit(record0);
+            await queue.EnqueueCommit(recordA);
+            await queue.EnqueueCommit(recordRO);
+            await queue.EnqueueCommit(recordW);
+            await queue.StartStorageWorkAsync();
+            Assert.Equal(2, backingStorage.PendingStates.Count);
+
+            await queue.NotifyOfPrepared(txA, tA, otherParticipant, TransactionalStatus.BrokenLock);
+            Assert.Equal(TransactionalStatus.BrokenLock, await recordA.PromiseForTA.Task);
+            await queue.WaitForBackgroundWorkAsync();
+
+            Assert.Equal(1, queue.CommitQueueCount);
+            var remaining = Assert.Single(backingStorage.PendingStates);
+            Assert.Equal(1, remaining.SequenceId);
+
+            await queue.NotifyOfConfirm(tx0, t0).WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
             await queue.WaitForBackgroundWorkAsync();
 
             Assert.Equal(1, backingStorage.CommittedSequenceId);
-            Assert.Equal(30, backingStorage.CommittedState.Value);
+            Assert.Equal(10, backingStorage.CommittedState.Value);
             await queue.StopAsync(TestContext.Current.CancellationToken);
         }, TestContext.Current.CancellationToken, TaskCreationOptions.None, scheduler).Unwrap();
 

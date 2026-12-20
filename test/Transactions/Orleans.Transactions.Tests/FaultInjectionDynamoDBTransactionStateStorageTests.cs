@@ -137,6 +137,82 @@ public class FaultInjectionDynamoDBTransactionStateStorageTests
     }
 
     [Fact]
+    public async Task Store_AbortAfterWithReplacementPrepare_EmitsSingleOperationPerRowKey()
+    {
+        var events = new List<string>();
+        using var client = new RecordingAmazonDynamoDBClient(events);
+        var injector = new RecordingFaultInjector(events);
+        var storage = CreateStorage(client, injector);
+
+        var loaded = await storage.Load();
+        var timestamp = DateTime.UtcNow;
+        var initialStates = new List<PendingTransactionState<TestState>>
+        {
+            CreatePendingState(1, timestamp, "v1"),
+            CreatePendingState(2, timestamp.AddMilliseconds(1), "v2"),
+            CreatePendingState(3, timestamp.AddMilliseconds(2), "v3"),
+        };
+        var firstETag = await storage.Store(
+            loaded.ETag,
+            new TransactionalStateMetaData { TimeStamp = timestamp.AddMilliseconds(2) },
+            initialStates,
+            commitUpTo: null,
+            abortAfter: null);
+
+        var replacement = CreatePendingState(3, timestamp.AddMilliseconds(10), "v3-new");
+        var secondETag = await storage.Store(
+            firstETag,
+            new TransactionalStateMetaData { TimeStamp = timestamp.AddMilliseconds(10) },
+            [replacement],
+            commitUpTo: null,
+            abortAfter: 1);
+
+        var secondItems = client.TransactWriteItemsCalls[1].TransactItems;
+        var secondRowKeys = secondItems.Select(GetRowKey).ToList();
+        Assert.Equal(secondRowKeys.Count, secondRowKeys.Distinct(StringComparer.Ordinal).Count());
+        var seq2Item = Assert.Single(secondItems, item => GetRowKey(item) == $"state_{2L:x16}");
+        Assert.NotNull(seq2Item.Delete);
+        var seq3Item = Assert.Single(secondItems, item => GetRowKey(item) == $"state_{3L:x16}");
+        Assert.NotNull(seq3Item.Put);
+        Assert.Contains("ETag = :currentETag", seq3Item.Put.ConditionExpression);
+
+        var thirdBatchPreparations = new List<PendingTransactionState<TestState>>
+        {
+            CreatePendingState(2, timestamp.AddMilliseconds(20), "v2-obsolete"),
+            CreatePendingState(3, timestamp.AddMilliseconds(21), "v3-commit"),
+        };
+        await storage.Store(
+            secondETag,
+            new TransactionalStateMetaData { TimeStamp = timestamp.AddMilliseconds(21) },
+            thirdBatchPreparations,
+            commitUpTo: 3,
+            abortAfter: 1);
+
+        var thirdItems = client.TransactWriteItemsCalls[2].TransactItems;
+        var thirdRowKeys = thirdItems.Select(GetRowKey).ToList();
+        Assert.Equal(thirdRowKeys.Count, thirdRowKeys.Distinct(StringComparer.Ordinal).Count());
+        var seq1Item = Assert.Single(thirdItems, item => GetRowKey(item) == $"state_{1L:x16}");
+        Assert.NotNull(seq1Item.Delete);
+        var committedSeq3Item = Assert.Single(thirdItems, item => GetRowKey(item) == $"state_{3L:x16}");
+        Assert.NotNull(committedSeq3Item.Put);
+        Assert.Contains("ETag = :currentETag", committedSeq3Item.Put.ConditionExpression);
+    }
+
+    private static PendingTransactionState<TestState> CreatePendingState(long sequenceId, DateTime timestamp, string value) => new()
+    {
+        SequenceId = sequenceId,
+        TransactionId = Guid.NewGuid().ToString(),
+        TimeStamp = timestamp,
+        TransactionManager = new ParticipantId("tm", null!, ParticipantId.Role.Manager),
+        State = new TestState { Value = value },
+    };
+
+    private static string GetRowKey(TransactWriteItem item) =>
+        item.Put is not null
+            ? item.Put.Item[DynamoDBTransactionalStateConstants.ROW_KEY_PROPERTY_NAME].S
+            : item.Delete.Key[DynamoDBTransactionalStateConstants.ROW_KEY_PROPERTY_NAME].S;
+
+    [Fact]
     public void FactoryCreate_RegisteredNamedOptions_ReturnsWrapperFactoryWithoutStorageAccess()
     {
         using var services = CreateServices();

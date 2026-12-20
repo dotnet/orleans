@@ -175,12 +175,18 @@ public partial class DynamoDBTransactionalStateStorage<TState> : ITransactionalS
             // these operations must commit in sequence, but not necessarily atomically
             // so we can split this up if needed
 
-            // first, clean up aborted records
+            // first, clean up aborted records that are not replaced in this store
+            var obsoleteBefore = commitUpTo ?? key.CommittedSequenceId;
             if (abortAfter.HasValue && states.Count != 0)
             {
-                while (states.Count > 0 && states[states.Count - 1].Key > abortAfter)
+                for (var i = states.Count - 1; i >= 0 && states[i].Key > abortAfter.Value; i--)
                 {
-                    var entity = states[states.Count - 1].Value;
+                    if (WillReplaceState(statesToPrepare, states[i].Key, obsoleteBefore))
+                    {
+                        continue;
+                    }
+
+                    var entity = states[i].Value;
                     var delete = new Amazon.DynamoDBv2.Model.Delete
                     {
                         TableName = this.tableName,
@@ -201,13 +207,12 @@ public partial class DynamoDBTransactionalStateStorage<TState> : ITransactionalS
                         entity.RowKey,
                         entity.StorageSize).ConfigureAwait(false);
 
-                    states.RemoveAt(states.Count - 1);
+                    states.RemoveAt(i);
                     LogTraceDeleteTransaction(entity.PartitionKey, entity.RowKey, entity.TransactionId);
                 }
             }
 
             // second, persist non-obsolete prepare records
-            var obsoleteBefore = commitUpTo ?? key.CommittedSequenceId;
             if (statesToPrepare != null)
                 foreach (var s in statesToPrepare)
                 {
@@ -485,6 +490,24 @@ public partial class DynamoDBTransactionalStateStorage<TState> : ITransactionalS
         }
 
         return itemSize;
+    }
+
+    private static bool WillReplaceState(List<PendingTransactionState<TState>>? statesToPrepare, long sequenceId, long obsoleteBefore)
+    {
+        if (statesToPrepare is null || sequenceId < obsoleteBefore)
+        {
+            return false;
+        }
+
+        foreach (var state in statesToPrepare)
+        {
+            if (state.SequenceId == sequenceId)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private bool FindState(long sequenceId, out int pos)

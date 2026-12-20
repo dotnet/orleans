@@ -128,6 +128,73 @@ public class FaultInjectionAzureTableTransactionStateStorageTests
     }
 
     [Fact]
+    public async Task Store_AbortAfterWithReplacementPrepare_EmitsSingleOperationPerRowKey()
+    {
+        var events = new List<string>();
+        var table = new RecordingTableClient(events);
+        var injector = new RecordingFaultInjector(events);
+        var storage = CreateStorage(table, injector);
+
+        var loaded = await storage.Load();
+        var timestamp = DateTime.UtcNow;
+        var initialStates = new List<PendingTransactionState<TestState>>
+        {
+            CreatePendingState(1, timestamp, "v1"),
+            CreatePendingState(2, timestamp.AddMilliseconds(1), "v2"),
+            CreatePendingState(3, timestamp.AddMilliseconds(2), "v3"),
+        };
+        var firstETag = await storage.Store(
+            loaded.ETag,
+            new TransactionalStateMetaData { TimeStamp = timestamp.AddMilliseconds(2) },
+            initialStates,
+            commitUpTo: null,
+            abortAfter: null);
+
+        var replacement = CreatePendingState(3, timestamp.AddMilliseconds(10), "v3-new");
+        var secondETag = await storage.Store(
+            firstETag,
+            new TransactionalStateMetaData { TimeStamp = timestamp.AddMilliseconds(10) },
+            [replacement],
+            commitUpTo: null,
+            abortAfter: 1);
+
+        var secondBatch = table.SubmittedTransactions[1];
+        Assert.Equal(secondBatch.Count, secondBatch.Select(action => action.RowKey).Distinct(StringComparer.Ordinal).Count());
+        var seq2Action = Assert.Single(secondBatch, action => action.RowKey == $"s_{2L:x16}");
+        Assert.Equal(TableTransactionActionType.Delete, seq2Action.ActionType);
+        var seq3Action = Assert.Single(secondBatch, action => action.RowKey == $"s_{3L:x16}");
+        Assert.Equal(TableTransactionActionType.UpdateReplace, seq3Action.ActionType);
+
+        var thirdBatchPreparations = new List<PendingTransactionState<TestState>>
+        {
+            CreatePendingState(2, timestamp.AddMilliseconds(20), "v2-obsolete"),
+            CreatePendingState(3, timestamp.AddMilliseconds(21), "v3-commit"),
+        };
+        await storage.Store(
+            secondETag,
+            new TransactionalStateMetaData { TimeStamp = timestamp.AddMilliseconds(21) },
+            thirdBatchPreparations,
+            commitUpTo: 3,
+            abortAfter: 1);
+
+        var thirdBatch = table.SubmittedTransactions[2];
+        Assert.Equal(thirdBatch.Count, thirdBatch.Select(action => action.RowKey).Distinct(StringComparer.Ordinal).Count());
+        var seq1Action = Assert.Single(thirdBatch, action => action.RowKey == $"s_{1L:x16}");
+        Assert.Equal(TableTransactionActionType.Delete, seq1Action.ActionType);
+        var committedSeq3Action = Assert.Single(thirdBatch, action => action.RowKey == $"s_{3L:x16}");
+        Assert.Equal(TableTransactionActionType.UpdateReplace, committedSeq3Action.ActionType);
+    }
+
+    private static PendingTransactionState<TestState> CreatePendingState(long sequenceId, DateTime timestamp, string value) => new()
+    {
+        SequenceId = sequenceId,
+        TransactionId = Guid.NewGuid().ToString(),
+        TimeStamp = timestamp,
+        TransactionManager = new ParticipantId("tm", null!, ParticipantId.Role.Manager),
+        State = new TestState { Value = value },
+    };
+
+    [Fact]
     public void FactoryCreate_RegisteredNamedOptions_ReturnsWrapperFactoryWithoutStorageAccess()
     {
         var table = new RecordingTableClient([]);

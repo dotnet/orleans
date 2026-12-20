@@ -765,8 +765,9 @@ namespace Orleans.Transactions.State
                 {
                     if (pr.TimeStamp < lastRecoveredTimestamp)
                     {
-                        // Skip stale records with earlier timestamps.
-                        continue;
+                        LogDebugDiscardStalePrepareRecord(pr.SequenceId, pr.TransactionId, new(pr.TimeStamp), new(lastRecoveredTimestamp));
+                        this.storageBatch.Cancel(pr.SequenceId);
+                        break;
                     }
 
                     lastRecoveredTimestamp = pr.TimeStamp;
@@ -1444,6 +1445,8 @@ namespace Orleans.Transactions.State
             for (int i = from; i < commitQueue.Count; i++)
             {
                 var entry = commitQueue[i];
+                // NotifyOfCancel already cancels the root at `from`, and other callers abort an unprepared LocalCommit.
+                // Only cancel cascaded remote writers; read-only entries have no prepare and can share a prior sequence.
                 if (i > from && entry.Role == CommitRole.RemoteCommit && entry.NumberWrites > 0)
                 {
                     this.storageBatch.Cancel(entry.SequenceNumber);
@@ -1590,6 +1593,12 @@ namespace Orleans.Transactions.State
             Message = "Recover two-phase-commit {TransactionId}"
         )]
         private partial void LogDebugRecoverTwoPhaseCommit(string transactionId);
+
+        [LoggerMessage(
+            Level = LogLevel.Debug,
+            Message = "Discard stale prepare record v{SequenceId} {TransactionId} ({Timestamp} < {LastRecoveredTimestamp})"
+        )]
+        private partial void LogDebugDiscardStalePrepareRecord(long sequenceId, string transactionId, DateTimeLogRecord timestamp, DateTimeLogRecord lastRecoveredTimestamp);
 
         [LoggerMessage(
             Level = LogLevel.Debug,
