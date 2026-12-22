@@ -28,7 +28,12 @@ namespace Orleans.Transactions.DynamoDB.TransactionalState;
 /// <typeparam name="TState">The state type.</typeparam>
 public partial class DynamoDBTransactionalStateStorage<TState> : ITransactionalStateStorage<TState> where TState : class, new()
 {
+    // Cleanup runs after the commit is durable but before Store returns, so SDK retries must not hold up the caller.
+    private static readonly TimeSpan ObsoleteStateDeleteTimeout = TimeSpan.FromSeconds(1);
+
     private const int MaxSnapshotLoadAttempts = 5;
+    private const int MaxDeleteBatchSize = 25; // BatchWriteItem request limit
+    private const int MaxConcurrentDeleteBatches = 5;
     private const int MaxDynamoDBItemSize = 400 * 1024;
     private const int MaxDynamoDBTransactionSize = 4 * 1024 * 1024;
     private const int TransactionSizeSafetyMargin = 64 * 1024;
@@ -278,41 +283,12 @@ public partial class DynamoDBTransactionalStateStorage<TState> : ITransactionalS
                     metadata.CommitRecords.Count);
             }
 
-            // fourth, remove obsolete records
-            if (states.Count > 0 && states[0].Key < obsoleteBefore)
-            {
-                FindState(obsoleteBefore, out var pos);
-                for (int i = 0; i < pos; i++)
-                {
-                    var stateToDelete = states[i];
-                    var delRequest = new Delete
-                    {
-                        TableName = this.tableName,
-                        Key = this.MakeKeyAttributes(stateToDelete.Value.PartitionKey, stateToDelete.Value.RowKey),
-                        ConditionExpression = $"ETag = {DynamoDBTransactionalStateConstants.CURRENT_ETAG_ALIAS}",
-                        ExpressionAttributeValues = new Dictionary<string, AttributeValue>
-                        {
-                            [DynamoDBTransactionalStateConstants.CURRENT_ETAG_ALIAS] = new AttributeValue
-                            {
-                                N = GetRequiredETag(stateToDelete.Value.ETag, stateToDelete.Value.PartitionKey, stateToDelete.Value.RowKey).ToString(CultureInfo.InvariantCulture)
-                            }
-                        }
-                    };
-                    await batchOperation.Add(
-                        new TransactWriteItem { Delete = delRequest },
-                        stateToDelete.Value.PartitionKey,
-                        stateToDelete.Value.RowKey,
-                        stateToDelete.Value.StorageSize).ConfigureAwait(false);
-
-                    LogTraceDeleteTransaction(this.partitionKey, states[i].Value.RowKey, states[i].Value.TransactionId);
-                }
-
-                states.RemoveRange(0, pos);
-            }
-
             await batchOperation.Flush().ConfigureAwait(false);
-
             this.requiresReload = false;
+
+            // fourth, remove obsolete records after the key commit, outside the transaction
+            await this.DeleteObsoleteStatesAsync(this.key.CommittedSequenceId).ConfigureAwait(false);
+
             LogDebugStoredETag(this.partitionKey, this.key.CommittedSequenceId, this.key.ETag);
             return GetRequiredETag(key.ETag, key.PartitionKey, key.RowKey).ToString(CultureInfo.InvariantCulture);
         }
@@ -325,6 +301,81 @@ public partial class DynamoDBTransactionalStateStorage<TState> : ITransactionalS
             LogErrorTransactionalStateStoreFailed(logger, ex);
             throw;
         }
+    }
+
+    /// <summary>
+    /// Deletes states below the committed sequence id. The commit is already durable, so failures are not
+    /// propagated: rows which could not be deleted stay cached and are retried by a later store.
+    /// </summary>
+    /// <remarks>
+    /// The deletes need no ETag condition. They run only after the key commit succeeds, the committed sequence id
+    /// never decreases, and states below it are never written again, so an obsolete row cannot become live.
+    /// </remarks>
+    private async Task DeleteObsoleteStatesAsync(long obsoleteBefore)
+    {
+        if (states.Count == 0 || states[0].Key >= obsoleteBefore)
+        {
+            return;
+        }
+
+        FindState(obsoleteBefore, out var pos);
+        for (var i = 0; i < pos; i++)
+        {
+            // Only the row key is needed from here on. Do not retain snapshots if the delete fails.
+            states[i].Value.State = [];
+        }
+
+        using var timeout = new CancellationTokenSource(ObsoleteStateDeleteTimeout);
+        while (pos > 0)
+        {
+            var groupSize = Math.Min(pos, MaxDeleteBatchSize * MaxConcurrentDeleteBatches);
+            var batches = states.GetRange(0, groupSize).Chunk(MaxDeleteBatchSize).ToArray();
+            var results = await Task.WhenAll(batches.Select(batch => TryDeleteStatesAsync(batch, timeout.Token))).ConfigureAwait(false);
+            var failedCount = 0;
+            for (var i = 0; i < batches.Length; i++)
+            {
+                if (results[i])
+                {
+                    // Failed batches stay at the front of the list, in order.
+                    states.RemoveRange(failedCount, batches[i].Length);
+                }
+                else
+                {
+                    failedCount += batches[i].Length;
+                }
+            }
+
+            if (failedCount > 0)
+            {
+                // Storage is likely throttled or unavailable. Leave the rest for a later store instead of delaying this one.
+                LogWarningObsoleteStateDeleteFailed(this.logger, failedCount, this.partitionKey);
+                return;
+            }
+
+            pos -= groupSize;
+        }
+    }
+
+    private async Task<bool> TryDeleteStatesAsync(KeyValuePair<long, StateEntity>[] batch, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var keys = Array.ConvertAll(batch, state => this.MakeKeyAttributes(state.Value.PartitionKey, state.Value.RowKey));
+            await this.storage.DeleteEntriesAsync(this.tableName, keys, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // DeleteEntriesAsync logs request failures, and the caller logs a summary. A timed out delete may still
+            // complete, which is safe because deleting a missing row succeeds.
+            return false;
+        }
+
+        foreach (var (_, entity) in batch)
+        {
+            LogTraceDeleteTransaction(this.partitionKey, entity.RowKey, entity.TransactionId);
+        }
+
+        return true;
     }
 
     private Dictionary<string, AttributeValue> MakeKeyAttributes(string partition, string rowKey)
@@ -788,6 +839,12 @@ public partial class DynamoDBTransactionalStateStorage<TState> : ITransactionalS
         Message = "{ConflictMessage}"
     )]
     private static partial void LogWarningTransactionalStateConflict(ILogger logger, string conflictMessage);
+
+    [LoggerMessage(
+        Level = LogLevel.Warning,
+        Message = "Failed to delete {FailedCount} obsolete transactional state record(s) for partition key {PartitionKey} after commit. Cleanup will be retried on a future store."
+    )]
+    private static partial void LogWarningObsoleteStateDeleteFailed(ILogger logger, int failedCount, string partitionKey);
 
     [LoggerMessage(
         Level = LogLevel.Error,
