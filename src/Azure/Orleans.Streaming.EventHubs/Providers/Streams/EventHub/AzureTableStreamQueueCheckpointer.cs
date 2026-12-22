@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using Azure;
 using Microsoft.Extensions.Logging;
 using Orleans.Configuration;
 using Orleans.Streaming.EventHubs;
@@ -205,11 +206,58 @@ namespace Orleans.Streams
 
         private async Task Save(string checkpoint)
         {
-            _entity.Offset = checkpoint;
-            await _dataManager.UpsertTableEntryAsync(_entity);
+            // Saves are serialized by _inProgressSave. Keep the entity local since
+            // Load can replace _entity while this save is awaiting storage.
+            var entity = _entity;
+            entity.Offset = checkpoint;
+            while (true)
+            {
+                try
+                {
+                    var eTag = entity.ETag == default
+                        ? await _dataManager.CreateTableEntryAsync(entity)
+                        : await _dataManager.UpdateTableEntryAsync(entity, entity.ETag);
+                    entity.ETag = new ETag(eTag);
+                    break;
+                }
+                catch (RequestFailedException exception) when (
+                    exception.Status == 412
+                    || (exception.Status == 409 && exception.ErrorCode == "EntityAlreadyExists"))
+                {
+                    var result = await _dataManager.ReadSingleTableEntryAsync(entity.PartitionKey, entity.RowKey);
+                    var stored = result.Entity;
+                    if (stored is not null && !string.IsNullOrEmpty(stored.Offset))
+                    {
+                        if (string.Equals(stored.Offset, checkpoint, StringComparison.Ordinal)
+                            || (_checkpointComparer is { } comparer && comparer.Compare(stored.Offset, checkpoint) >= 0))
+                        {
+                            entity = stored;
+                            checkpoint = stored.Offset;
+                            break;
+                        }
+
+                        // Without an ordering, refreshing the ETag and retrying could
+                        // overwrite a newer opaque checkpoint. Leave the conflict visible.
+                        if (_checkpointComparer is null) throw;
+                    }
+
+                    entity = stored ?? new StreamQueueCheckpointEntity
+                    {
+                        PartitionKey = entity.PartitionKey,
+                        RowKey = entity.RowKey
+                    };
+                    entity.Offset = checkpoint;
+                }
+            }
+
             lock (_lock)
             {
+                _entity = entity;
                 _persistedCheckpoint = checkpoint;
+                if (_checkpointComparer is { } comparer && comparer.Compare(checkpoint, _latestCheckpoint) > 0)
+                {
+                    _latestCheckpoint = checkpoint;
+                }
             }
         }
 

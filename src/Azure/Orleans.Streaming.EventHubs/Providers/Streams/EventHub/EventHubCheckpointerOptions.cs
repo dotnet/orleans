@@ -39,6 +39,8 @@ namespace Orleans.Configuration
         /// <remarks>
         /// When this property is <see langword="null"/>, checkpoints are assumed to arrive in increasing order.
         /// Use <see cref="StreamCheckpointComparers.Numeric"/> for numeric checkpoint values of arbitrary size.
+        /// A comparer is required to resolve concurrent writes of different checkpoints. Without one,
+        /// conflicting writes fail instead of replacing a checkpoint whose ordering is unknown.
         /// </remarks>
         public IComparer<string>? CheckpointComparer { get; set; }
     }
