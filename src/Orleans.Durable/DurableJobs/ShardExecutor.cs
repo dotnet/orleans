@@ -10,6 +10,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Orleans.Diagnostics;
 using Orleans.Hosting;
+using Orleans.Internal;
 using Orleans.Runtime;
 using Orleans.Runtime.Messaging;
 namespace Orleans.Durable.Jobs;
@@ -323,26 +324,48 @@ internal sealed partial class ShardExecutor
         using var activity = DurableJobsDiagnostics.StartExecuteActivity(jobContext.Job, jobContext.DequeueCount, jobContext.RunId);
         try
         {
+            var awaitingOwnerTurn = false;
+            var committingResult = false;
             try
             {
                 attemptCancellationToken.ThrowIfCancellationRequested();
                 LogExecutingJob(_logger, jobContext.Job.Id, jobContext.Job.Name, jobContext.Job.TargetGrainId, jobContext.Job.DueTime);
 
                 var target = _grainFactory.GetGrain<IDurableJobReceiverExtension>(jobContext.Job.TargetGrainId);
+                if (jobContext is JobRunContext dispatchContext)
+                {
+                    dispatchContext.SupportsOwnerTurns = true;
+                }
 
                 var result = await target.HandleDurableJobAsync(jobContext, attemptCancellationToken);
 
-                // Handle the result based on status
+                var turnDispatch = DurableJobTurnDispatch.None;
                 while (result.IsInProgress)
                 {
-                    // Enter polling loop
-                    LogPollingJob(_logger, jobContext.Job.Id, jobContext.Job.Name, result.PollAfterDelay.Value);
+                    if (result.TurnDispatch == DurableJobTurnDispatch.None)
+                    {
+                        // Delayed polling resumes the current phase. Restarting at HandleDurableJobAsync
+                        // could reenter the owner turn while the completion effect is still running.
+                        LogPollingJob(_logger, jobContext.Job.Id, jobContext.Job.Name, result.PollAfterDelay.Value);
+                        await Task.Delay(result.PollAfterDelay.Value, _timeProvider, attemptCancellationToken);
+                    }
+                    else
+                    {
+                        turnDispatch = result.TurnDispatch;
+                    }
 
-                    await Task.Delay(result.PollAfterDelay.Value, _timeProvider, attemptCancellationToken);
-
-                    result = await target.HandleDurableJobAsync(jobContext, attemptCancellationToken);
+                    awaitingOwnerTurn = turnDispatch == DurableJobTurnDispatch.Owner;
+                    result = turnDispatch switch
+                    {
+                        DurableJobTurnDispatch.Owner => await target.ExecuteDurableJobTurnAsync(jobContext, attemptCancellationToken),
+                        DurableJobTurnDispatch.Completion => await target.CompleteDurableJobTurnAsync(jobContext, attemptCancellationToken),
+                        _ => await target.HandleDurableJobAsync(jobContext, attemptCancellationToken)
+                    };
+                    awaitingOwnerTurn = false;
                 }
 
+                // Storage failures must not spend the handler retry budget or discard a requested reschedule.
+                committingResult = true;
                 switch (result.Status)
                 {
                     case DurableJobRunStatus.Completed:
@@ -429,7 +452,31 @@ internal sealed partial class ShardExecutor
             {
                 throw;
             }
-            catch (Exception ex)
+            catch (TimeoutException exception) when (awaitingOwnerTurn)
+            {
+                // A response timeout can expire in the grain queue. The handler reports its own
+                // failures in DurableJobRunResult, so only an RPC timeout takes this path.
+                var dueTime = _timeProvider.GetUtcNow().UtcDateTime.AddClamped(_options.JobStatusPollInterval);
+                var deferredContext = new JobRunContext(jobContext.Job, jobContext.RunId, jobContext.DequeueCount - 1);
+                var mutation = await shard.RetryJobLaterAsync(deferredContext, dueTime, attemptCancellationToken);
+                if (mutation == DurableJobMutationResult.Applied)
+                {
+                    LogOwnerTurnDeferred(_logger, exception, jobContext.Job.Id, dueTime);
+                    activity?.SetTag(ActivityTagKeys.DurableJobStatus, "delivery_deferred");
+                }
+                else
+                {
+                    LogJobMutationNotApplied(_logger, jobContext.Job.Id, jobContext.Job.Name, "delivery deferral", mutation);
+                    activity?.SetTag(ActivityTagKeys.DurableJobStatus, mutation == DurableJobMutationResult.JobNotFound
+                        ? "cancellation_requested"
+                        : "ownership_lost");
+                    if (mutation == DurableJobMutationResult.OwnershipLost)
+                    {
+                        notifyOwnershipLost();
+                    }
+                }
+            }
+            catch (Exception ex) when (!committingResult)
             {
                 LogErrorExecutingJob(_logger, ex, jobContext.Job.Id);
                 failureException = ex;
@@ -439,42 +486,40 @@ internal sealed partial class ShardExecutor
             if (failureException is not null)
             {
                 var retryTime = _options.ShouldRetry(jobContext, failureException);
-                if (retryTime is not null)
+                // Dequeue only reserves the attempt. Commit terminal failure to the journal
+                // before reporting it, or a later shard owner will deliver the job again.
+                var mutation = retryTime is { } due
+                    ? await shard.RetryJobLaterAsync(jobContext, due, attemptCancellationToken)
+                    : await shard.RemoveJobAsync(jobContext.Job.Id, attemptCancellationToken);
+                if (mutation != DurableJobMutationResult.Applied)
                 {
-                    var retryResult = await shard.RetryJobLaterAsync(jobContext, retryTime.Value, attemptCancellationToken);
-                    if (retryResult == DurableJobMutationResult.Applied)
+                    LogJobMutationNotApplied(_logger, jobContext.Job.Id, jobContext.Job.Name,
+                        retryTime.HasValue ? "retry" : "terminal failure", mutation);
+                    activity?.SetTag(ActivityTagKeys.DurableJobStatus, mutation == DurableJobMutationResult.JobNotFound
+                        ? "cancellation_requested"
+                        : "ownership_lost");
+                    if (mutation == DurableJobMutationResult.OwnershipLost)
                     {
-                        LogRetryingJob(_logger, jobContext.Job.Id, jobContext.Job.Name, retryTime.Value, jobContext.DequeueCount);
-                        _durableJobsInstruments.OnJobRetried(_timeProvider.GetElapsedTime(attemptStartTimestamp));
-                        activity?.SetTag(ActivityTagKeys.DurableJobStatus, "retried");
-                        DurableJobsDiagnostics.SetError(activity, failureException);
+                        notifyOwnershipLost();
                     }
-                    else
-                    {
-                        LogJobMutationNotApplied(
-                            _logger,
-                            jobContext.Job.Id,
-                            jobContext.Job.Name,
-                            "retry",
-                            retryResult);
-                        activity?.SetTag(
-                            ActivityTagKeys.DurableJobStatus,
-                            retryResult == DurableJobMutationResult.JobNotFound
-                                ? "cancellation_requested"
-                                : "ownership_lost");
-                        if (retryResult == DurableJobMutationResult.OwnershipLost)
-                        {
-                            notifyOwnershipLost();
-                        }
-                    }
+
+                    return;
+                }
+
+                if (retryTime.HasValue)
+                {
+                    LogRetryingJob(_logger, jobContext.Job.Id, jobContext.Job.Name, retryTime.Value, jobContext.DequeueCount);
+                    _durableJobsInstruments.OnJobRetried(_timeProvider.GetElapsedTime(attemptStartTimestamp));
+                    activity?.SetTag(ActivityTagKeys.DurableJobStatus, "retried");
                 }
                 else
                 {
                     LogJobFailedNoRetry(_logger, jobContext.Job.Id, jobContext.Job.Name, jobContext.DequeueCount);
                     _durableJobsInstruments.OnJobFailed(_timeProvider.GetElapsedTime(attemptStartTimestamp));
                     activity?.SetTag(ActivityTagKeys.DurableJobStatus, "failed");
-                    DurableJobsDiagnostics.SetError(activity, failureException);
                 }
+
+                DurableJobsDiagnostics.SetError(activity, failureException);
             }
 
         }

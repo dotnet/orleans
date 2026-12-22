@@ -113,6 +113,7 @@ public sealed class DurableJobsOptions
     /// Gets or sets the function that determines whether a failed job should be retried and when.
     /// The function receives the job context and the exception that caused the failure, and returns
     /// the time when the job should be retried, or <see langword="null"/> if the job should not be retried.
+    /// Returning <see langword="null"/> removes the job from durable storage so a new shard owner cannot retry it.
     /// Default: Retry up to 5 times with exponential backoff (2^n seconds).
     /// </summary>
     public Func<IJobRunContext, Exception, DateTimeOffset?> ShouldRetry { get; set; } = DefaultShouldRetry;
