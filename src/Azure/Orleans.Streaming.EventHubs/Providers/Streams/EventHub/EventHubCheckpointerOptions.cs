@@ -41,6 +41,8 @@ namespace Orleans.Configuration
         /// Use <see cref="StreamCheckpointComparers.Numeric"/> for numeric checkpoint values of arbitrary size.
         /// A comparer is required to resolve concurrent writes of different checkpoints. Without one,
         /// conflicting writes fail instead of replacing a checkpoint whose ordering is unknown.
+        /// Call <see cref="AzureTableStreamQueueCheckpointer.Load()"/> to refresh the checkpoint before submitting
+        /// further updates after such a conflict. Retrying <c>FlushAsync</c> alone does not resolve it.
         /// </remarks>
         public IComparer<string>? CheckpointComparer { get; set; }
     }

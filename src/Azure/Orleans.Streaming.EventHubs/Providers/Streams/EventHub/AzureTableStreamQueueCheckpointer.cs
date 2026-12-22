@@ -14,7 +14,9 @@ namespace Orleans.Streams
     /// </summary>
     public partial class AzureTableStreamQueueCheckpointer : IStreamQueueCheckpointer<string>
     {
+        private const int MaxConflictRetries = 3;
         private readonly AzureTableDataManager<StreamQueueCheckpointEntity> _dataManager;
+        private readonly ILogger _logger;
         private readonly TimeSpan _persistInterval;
         private readonly IComparer<string>? _checkpointComparer;
         private readonly object _lock = new();
@@ -48,6 +50,7 @@ namespace Orleans.Streams
 
             _persistInterval = options.PersistInterval;
             _checkpointComparer = options.CheckpointComparer ?? defaultComparer;
+            _logger = loggerFactory.CreateLogger<AzureTableStreamQueueCheckpointer>();
             _dataManager = new AzureTableDataManager<StreamQueueCheckpointEntity>(
                 options,
                 loggerFactory.CreateLogger<StreamQueueCheckpointEntity>());
@@ -57,7 +60,7 @@ namespace Orleans.Streams
                 serviceId,
                 partition);
             LogCreatingCheckpointer(
-                loggerFactory.CreateLogger<AzureTableStreamQueueCheckpointer>(),
+                _logger,
                 partition,
                 streamProviderName,
                 serviceId);
@@ -116,10 +119,11 @@ namespace Orleans.Streams
             var checkpoint = result.Entity?.Offset ?? string.Empty;
             lock (_lock)
             {
-                if (result.Entity is not null)
+                _entity = result.Entity ?? new StreamQueueCheckpointEntity
                 {
-                    _entity = result.Entity;
-                }
+                    PartitionKey = _entity.PartitionKey,
+                    RowKey = _entity.RowKey
+                };
 
                 _latestCheckpoint = checkpoint;
                 _persistedCheckpoint = checkpoint;
@@ -210,7 +214,9 @@ namespace Orleans.Streams
             // Load can replace _entity while this save is awaiting storage.
             var entity = _entity;
             entity.Offset = checkpoint;
-            while (true)
+            // A caller can cancel its FlushAsync wait independently of this save.
+            // Bound conflict recovery so background writes cannot retry indefinitely.
+            for (var attempt = 0; ; attempt++)
             {
                 try
                 {
@@ -222,8 +228,16 @@ namespace Orleans.Streams
                 }
                 catch (RequestFailedException exception) when (
                     exception.Status == 412
-                    || (exception.Status == 409 && exception.ErrorCode == "EntityAlreadyExists"))
+                    || (exception.Status == 409 && exception.ErrorCode == "EntityAlreadyExists")
+                    || (entity.ETag != default && exception.Status == 404
+                        && exception.ErrorCode is "ResourceNotFound" or "EntityNotFound"))
                 {
+                    if (attempt == MaxConflictRetries)
+                    {
+                        LogConflictRetriesExhausted(_logger, exception, entity.PartitionKey, entity.RowKey, attempt + 1);
+                        throw;
+                    }
+
                     var result = await _dataManager.ReadSingleTableEntryAsync(entity.PartitionKey, entity.RowKey);
                     var stored = result.Entity;
                     if (stored is not null && !string.IsNullOrEmpty(stored.Offset))
@@ -238,7 +252,11 @@ namespace Orleans.Streams
 
                         // Without an ordering, refreshing the ETag and retrying could
                         // overwrite a newer opaque checkpoint. Leave the conflict visible.
-                        if (_checkpointComparer is null) throw;
+                        if (_checkpointComparer is null)
+                        {
+                            LogUnresolvedCheckpointConflict(_logger, exception, entity.PartitionKey, entity.RowKey);
+                            throw;
+                        }
                     }
 
                     entity = stored ?? new StreamQueueCheckpointEntity
@@ -254,12 +272,22 @@ namespace Orleans.Streams
             {
                 _entity = entity;
                 _persistedCheckpoint = checkpoint;
-                if (_checkpointComparer is { } comparer && comparer.Compare(checkpoint, _latestCheckpoint) > 0)
+                if (_checkpointComparer is { } comparer && comparer.Compare(checkpoint, _latestCheckpoint) >= 0)
                 {
                     _latestCheckpoint = checkpoint;
                 }
             }
         }
+
+        [LoggerMessage(
+            Level = LogLevel.Warning,
+            Message = "Cannot order conflicting checkpoints for partition {PartitionKey}, row {RowKey}. Configure a comparer or reload the checkpointer before retrying; FlushAsync alone cannot resolve this conflict.")]
+        private static partial void LogUnresolvedCheckpointConflict(ILogger logger, Exception exception, string partitionKey, string rowKey);
+
+        [LoggerMessage(
+            Level = LogLevel.Warning,
+            Message = "Checkpoint write for partition {PartitionKey}, row {RowKey} stopped after {Attempts} conflicting write attempts. The latest checkpoint remains pending.")]
+        private static partial void LogConflictRetriesExhausted(ILogger logger, Exception exception, string partitionKey, string rowKey, int attempts);
 
         [LoggerMessage(
             Level = LogLevel.Information,
