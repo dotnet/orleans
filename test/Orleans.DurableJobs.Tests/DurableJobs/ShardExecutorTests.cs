@@ -579,7 +579,29 @@ public class ShardExecutorTests
     }
 
     [Fact]
-    public async Task RunShardAsync_WhenCompletionLosesOwnership_StopsDispatchingShard()
+    public async Task RunShardAsync_WhenReschedulePersistenceFails_DoesNotRemoveJob()
+    {
+        var token = TestContext.Current.CancellationToken;
+        var options = CreateOptions(shouldRetry: (_, _) => throw new InvalidOperationException("Handler did not fail."));
+        var shard = CreateJobShard(CreateJobs(1));
+        var failure = new IOException("Journal is unavailable.");
+        shard.RescheduleJobAsync(Arg.Any<IJobRunContext>(), Arg.Any<DateTimeOffset>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromException<DurableJobMutationResult>(failure));
+        var factory = CreateGrainFactory();
+        var receiver = Substitute.For<IDurableJobReceiverExtension>();
+        receiver.HandleDurableJobAsync(Arg.Any<IJobRunContext>(), Arg.Any<CancellationToken>())
+            .Returns(DurableJobRunResult.RescheduleAt(DateTimeOffset.UtcNow.AddMinutes(1)));
+        factory.GetGrain<IDurableJobReceiverExtension>(Arg.Any<GrainId>()).Returns(receiver);
+        var executor = new ShardExecutor(factory, options, CreateOverloadDetector(false), NullLogger<ShardExecutor>.Instance);
+
+        Assert.Same(failure, await Assert.ThrowsAsync<IOException>(() => executor.RunShardAsync(shard, token)));
+        await shard.DidNotReceive().RemoveJobAsync(Arg.Any<string>(), Arg.Any<CancellationToken>());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunShardAsync_WhenTerminalMutationLosesOwnership_StopsDispatchingShard(bool failed)
     {
         var options = CreateOptions(maxConcurrentJobs: 1);
         var shard = CreateJobShard(CreateJobs(2));
@@ -588,7 +610,7 @@ public class ShardExecutorTests
         var grainFactory = CreateGrainFactory();
         var extension = Substitute.For<IDurableJobReceiverExtension>();
         extension.HandleDurableJobAsync(Arg.Any<IJobRunContext>(), Arg.Any<CancellationToken>())
-            .Returns(DurableJobRunResult.Completed);
+            .Returns(failed ? DurableJobRunResult.Failed(new InvalidOperationException()) : DurableJobRunResult.Completed);
         grainFactory.GetGrain<IDurableJobReceiverExtension>(Arg.Any<GrainId>()).Returns(extension);
         var services = new ServiceCollection();
         services.AddMetrics();

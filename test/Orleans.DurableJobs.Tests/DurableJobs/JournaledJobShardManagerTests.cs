@@ -7,13 +7,16 @@ using System.Runtime.CompilerServices;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using NSubstitute;
 using Orleans.Configuration.Internal;
 using Orleans.Durable.Jobs;
 using Orleans.Hosting;
 using Orleans.Durable.Journaling;
 using Orleans.Durable.Journaling.Json;
 using Orleans.Runtime;
+using Orleans.Runtime.Messaging;
 using Xunit;
 
 namespace Tester.DurableJobs;
@@ -85,6 +88,51 @@ public partial class JournaledJobShardManagerTests
 
         await manager2.UnregisterShardAsync(claimedShard, cancellationToken);
         Assert.Empty(await manager2.AssignJobShardsAsync(DateTimeOffset.UtcNow.AddHours(1), int.MaxValue, cancellationToken));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RetryExhaustion_RemovesJobAcrossShardTakeover(bool missingTarget)
+    {
+        var token = TestContext.Current.CancellationToken;
+        using var services = CreateServices(new VolatileJournalStorageProvider());
+        var membership = new TestClusterMembershipService();
+        var first = SiloAddress.New(new IPEndPoint(IPAddress.Loopback, 5000), 0);
+        var second = SiloAddress.New(new IPEndPoint(IPAddress.Loopback, 5001), 0);
+        membership.SetSiloStatus(first, SiloStatus.Active);
+        membership.SetSiloStatus(second, SiloStatus.Active);
+        var writer = CreateManager(services, membership, first);
+        var reader = CreateManager(services, membership, second);
+        var now = DateTimeOffset.UtcNow;
+        var shard = await writer.CreateShardAsync(now.AddMinutes(-1), now.AddHours(1), new Dictionary<string, string>(), token);
+        var job = await ScheduleJobAsync(shard, "exhausted", token);
+        await writer.UnregisterShardAsync(shard, token);
+        var claimed = Assert.Single(await reader.AssignJobShardsAsync(now.AddHours(1), int.MaxValue, token));
+        var factory = Substitute.For<IInternalGrainFactory>();
+        var receiver = Substitute.For<IDurableJobReceiverExtension>();
+        factory.GetGrain<IDurableJobReceiverExtension>(job.TargetGrainId).Returns(receiver);
+        var failure = new InvalidOperationException("Delivery failed.");
+        receiver.HandleDurableJobAsync(Arg.Any<IJobRunContext>(), Arg.Any<CancellationToken>())
+            .Returns(_ => missingTarget
+                ? ValueTask.FromException<DurableJobRunResult>(failure)
+                : ValueTask.FromResult(DurableJobRunResult.Failed(failure)));
+        var attempts = new List<int>();
+        var options = Options.Create(new DurableJobsOptions
+        {
+            ShouldRetry = (context, exception) =>
+            {
+                Assert.Same(failure, exception);
+                attempts.Add(context.DequeueCount);
+                return context.DequeueCount == 1 ? now : null;
+            }
+        });
+        var executor = new ShardExecutor(factory, options, Substitute.For<IOverloadDetector>(), NullLogger<ShardExecutor>.Instance);
+        await executor.RunShardAsync(claimed, token).WaitAsync(TimeSpan.FromSeconds(10), token);
+        Assert.Equal(new[] { 1, 2 }, attempts);
+        Assert.Equal(0, await claimed.GetJobCountAsync());
+        await reader.UnregisterShardAsync(claimed, token);
+        Assert.Empty(await writer.AssignJobShardsAsync(now.AddHours(1), int.MaxValue, token));
     }
 
     [Fact]
