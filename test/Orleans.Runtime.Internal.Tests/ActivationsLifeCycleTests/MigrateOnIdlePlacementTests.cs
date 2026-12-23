@@ -331,15 +331,15 @@ public sealed class GatedPlacementAttribute() : PlacementAttribute(new GatedPlac
 
 public sealed class GatedPlacementDirector(AsyncPlacementGate gate) : IPlacementDirector
 {
-    public Task<SiloAddress> OnAddActivation(PlacementStrategy strategy, PlacementTarget target, IPlacementContext context)
+    public async Task<SiloAddress> OnAddActivation(PlacementStrategy strategy, PlacementTarget target, IPlacementContext context)
     {
         if (gate.TryWaitForDestination() is { } pending)
         {
-            return pending;
+            return await pending;
         }
 
-        var compatible = context.GetCompatibleSilos(target);
-        return Task.FromResult(compatible[0]);
+        var compatible = await context.GetCompatibleSilosAsync(target, TestContext.Current.CancellationToken);
+        return compatible[0];
     }
 }
 

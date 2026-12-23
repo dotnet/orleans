@@ -3639,7 +3639,7 @@ internal sealed partial class ActivationData :
         try
         {
             var placementService = _shared.InternalRuntime.RuntimeClient.ServiceProvider.GetRequiredService<PlacementService>();
-            placementTask = placementService.PlaceGrainAsync(GrainId, requestContextData, PlacementStrategy);
+            placementTask = placementService.PlaceGrainAsync(GrainId, requestContextData, PlacementStrategy, cancellationToken);
             SiloAddress? selectedAddress;
             if (placementTask.IsCompleted)
             {
