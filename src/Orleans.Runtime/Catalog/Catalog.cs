@@ -321,7 +321,7 @@ namespace Orleans.Runtime
         /// <summary>
         /// Try to get runtime data for an activation
         /// </summary>
-        private bool TryGetGrainContext(GrainId grainId, [NotNullWhen(true)] out IGrainContext? data)
+        internal bool TryGetGrainContext(GrainId grainId, [NotNullWhen(true)] out IGrainContext? data)
         {
             data = activations.FindTarget(grainId);
             return data != null;

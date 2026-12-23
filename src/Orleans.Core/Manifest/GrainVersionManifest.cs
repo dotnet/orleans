@@ -316,6 +316,9 @@ namespace Orleans.Runtime.Versions
             public SiloAddress[] GetSupportedSilos(GrainType grainType) =>
                 _owner.GetSupportedSilos(_cache, grainType);
 
+            public bool IsSupported(GrainType grainType, SiloAddress silo) =>
+                Array.BinarySearch(GetSupportedSilos(grainType), silo) >= 0;
+
             public Dictionary<ushort, SiloAddress[]> GetSupportedSilos(
                 GrainType grainType,
                 GrainInterfaceType interfaceType,

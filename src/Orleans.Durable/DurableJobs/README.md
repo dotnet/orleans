@@ -191,9 +191,9 @@ To roll back, keep both providers selected and switch writes to A with B
 draining. Existing B jobs continue in B. Preserve storage namespaces and
 compatible journal readers throughout the migration.
 
-See the [restart-based migration sample](../../samples/DurableJobsMigration/README.md)
+See the [restart-based migration sample](../../../samples/DurableJobsMigration/README.md)
 for durable Azure emulator storage, retained-handle cancellation, and local
-inventory checks, and the [migration guide](../../docs/site/src/content/docs/grains/journaling/durable-jobs-migration.md)
+inventory checks, and the [migration guide](../../../docs/site/src/content/docs/grains/journaling/durable-jobs-migration.md)
 for deployment and monitoring details.
 
 ## Shard discovery and lookahead

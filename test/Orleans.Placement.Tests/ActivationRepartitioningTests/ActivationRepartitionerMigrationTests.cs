@@ -85,7 +85,7 @@ public class ActivationRepartitionerMigrationTests(ActivationRepartitionerMigrat
         }
     }
 
-    private sealed class NonMigratingGrainContext(GrainId grainId) : IGrainContext
+    internal sealed class NonMigratingGrainContext(GrainId grainId) : IGrainContext
     {
         private readonly TaskCompletionSource _deactivated = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
