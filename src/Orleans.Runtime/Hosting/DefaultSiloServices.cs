@@ -372,9 +372,8 @@ namespace Orleans.Hosting
             // Enable hosted client.
             services.TryAddSingleton<HostedClient>();
             services.AddFromExisting<ILifecycleParticipant<ISiloLifecycle>, HostedClient>();
-            services.TryAddSingleton<InternalClusterClient>();
-            services.TryAddFromExisting<IInternalClusterClient, InternalClusterClient>();
-            services.TryAddFromExisting<IClusterClient, InternalClusterClient>();
+            services.TryAddFromExisting<IInternalClusterClient, GrainFactory>();
+            services.TryAddFromExisting<IClusterClient, GrainFactory>();
 
             // Enable collection specific Age limits
             services.AddOptions<GrainCollectionOptions>()

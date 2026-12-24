@@ -9,7 +9,7 @@ namespace Orleans
     /// <summary>
     /// Factory for accessing grains.
     /// </summary>
-    internal class GrainFactory : IInternalGrainFactory
+    internal sealed class GrainFactory : IInternalClusterClient
     {
         private GrainReferenceRuntime? grainReferenceRuntime;
 
@@ -34,6 +34,8 @@ namespace Orleans
             this.interfaceTypeResolver = interfaceTypeResolver;
             this.interfaceTypeToGrainTypeResolver = interfaceToTypeResolver;
         }
+
+        public IServiceProvider ServiceProvider => runtimeClient.ServiceProvider;
 
         private GrainReferenceRuntime GrainReferenceRuntime => this.grainReferenceRuntime ??= (GrainReferenceRuntime)this.runtimeClient.GrainReferenceRuntime;
 
