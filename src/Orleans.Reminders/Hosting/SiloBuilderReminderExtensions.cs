@@ -19,7 +19,12 @@ public static class SiloBuilderReminderExtensions
     /// </summary>
     /// <param name="builder">The builder.</param>
     /// <returns>The silo builder.</returns>
-    public static ISiloBuilder AddReminders(this ISiloBuilder builder) => builder.ConfigureServices(services => AddReminders(services));
+    public static ISiloBuilder AddReminders(this ISiloBuilder builder)
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        AddReminders(builder.Services);
+        return builder;
+    }
 
     /// <summary>
     /// Add support for reminders to this client.

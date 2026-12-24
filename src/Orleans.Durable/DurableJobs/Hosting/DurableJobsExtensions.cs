@@ -23,7 +23,12 @@ public static class DurableJobsExtensions
     /// </summary>
     /// <param name="builder">The builder.</param>
     /// <returns>The silo builder.</returns>
-    public static ISiloBuilder AddDurableJobs(this ISiloBuilder builder) => builder.ConfigureServices(services => AddDurableJobs(services));
+    public static ISiloBuilder AddDurableJobs(this ISiloBuilder builder)
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        AddDurableJobs(builder.Services);
+        return builder;
+    }
 
     /// <summary>
     /// Adds support for durable jobs to this silo.

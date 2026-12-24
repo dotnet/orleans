@@ -39,14 +39,9 @@ public static class ActivationRepartitioningExtensions
         [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TRule>(
         this ISiloBuilder builder)
         where TRule : class, IImbalanceToleranceRule
-        => builder
-            .ConfigureServices(services => services.AddActivationRepartitioner<TRule>());
-
-    private static IServiceCollection AddActivationRepartitioner<
-        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TRule>(
-        this IServiceCollection services)
-        where TRule : class, IImbalanceToleranceRule
     {
+        ArgumentNullException.ThrowIfNull(builder);
+        var services = builder.Services;
         services.AddSingleton<ActivationRepartitioner>();
         services.AddSingleton<IRepartitionerMessageFilter, RepartitionerMessageFilter>();
         services.AddFromExisting<IMessageStatisticsSink, ActivationRepartitioner>();
@@ -62,6 +57,6 @@ public static class ActivationRepartitioningExtensions
             services.AddFromExisting(typeof(ILifecycleParticipant<ISiloLifecycle>), typeof(TRule));
         }
 
-        return services;
+        return builder;
     }
 }

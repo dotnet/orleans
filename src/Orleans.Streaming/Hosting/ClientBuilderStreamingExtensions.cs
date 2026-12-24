@@ -14,7 +14,12 @@ namespace Orleans.Hosting
         /// </summary>
         /// <param name="builder">The builder.</param>
         /// <returns>The client builder.</returns>
-        public static IClientBuilder AddStreaming(this IClientBuilder builder) => builder.ConfigureServices(services => services.AddClientStreaming());
+        public static IClientBuilder AddStreaming(this IClientBuilder builder)
+        {
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.AddClientStreaming();
+            return builder;
+        }
 
         /// <summary>
         /// Adds a new in-memory stream provider to the client, using the default message serializer

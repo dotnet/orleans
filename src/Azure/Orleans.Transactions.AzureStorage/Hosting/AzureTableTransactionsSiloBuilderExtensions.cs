@@ -30,7 +30,7 @@ namespace Orleans.Hosting
         /// <returns>The silo builder.</returns>
         public static ISiloBuilder AddAzureTableTransactionalStateStorage(this ISiloBuilder builder, string name, Action<AzureTableTransactionalStateOptions> configureOptions)
         {
-            return builder.ConfigureServices(services => services.AddAzureTableTransactionalStateStorage(name, ob => ob.Configure(configureOptions)));
+            return builder.AddAzureTableTransactionalStateStorage(name, ob => ob.Configure(configureOptions));
         }
 
         /// <summary>
@@ -53,7 +53,9 @@ namespace Orleans.Hosting
         /// <returns>The silo builder.</returns>
         public static ISiloBuilder AddAzureTableTransactionalStateStorage(this ISiloBuilder builder, string name, Action<OptionsBuilder<AzureTableTransactionalStateOptions>>? configureOptions = null)
         {
-            return builder.ConfigureServices(services => services.AddAzureTableTransactionalStateStorage(name, configureOptions));
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.AddAzureTableTransactionalStateStorage(name, configureOptions);
+            return builder;
         }
     }
 }

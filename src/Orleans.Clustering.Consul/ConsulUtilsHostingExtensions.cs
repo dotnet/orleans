@@ -28,16 +28,15 @@ namespace Orleans.Hosting
             this ISiloBuilder builder,
             Action<ConsulClusteringOptions> configureOptions)
         {
-            return builder.ConfigureServices(
-                services =>
-                {
-                    if (configureOptions != null)
-                    {
-                        services.Configure(configureOptions);
-                    }
+            ArgumentNullException.ThrowIfNull(builder);
+            var services = builder.Services;
+            if (configureOptions != null)
+            {
+                services.Configure(configureOptions);
+            }
 
-                    services.AddSingleton<IMembershipTable, ConsulBasedMembershipTable>();
-                });
+            services.AddSingleton<IMembershipTable, ConsulBasedMembershipTable>();
+            return builder;
         }
 
         /// <summary>
@@ -56,12 +55,11 @@ namespace Orleans.Hosting
             this ISiloBuilder builder,
             Action<OptionsBuilder<ConsulClusteringOptions>> configureOptions)
         {
-            return builder.ConfigureServices(
-                services =>
-                {
-                    configureOptions?.Invoke(services.AddOptions<ConsulClusteringOptions>());
-                    services.AddSingleton<IMembershipTable, ConsulBasedMembershipTable>();
-                });
+            ArgumentNullException.ThrowIfNull(builder);
+            var services = builder.Services;
+            configureOptions?.Invoke(services.AddOptions<ConsulClusteringOptions>());
+            services.AddSingleton<IMembershipTable, ConsulBasedMembershipTable>();
+            return builder;
         }
 
         /// <summary>
@@ -80,15 +78,15 @@ namespace Orleans.Hosting
             this IClientBuilder builder,
             Action<ConsulClusteringOptions> configureOptions)
         {
-            return builder.ConfigureServices(services =>
-                {
-                    if (configureOptions != null)
-                    {
-                        services.Configure(configureOptions);
-                    }
+            ArgumentNullException.ThrowIfNull(builder);
+            var services = builder.Services;
+            if (configureOptions != null)
+            {
+                services.Configure(configureOptions);
+            }
 
-                    services.AddSingleton<IGatewayListProvider, ConsulGatewayListProvider>();
-                });
+            services.AddSingleton<IGatewayListProvider, ConsulGatewayListProvider>();
+            return builder;
         }
 
         /// <summary>
@@ -107,12 +105,11 @@ namespace Orleans.Hosting
             this IClientBuilder builder,
             Action<OptionsBuilder<ConsulClusteringOptions>> configureOptions)
         {
-            return builder.ConfigureServices(
-                services =>
-                {
-                    configureOptions?.Invoke(services.AddOptions<ConsulClusteringOptions>());
-                    services.AddSingleton<IGatewayListProvider, ConsulGatewayListProvider>();
-                });
+            ArgumentNullException.ThrowIfNull(builder);
+            var services = builder.Services;
+            configureOptions?.Invoke(services.AddOptions<ConsulClusteringOptions>());
+            services.AddSingleton<IGatewayListProvider, ConsulGatewayListProvider>();
+            return builder;
         }
     }
 }

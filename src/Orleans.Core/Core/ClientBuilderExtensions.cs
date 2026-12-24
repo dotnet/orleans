@@ -28,7 +28,7 @@ namespace Orleans.Hosting
         /// <returns>The same instance of the <see cref="IClientBuilder"/> for chaining.</returns>
         public static IClientBuilder UseConnectionRetryFilter(this IClientBuilder builder, Func<Exception, CancellationToken, Task<bool>> connectionRetryFilter)
         {
-            return builder.ConfigureServices(collection => collection.AddSingleton<IClientConnectionRetryFilter>(new DelegateConnectionRetryFilter(connectionRetryFilter)));
+            return builder.UseConnectionRetryFilter(new DelegateConnectionRetryFilter(connectionRetryFilter));
         }
 
         /// <summary>
@@ -39,7 +39,9 @@ namespace Orleans.Hosting
         /// <returns>The same instance of the <see cref="IClientBuilder"/> for chaining.</returns>
         public static IClientBuilder UseConnectionRetryFilter(this IClientBuilder builder, IClientConnectionRetryFilter connectionRetryFilter)
         {
-            return builder.ConfigureServices(collection => collection.AddSingleton<IClientConnectionRetryFilter>(connectionRetryFilter));
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.AddSingleton(connectionRetryFilter);
+            return builder;
         }
 
         /// <summary>
@@ -52,7 +54,9 @@ namespace Orleans.Hosting
             this IClientBuilder builder)
             where TConnectionRetryFilter : class, IClientConnectionRetryFilter
         {
-            return builder.ConfigureServices(collection => collection.AddSingleton<IClientConnectionRetryFilter, TConnectionRetryFilter>());
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.AddSingleton<IClientConnectionRetryFilter, TConnectionRetryFilter>();
+            return builder;
         }
 
         private sealed class DelegateConnectionRetryFilter : IClientConnectionRetryFilter
@@ -71,7 +75,7 @@ namespace Orleans.Hosting
         public static IClientBuilder ConfigureServices(this IClientBuilder builder, Action<IServiceCollection> configureDelegate)
         {
             ArgumentNullException.ThrowIfNull(builder);
-            if (configureDelegate == null) throw new ArgumentNullException(nameof(configureDelegate));
+            ArgumentNullException.ThrowIfNull(configureDelegate);
             configureDelegate(builder.Services);
             return builder;
         }
@@ -85,7 +89,9 @@ namespace Orleans.Hosting
         /// <returns>The client builder.</returns>
         public static IClientBuilder Configure<TOptions>(this IClientBuilder builder, Action<TOptions> configureOptions) where TOptions : class
         {
-            return builder.ConfigureServices(services => services.Configure(configureOptions));
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.Configure(configureOptions);
+            return builder;
         }
 
         /// <summary>
@@ -97,7 +103,9 @@ namespace Orleans.Hosting
         /// <returns>The client builder.</returns>
         public static IClientBuilder Configure<TOptions>(this IClientBuilder builder, IConfiguration configuration) where TOptions : class
         {
-            return builder.ConfigureServices(services => services.AddOptions<TOptions>().Bind(configuration));
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.AddOptions<TOptions>().Bind(configuration);
+            return builder;
         }
 
         /// <summary>
@@ -105,7 +113,8 @@ namespace Orleans.Hosting
         /// </summary>
         public static IClientBuilder AddGatewayCountChangedHandler(this IClientBuilder builder, GatewayCountChangedHandler handler)
         {
-            builder.ConfigureServices(services => services.AddSingleton(handler));
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.AddSingleton(handler);
             return builder;
         }
 
@@ -114,7 +123,8 @@ namespace Orleans.Hosting
         /// </summary>
         public static IClientBuilder AddGatewayCountChangedHandler(this IClientBuilder builder, Func<IServiceProvider, GatewayCountChangedHandler> handlerFactory)
         {
-            builder.ConfigureServices(services => services.AddSingleton(handlerFactory));
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.AddSingleton(handlerFactory);
             return builder;
         }
 
@@ -151,7 +161,8 @@ namespace Orleans.Hosting
         /// <returns>The builder.</returns>
         public static IClientBuilder AddClusterConnectionLostHandler(this IClientBuilder builder, ConnectionToClusterLostHandler handler)
         {
-            builder.ConfigureServices(services => services.AddSingleton(handler));
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.AddSingleton(handler);
             return builder;
         }
 
@@ -163,7 +174,8 @@ namespace Orleans.Hosting
         /// <returns>The builder.</returns>
         public static IClientBuilder AddClusterConnectionLostHandler(this IClientBuilder builder, Func<IServiceProvider, ConnectionToClusterLostHandler> handlerFactory)
         {
-            builder.ConfigureServices(services => services.AddSingleton(handlerFactory));
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.AddSingleton(handlerFactory);
             return builder;
         }
 
@@ -233,27 +245,27 @@ namespace Orleans.Hosting
             string serviceId = ClusterOptions.DevelopmentServiceId,
             string clusterId = ClusterOptions.DevelopmentClusterId)
         {
-            return builder.UseStaticClustering(gatewayPorts.Select(p => new IPEndPoint(IPAddress.Loopback, p)).ToArray())
-                .ConfigureServices(services =>
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.UseStaticClustering(gatewayPorts.Select(p => new IPEndPoint(IPAddress.Loopback, p)).ToArray());
+            var services = builder.Services;
+            // If the caller did not override service id or cluster id, configure default values as a fallback.
+            if (string.Equals(serviceId, ClusterOptions.DevelopmentServiceId, StringComparison.Ordinal) && string.Equals(clusterId, ClusterOptions.DevelopmentClusterId, StringComparison.Ordinal))
+            {
+                services.PostConfigure<ClusterOptions>(options =>
                 {
-                    // If the caller did not override service id or cluster id, configure default values as a fallback.
-                    if (string.Equals(serviceId, ClusterOptions.DevelopmentServiceId, StringComparison.Ordinal) && string.Equals(clusterId, ClusterOptions.DevelopmentClusterId, StringComparison.Ordinal))
-                    {
-                        services.PostConfigure<ClusterOptions>(options =>
-                        {
-                            if (string.IsNullOrWhiteSpace(options.ClusterId)) options.ClusterId = ClusterOptions.DevelopmentClusterId;
-                            if (string.IsNullOrWhiteSpace(options.ServiceId)) options.ServiceId = ClusterOptions.DevelopmentServiceId;
-                        });
-                    }
-                    else
-                    {
-                        services.Configure<ClusterOptions>(options =>
-                        {
-                            options.ServiceId = serviceId;
-                            options.ClusterId = clusterId;
-                        });
-                    }
+                    if (string.IsNullOrWhiteSpace(options.ClusterId)) options.ClusterId = ClusterOptions.DevelopmentClusterId;
+                    if (string.IsNullOrWhiteSpace(options.ServiceId)) options.ServiceId = ClusterOptions.DevelopmentServiceId;
                 });
+            }
+            else
+            {
+                services.Configure<ClusterOptions>(options =>
+                {
+                    options.ServiceId = serviceId;
+                    options.ClusterId = clusterId;
+                });
+            }
+            return builder;
         }
 
         /// <summary>
@@ -287,17 +299,16 @@ namespace Orleans.Hosting
         /// </returns>
         public static IClientBuilder UseStaticClustering(this IClientBuilder builder, Action<StaticGatewayListProviderOptions> configureOptions)
         {
-            return builder.ConfigureServices(
-                collection =>
-                {
-                    if (configureOptions != null)
-                    {
-                        collection.Configure(configureOptions);
-                    }
+            ArgumentNullException.ThrowIfNull(builder);
+            var collection = builder.Services;
+            if (configureOptions != null)
+            {
+                collection.Configure(configureOptions);
+            }
 
-                    collection.AddSingleton<IGatewayListProvider, StaticGatewayListProvider>()
-                        .ConfigureFormatter<StaticGatewayListProviderOptions>();
-                });
+            collection.AddSingleton<IGatewayListProvider, StaticGatewayListProvider>()
+                .ConfigureFormatter<StaticGatewayListProviderOptions>();
+            return builder;
         }
 
         /// <summary>
@@ -314,13 +325,12 @@ namespace Orleans.Hosting
         /// </returns>
         public static IClientBuilder UseStaticClustering(this IClientBuilder builder, Action<OptionsBuilder<StaticGatewayListProviderOptions>> configureOptions)
         {
-            return builder.ConfigureServices(
-                collection =>
-                {
-                    configureOptions?.Invoke(collection.AddOptions<StaticGatewayListProviderOptions>());
-                    collection.AddSingleton<IGatewayListProvider, StaticGatewayListProvider>()
-                        .ConfigureFormatter<StaticGatewayListProviderOptions>();
-                });
+            ArgumentNullException.ThrowIfNull(builder);
+            var collection = builder.Services;
+            configureOptions?.Invoke(collection.AddOptions<StaticGatewayListProviderOptions>());
+            collection.AddSingleton<IGatewayListProvider, StaticGatewayListProvider>()
+                .ConfigureFormatter<StaticGatewayListProviderOptions>();
+            return builder;
         }
     }
 }

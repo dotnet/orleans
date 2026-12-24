@@ -28,16 +28,15 @@ namespace Orleans.Hosting
             this ISiloBuilder builder,
             Action<DynamoDBClusteringOptions> configureOptions)
         {
-            return builder.ConfigureServices(
-                services =>
-                {
-                    if (configureOptions != null)
-                    {
-                        services.Configure(configureOptions);
-                    }
+            ArgumentNullException.ThrowIfNull(builder);
+            var services = builder.Services;
+            if (configureOptions != null)
+            {
+                services.Configure(configureOptions);
+            }
 
-                    services.AddSingleton<IMembershipTable, DynamoDBMembershipTable>();
-                });
+            services.AddSingleton<IMembershipTable, DynamoDBMembershipTable>();
+            return builder;
         }
 
         /// <summary>
@@ -56,12 +55,11 @@ namespace Orleans.Hosting
             this ISiloBuilder builder,
             Action<OptionsBuilder<DynamoDBClusteringOptions>> configureOptions)
         {
-            return builder.ConfigureServices(
-                services =>
-                {
-                    configureOptions?.Invoke(services.AddOptions<DynamoDBClusteringOptions>());
-                    services.AddSingleton<IMembershipTable, DynamoDBMembershipTable>();
-                });
+            ArgumentNullException.ThrowIfNull(builder);
+            var services = builder.Services;
+            configureOptions?.Invoke(services.AddOptions<DynamoDBClusteringOptions>());
+            services.AddSingleton<IMembershipTable, DynamoDBMembershipTable>();
+            return builder;
         }
 
         /// <summary>
@@ -80,16 +78,15 @@ namespace Orleans.Hosting
             this IClientBuilder builder,
             Action<DynamoDBGatewayOptions> configureOptions)
         {
-            return builder.ConfigureServices(
-                services =>
-                {
-                    if (configureOptions != null)
-                    {
-                        services.Configure(configureOptions);
-                    }
+            ArgumentNullException.ThrowIfNull(builder);
+            var services = builder.Services;
+            if (configureOptions != null)
+            {
+                services.Configure(configureOptions);
+            }
 
-                    services.AddSingleton<IGatewayListProvider, DynamoDBGatewayListProvider>();
-                });
+            services.AddSingleton<IGatewayListProvider, DynamoDBGatewayListProvider>();
+            return builder;
         }
 
         /// <summary>
@@ -108,12 +105,11 @@ namespace Orleans.Hosting
             this IClientBuilder builder,
             Action<OptionsBuilder<DynamoDBGatewayOptions>> configureOptions)
         {
-            return builder.ConfigureServices(
-                services =>
-                {
-                    configureOptions?.Invoke(services.AddOptions<DynamoDBGatewayOptions>());
-                    services.AddSingleton<IGatewayListProvider, DynamoDBGatewayListProvider>();
-                });
+            ArgumentNullException.ThrowIfNull(builder);
+            var services = builder.Services;
+            configureOptions?.Invoke(services.AddOptions<DynamoDBGatewayOptions>());
+            services.AddSingleton<IGatewayListProvider, DynamoDBGatewayListProvider>();
+            return builder;
         }
     }
 }

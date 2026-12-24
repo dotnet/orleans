@@ -88,12 +88,9 @@ namespace Orleans.Hosting
         public ClusterClientSqsStreamConfigurator(string name, IClientBuilder builder)
             : base(name, builder, SQSAdapterFactory.Create)
         {
-            builder
-                .ConfigureServices(services =>
-                {
-                    services.ConfigureNamedOptionForLogging<SqsOptions>(name)
-                    .ConfigureNamedOptionForLogging<HashRingStreamQueueMapperOptions>(name);
-                });
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.ConfigureNamedOptionForLogging<SqsOptions>(name)
+                .ConfigureNamedOptionForLogging<HashRingStreamQueueMapperOptions>(name);
         }
 
         /// <summary>

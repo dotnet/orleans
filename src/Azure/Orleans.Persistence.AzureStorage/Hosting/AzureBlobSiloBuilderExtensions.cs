@@ -23,7 +23,9 @@ namespace Orleans.Hosting
         /// </summary>
         public static ISiloBuilder AddAzureBlobGrainStorage(this ISiloBuilder builder, string name, Action<AzureBlobStorageOptions> configureOptions)
         {
-            return builder.ConfigureServices(services => services.AddAzureBlobGrainStorage(name, configureOptions));
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.AddAzureBlobGrainStorage(name, configureOptions);
+            return builder;
         }
 
         /// <summary>
@@ -39,7 +41,9 @@ namespace Orleans.Hosting
         /// </summary>
         public static ISiloBuilder AddAzureBlobGrainStorage(this ISiloBuilder builder, string name, Action<OptionsBuilder<AzureBlobStorageOptions>>? configureOptions = null)
         {
-            return builder.ConfigureServices(services => services.AddAzureBlobGrainStorage(name, configureOptions));
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.AddAzureBlobGrainStorage(name, configureOptions);
+            return builder;
         }
     }
 }

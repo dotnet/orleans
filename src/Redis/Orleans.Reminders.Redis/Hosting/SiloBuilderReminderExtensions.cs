@@ -26,7 +26,8 @@ namespace Orleans.Hosting
         /// </returns>
         public static ISiloBuilder UseRedisReminderService(this ISiloBuilder builder, Action<RedisReminderTableOptions> configure)
         {
-            builder.ConfigureServices(services => services.UseRedisReminderService(configure));
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.UseRedisReminderService(configure);
             return builder;
         }
 

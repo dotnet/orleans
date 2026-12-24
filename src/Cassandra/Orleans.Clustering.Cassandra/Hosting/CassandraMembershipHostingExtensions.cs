@@ -19,11 +19,12 @@ public static class CassandraMembershipHostingExtensions
     /// </summary>
     /// <param name="builder">The client builder.</param>
     /// <returns>The client builder.</returns>
-    public static IClientBuilder UseCassandraClustering(this IClientBuilder builder) =>
-        builder.ConfigureServices(services =>
-        {
-            services.AddSingleton<IGatewayListProvider, CassandraGatewayListProvider>();
-        });
+    public static IClientBuilder UseCassandraClustering(this IClientBuilder builder)
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        builder.Services.AddSingleton<IGatewayListProvider, CassandraGatewayListProvider>();
+        return builder;
+    }
 
     /// <summary>
     /// Configures Orleans clustering using Cassandra.
@@ -31,12 +32,8 @@ public static class CassandraMembershipHostingExtensions
     /// <param name="builder">The client builder.</param>
     /// <param name="sessionProvider">A delegate used to create an <see cref="ISession"/>.</param>
     /// <returns>The client builder.</returns>
-    public static IClientBuilder UseCassandraClustering(this IClientBuilder builder, Func<IServiceProvider, Task<ISession>> sessionProvider) =>
-        builder.ConfigureServices(services =>
-        {
-            services.Configure<CassandraClusteringOptions>(o => o.ConfigureClient(sessionProvider));
-            services.AddSingleton<IGatewayListProvider, CassandraGatewayListProvider>();
-        });
+    public static IClientBuilder UseCassandraClustering(this IClientBuilder builder, Func<IServiceProvider, Task<ISession>> sessionProvider)
+        => builder.UseCassandraClustering(o => o.ConfigureClient(sessionProvider));
 
     /// <summary>
     /// Configures Orleans clustering using Cassandra.
@@ -44,12 +41,14 @@ public static class CassandraMembershipHostingExtensions
     /// <param name="builder">The client builder.</param>
     /// <param name="configureOptions">A delegate used to configure the Cassandra client.</param>
     /// <returns>The client builder.</returns>
-    public static IClientBuilder UseCassandraClustering(this IClientBuilder builder, Action<CassandraClusteringOptions> configureOptions) =>
-        builder.ConfigureServices(services =>
-        {
-            services.Configure<CassandraClusteringOptions>(configureOptions);
-            services.AddSingleton<IGatewayListProvider, CassandraGatewayListProvider>();
-        });
+    public static IClientBuilder UseCassandraClustering(this IClientBuilder builder, Action<CassandraClusteringOptions> configureOptions)
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        var services = builder.Services;
+        services.Configure<CassandraClusteringOptions>(configureOptions);
+        services.AddSingleton<IGatewayListProvider, CassandraGatewayListProvider>();
+        return builder;
+    }
 
     /// <summary>
     /// Configures Orleans clustering using Cassandra.
@@ -58,12 +57,8 @@ public static class CassandraMembershipHostingExtensions
     /// <param name="connectionString">The Cassandra connection string.</param>
     /// <param name="keyspace">The Cassandra keyspace, which defaults to <c>orleans</c>.</param>
     /// <returns>The client builder.</returns>
-    public static IClientBuilder UseCassandraClustering(this IClientBuilder builder, string connectionString, string keyspace = "orleans") =>
-        builder.ConfigureServices(services =>
-        {
-            services.Configure<CassandraClusteringOptions>(o => o.ConfigureClient(connectionString, keyspace));
-            services.AddSingleton<IGatewayListProvider, CassandraGatewayListProvider>();
-        });
+    public static IClientBuilder UseCassandraClustering(this IClientBuilder builder, string connectionString, string keyspace = "orleans")
+        => builder.UseCassandraClustering(o => o.ConfigureClient(connectionString, keyspace));
 
     /// <summary>
     /// Configures Orleans clustering using Cassandra.
@@ -71,11 +66,12 @@ public static class CassandraMembershipHostingExtensions
     /// <param name="builder">The silo builder.</param>
     /// <returns>The silo builder.</returns>
     /// <remarks>Pulls <see cref="IOptions{TOptions}"/> of type <see cref="ClusterOptions"/> and <see cref="ISession"/> from the DI container</remarks>
-    public static ISiloBuilder UseCassandraClustering(this ISiloBuilder builder) =>
-        builder.ConfigureServices(services =>
-        {
-            services.AddSingleton<IMembershipTable, CassandraClusteringTable>();
-        });
+    public static ISiloBuilder UseCassandraClustering(this ISiloBuilder builder)
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        builder.Services.AddSingleton<IMembershipTable, CassandraClusteringTable>();
+        return builder;
+    }
 
     /// <summary>
     /// Configures Orleans clustering using Cassandra.
@@ -83,12 +79,8 @@ public static class CassandraMembershipHostingExtensions
     /// <param name="builder">The silo builder.</param>
     /// <param name="sessionProvider">A delegate used to create an <see cref="ISession"/>.</param>
     /// <returns>The silo builder.</returns>
-    public static ISiloBuilder UseCassandraClustering(this ISiloBuilder builder, Func<IServiceProvider, Task<ISession>> sessionProvider) =>
-        builder.ConfigureServices(services =>
-        {
-            services.Configure<CassandraClusteringOptions>(o => o.ConfigureClient(sessionProvider));
-            services.AddSingleton<IMembershipTable, CassandraClusteringTable>();
-        });
+    public static ISiloBuilder UseCassandraClustering(this ISiloBuilder builder, Func<IServiceProvider, Task<ISession>> sessionProvider)
+        => builder.UseCassandraClustering(o => o.ConfigureClient(sessionProvider));
 
     /// <summary>
     /// Configures Orleans clustering using Cassandra.
@@ -96,12 +88,14 @@ public static class CassandraMembershipHostingExtensions
     /// <param name="builder">The silo builder.</param>
     /// <param name="configureOptions">A delegate used to configure the Cassandra client.</param>
     /// <returns>The silo builder.</returns>
-    public static ISiloBuilder UseCassandraClustering(this ISiloBuilder builder, Action<CassandraClusteringOptions> configureOptions) =>
-        builder.ConfigureServices(services =>
-        {
-            services.Configure<CassandraClusteringOptions>(configureOptions);
-            services.AddSingleton<IMembershipTable, CassandraClusteringTable>();
-        });
+    public static ISiloBuilder UseCassandraClustering(this ISiloBuilder builder, Action<CassandraClusteringOptions> configureOptions)
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        var services = builder.Services;
+        services.Configure<CassandraClusteringOptions>(configureOptions);
+        services.AddSingleton<IMembershipTable, CassandraClusteringTable>();
+        return builder;
+    }
 
     /// <summary>
     /// Configures Orleans clustering using Cassandra.
@@ -110,10 +104,6 @@ public static class CassandraMembershipHostingExtensions
     /// <param name="connectionString">The Cassandra connection string.</param>
     /// <param name="keyspace">The Cassandra keyspace, which defaults to <c>orleans</c>.</param>
     /// <returns>The silo builder.</returns>
-    public static ISiloBuilder UseCassandraClustering(this ISiloBuilder builder, string connectionString, string keyspace = "orleans") =>
-        builder.ConfigureServices(services =>
-        {
-            services.Configure<CassandraClusteringOptions>(o => o.ConfigureClient(connectionString, keyspace));
-            services.AddSingleton<IMembershipTable, CassandraClusteringTable>();
-        });
+    public static ISiloBuilder UseCassandraClustering(this ISiloBuilder builder, string connectionString, string keyspace = "orleans")
+        => builder.UseCassandraClustering(o => o.ConfigureClient(connectionString, keyspace));
 }

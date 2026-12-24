@@ -11,6 +11,10 @@ namespace Orleans.Hosting
         /// <param name="builder">The client builder.</param>
         /// <returns>The client builder.</returns>
         public static IClientBuilder UseTransactions(this IClientBuilder builder)
-            => builder.ConfigureServices(services => services.UseTransactionsWithClient());
+        {
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.UseTransactionsWithClient();
+            return builder;
+        }
     }
 }

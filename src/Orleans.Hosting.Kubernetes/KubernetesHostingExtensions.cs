@@ -17,7 +17,7 @@ namespace Orleans.Hosting
         /// </summary>
         public static ISiloBuilder UseKubernetesHosting(this ISiloBuilder siloBuilder)
         {
-            return siloBuilder.ConfigureServices(services => services.UseKubernetesHosting(configureOptions: null));
+            return siloBuilder.UseKubernetesHosting(configureOptions: null);
         }
 
         /// <summary>
@@ -25,7 +25,9 @@ namespace Orleans.Hosting
         /// </summary>
         public static ISiloBuilder UseKubernetesHosting(this ISiloBuilder siloBuilder, Action<OptionsBuilder<KubernetesHostingOptions>>? configureOptions)
         {
-            return siloBuilder.ConfigureServices(services => services.UseKubernetesHosting(configureOptions));
+            ArgumentNullException.ThrowIfNull(siloBuilder);
+            siloBuilder.Services.UseKubernetesHosting(configureOptions);
+            return siloBuilder;
         }
 
         /// <summary>

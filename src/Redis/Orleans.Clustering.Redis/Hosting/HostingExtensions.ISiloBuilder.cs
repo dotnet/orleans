@@ -17,15 +17,15 @@ namespace Microsoft.Extensions.Hosting
         /// </summary>
         public static ISiloBuilder UseRedisClustering(this ISiloBuilder builder, Action<RedisClusteringOptions> configuration)
         {
-            return builder.ConfigureServices(services =>
+            ArgumentNullException.ThrowIfNull(builder);
+            var services = builder.Services;
+            if (configuration != null)
             {
-                if (configuration != null)
-                {
-                    services.Configure(configuration);
-                }
+                services.Configure(configuration);
+            }
 
-                services.AddRedisClustering();
-            });
+            services.AddRedisClustering();
+            return builder;
         }
 
         /// <summary>
@@ -33,12 +33,10 @@ namespace Microsoft.Extensions.Hosting
         /// </summary>
         public static ISiloBuilder UseRedisClustering(this ISiloBuilder builder, string redisConnectionString)
         {
-            return builder.ConfigureServices(services => services
-                .Configure<RedisClusteringOptions>(options =>
-                {
-                    options.ConfigurationOptions = ConfigurationOptions.Parse(redisConnectionString);
-                })
-                .AddRedisClustering());
+            return builder.UseRedisClustering(options =>
+            {
+                options.ConfigurationOptions = ConfigurationOptions.Parse(redisConnectionString);
+            });
         }
 
         internal static IServiceCollection AddRedisClustering(this IServiceCollection services)

@@ -14,7 +14,12 @@ namespace Orleans.Hosting
         /// </summary>
         /// <param name="builder">The builder.</param>
         /// <returns>The silo builder.</returns>
-        public static ISiloBuilder AddStreaming(this ISiloBuilder builder) => builder.ConfigureServices(services => services.AddSiloStreaming());
+        public static ISiloBuilder AddStreaming(this ISiloBuilder builder)
+        {
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.AddSiloStreaming();
+            return builder;
+        }
 
         /// <summary>
         /// Configures the silo to use persistent streams.
@@ -45,7 +50,9 @@ namespace Orleans.Hosting
         /// <returns>The silo builder.</returns>
         public static ISiloBuilder AddStreamFilter<T>(this ISiloBuilder builder, string name) where T : class, IStreamFilter
         {
-            return builder.ConfigureServices(svc => svc.AddStreamFilter<T>(name));
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.AddStreamFilter<T>(name);
+            return builder;
         }
 
         /// <summary>
@@ -57,7 +64,9 @@ namespace Orleans.Hosting
         /// <returns>The client builder.</returns>
         public static IClientBuilder AddStreamFilter<T>(this IClientBuilder builder, string name) where T : class, IStreamFilter
         {
-            return builder.ConfigureServices(svc => svc.AddStreamFilter<T>(name));
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.AddStreamFilter<T>(name);
+            return builder;
         }
     }
 }

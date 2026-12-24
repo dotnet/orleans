@@ -40,17 +40,15 @@ namespace Orleans.Hosting
         /// <returns>The silo builder.</returns>
         public static ISiloBuilder AddCustomStorageBasedLogConsistencyProvider(this ISiloBuilder builder, string name = "LogStorage", string? primaryCluster = null)
         {
-            return builder.ConfigureServices(services => services.AddCustomStorageBasedLogConsistencyProvider(name, primaryCluster));
-        }
-
-        internal static void AddCustomStorageBasedLogConsistencyProvider(this IServiceCollection services, string name, string? primaryCluster)
-        {
+            ArgumentNullException.ThrowIfNull(builder);
+            var services = builder.Services;
             services.AddLogConsistencyProtocolServicesFactory();
             services.AddOptions<CustomStorageLogConsistencyOptions>(name)
                     .Configure(options => options.PrimaryCluster = primaryCluster);
             services.ConfigureNamedOptionForLogging<CustomStorageLogConsistencyOptions>(name)
                 .AddKeyedSingleton<ILogViewAdaptorFactory>(name, (sp, key) => LogConsistencyProviderFactory.Create(sp, key as string))
                 .TryAddSingleton<ILogViewAdaptorFactory>(sp => sp.GetKeyedService<ILogViewAdaptorFactory>(ProviderConstants.DEFAULT_STORAGE_PROVIDER_NAME)!);
+            return builder;
         }
     }
 }

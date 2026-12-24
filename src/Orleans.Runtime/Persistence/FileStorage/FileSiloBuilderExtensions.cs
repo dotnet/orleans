@@ -35,10 +35,12 @@ public static class FileSiloBuilderExtensions
     public static ISiloBuilder AddFileGrainStorage(
         this ISiloBuilder builder,
         string providerName,
-        Action<FileGrainStorageOptions> options) =>
-        builder.ConfigureServices(
-            services => services.AddFileGrainStorage(
-                providerName, options));
+        Action<FileGrainStorageOptions> options)
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        builder.Services.AddFileGrainStorage(providerName, options);
+        return builder;
+    }
 
     /// <summary>
     /// Configures file grain storage as the default grain storage provider.

@@ -72,6 +72,7 @@ namespace Orleans.Hosting
             string serviceId = ClusterOptions.DevelopmentServiceId,
             string clusterId = ClusterOptions.DevelopmentClusterId)
         {
+            ArgumentNullException.ThrowIfNull(builder);
             builder.Configure<EndpointOptions>(options =>
             {
                 options.AdvertisedIPAddress = IPAddress.Loopback;
@@ -80,26 +81,24 @@ namespace Orleans.Hosting
             });
 
             builder.UseDevelopmentClustering(optionsBuilder => ConfigurePrimarySiloEndpoint(optionsBuilder, primarySiloEndpoint));
-            builder.ConfigureServices(services =>
+            var services = builder.Services;
+            // If the caller did not override service id or cluster id, configure default values as a fallback.
+            if (string.Equals(serviceId, ClusterOptions.DevelopmentServiceId, StringComparison.Ordinal) && string.Equals(clusterId, ClusterOptions.DevelopmentClusterId, StringComparison.Ordinal))
             {
-                // If the caller did not override service id or cluster id, configure default values as a fallback.
-                if (string.Equals(serviceId, ClusterOptions.DevelopmentServiceId, StringComparison.Ordinal) && string.Equals(clusterId, ClusterOptions.DevelopmentClusterId, StringComparison.Ordinal))
+                services.PostConfigure<ClusterOptions>(options =>
                 {
-                    services.PostConfigure<ClusterOptions>(options =>
-                    {
-                        if (string.IsNullOrWhiteSpace(options.ClusterId)) options.ClusterId = ClusterOptions.DevelopmentClusterId;
-                        if (string.IsNullOrWhiteSpace(options.ServiceId)) options.ServiceId = ClusterOptions.DevelopmentServiceId;
-                    });
-                }
-                else
+                    if (string.IsNullOrWhiteSpace(options.ClusterId)) options.ClusterId = ClusterOptions.DevelopmentClusterId;
+                    if (string.IsNullOrWhiteSpace(options.ServiceId)) options.ServiceId = ClusterOptions.DevelopmentServiceId;
+                });
+            }
+            else
+            {
+                services.Configure<ClusterOptions>(options =>
                 {
-                    services.Configure<ClusterOptions>(options =>
-                    {
-                        options.ServiceId = serviceId;
-                        options.ClusterId = clusterId;
-                    });
-                }
-            });
+                    options.ServiceId = serviceId;
+                    options.ClusterId = clusterId;
+                });
+            }
 
             return builder;
         }
@@ -134,18 +133,17 @@ namespace Orleans.Hosting
             this ISiloBuilder builder,
             Action<OptionsBuilder<DevelopmentClusterMembershipOptions>> configureOptions)
         {
-            return builder.ConfigureServices(
-                services =>
-                {
-                    configureOptions?.Invoke(services.AddOptions<DevelopmentClusterMembershipOptions>());
-                    services.ConfigureFormatter<DevelopmentClusterMembershipOptions>();
-                    services
-                        .AddSingleton<SystemTargetBasedMembershipTable>()
-                        .AddFromExisting<IMembershipTable, SystemTargetBasedMembershipTable>();
-                    services
-                        .AddSingleton<MembershipTableSystemTarget>()
-                        .AddFromExisting<ILifecycleParticipant<ISiloLifecycle>, MembershipTableSystemTarget>();
-                });
+            ArgumentNullException.ThrowIfNull(builder);
+            var services = builder.Services;
+            configureOptions?.Invoke(services.AddOptions<DevelopmentClusterMembershipOptions>());
+            services.ConfigureFormatter<DevelopmentClusterMembershipOptions>();
+            services
+                .AddSingleton<SystemTargetBasedMembershipTable>()
+                .AddFromExisting<IMembershipTable, SystemTargetBasedMembershipTable>();
+            services
+                .AddSingleton<MembershipTableSystemTarget>()
+                .AddFromExisting<ILifecycleParticipant<ISiloLifecycle>, MembershipTableSystemTarget>();
+            return builder;
         }
 
         private static void ConfigurePrimarySiloEndpoint(OptionsBuilder<DevelopmentClusterMembershipOptions> optionsBuilder, IPEndPoint? primarySiloEndpoint)

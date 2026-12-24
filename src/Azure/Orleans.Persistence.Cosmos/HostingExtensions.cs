@@ -227,7 +227,7 @@ public static class HostingExtensions
         this IServiceCollection services,
         Action<CosmosGrainStorageOptions> configureOptions)
     {
-        return services.AddCosmosGrainStorage(ProviderConstants.DEFAULT_STORAGE_PROVIDER_NAME, ob => ob.Configure(configureOptions));
+        return services.AddCosmosGrainStorage(ProviderConstants.DEFAULT_STORAGE_PROVIDER_NAME, configureOptions);
     }
 
     /// <summary>

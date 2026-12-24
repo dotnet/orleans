@@ -21,7 +21,7 @@ public static class FirestoreStorageHostingExtensions
     /// </summary>
     public static IServiceCollection AddFirestoreGrainStorageAsDefault(this IServiceCollection services, Action<FirestoreStateStorageOptions> configureOptions)
     {
-        return services.AddFirestoreGrainStorage(ProviderConstants.DEFAULT_STORAGE_PROVIDER_NAME, ob => ob.Configure(configureOptions));
+        return services.AddFirestoreGrainStorage(ProviderConstants.DEFAULT_STORAGE_PROVIDER_NAME, configureOptions);
     }
 
     /// <summary>
@@ -69,7 +69,9 @@ public static class FirestoreStorageHostingExtensions
     /// </summary>
     public static ISiloBuilder AddFirestoreGrainStorage(this ISiloBuilder builder, string name, Action<FirestoreStateStorageOptions> configureOptions)
     {
-        return builder.ConfigureServices(services => services.AddFirestoreGrainStorage(name, configureOptions));
+        ArgumentNullException.ThrowIfNull(builder);
+        builder.Services.AddFirestoreGrainStorage(name, configureOptions);
+        return builder;
     }
 
     /// <summary>
@@ -85,6 +87,8 @@ public static class FirestoreStorageHostingExtensions
     /// </summary>
     public static ISiloBuilder AddFirestoreGrainStorage(this ISiloBuilder builder, string name, Action<OptionsBuilder<FirestoreStateStorageOptions>>? configureOptions = null)
     {
-        return builder.ConfigureServices(services => services.AddFirestoreGrainStorage(name, configureOptions));
+        ArgumentNullException.ThrowIfNull(builder);
+        builder.Services.AddFirestoreGrainStorage(name, configureOptions);
+        return builder;
     }
 }

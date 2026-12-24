@@ -69,7 +69,8 @@ public static class FirestoreReminderServiceExtensions
     public static ISiloBuilder UseFirestoreReminderService(this ISiloBuilder builder,
         Action<FirestoreOptions> configure)
     {
-        builder.ConfigureServices(services => services.UseFirestoreReminderService(configure));
+        ArgumentNullException.ThrowIfNull(builder);
+        builder.Services.UseFirestoreReminderService(configure);
         return builder;
     }
 
@@ -88,7 +89,8 @@ public static class FirestoreReminderServiceExtensions
     public static ISiloBuilder UseFirestoreReminderService(this ISiloBuilder builder,
         Action<OptionsBuilder<FirestoreOptions>> configureOptions)
     {
-        builder.ConfigureServices(services => services.UseFirestoreReminderService(configureOptions));
+        ArgumentNullException.ThrowIfNull(builder);
+        builder.Services.UseFirestoreReminderService(configureOptions);
         return builder;
     }
 }

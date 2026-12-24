@@ -30,17 +30,16 @@ namespace Orleans.Hosting
             this ISiloBuilder builder,
             Action<AzureStorageClusteringOptions> configureOptions)
         {
-            return builder.ConfigureServices(
-                services =>
-                {
-                    if (configureOptions != null)
-                    {
-                        services.Configure(configureOptions);
-                    }
+            ArgumentNullException.ThrowIfNull(builder);
+            var services = builder.Services;
+            if (configureOptions != null)
+            {
+                services.Configure(configureOptions);
+            }
 
-                    services.AddSingleton<IMembershipTable, AzureBasedMembershipTable>()
-                    .ConfigureFormatter<AzureStorageClusteringOptions>();
-                });
+            services.AddSingleton<IMembershipTable, AzureBasedMembershipTable>()
+            .ConfigureFormatter<AzureStorageClusteringOptions>();
+            return builder;
         }
 
         /// <summary>
@@ -59,14 +58,13 @@ namespace Orleans.Hosting
             this ISiloBuilder builder,
             Action<OptionsBuilder<AzureStorageClusteringOptions>> configureOptions)
         {
-            return builder.ConfigureServices(
-                services =>
-                {
-                    configureOptions?.Invoke(services.AddOptions<AzureStorageClusteringOptions>());
-                    services.AddTransient<IConfigurationValidator>(sp => new AzureStorageClusteringOptionsValidator(sp.GetRequiredService<IOptionsMonitor<AzureStorageClusteringOptions>>().Get(Options.DefaultName), Options.DefaultName));
-                    services.AddSingleton<IMembershipTable, AzureBasedMembershipTable>()
-                    .ConfigureFormatter<AzureStorageClusteringOptions>();
-                });
+            ArgumentNullException.ThrowIfNull(builder);
+            var services = builder.Services;
+            configureOptions?.Invoke(services.AddOptions<AzureStorageClusteringOptions>());
+            services.AddTransient<IConfigurationValidator>(sp => new AzureStorageClusteringOptionsValidator(sp.GetRequiredService<IOptionsMonitor<AzureStorageClusteringOptions>>().Get(Options.DefaultName), Options.DefaultName));
+            services.AddSingleton<IMembershipTable, AzureBasedMembershipTable>()
+            .ConfigureFormatter<AzureStorageClusteringOptions>();
+            return builder;
         }
 
         /// <summary>
@@ -85,17 +83,16 @@ namespace Orleans.Hosting
             this IClientBuilder builder,
             Action<AzureStorageGatewayOptions> configureOptions)
         {
-            return builder.ConfigureServices(
-                services =>
-                {
-                    if (configureOptions != null)
-                    {
-                        services.Configure(configureOptions);
-                    }
+            ArgumentNullException.ThrowIfNull(builder);
+            var services = builder.Services;
+            if (configureOptions != null)
+            {
+                services.Configure(configureOptions);
+            }
 
-                    services.AddSingleton<IGatewayListProvider, AzureGatewayListProvider>()
-                    .ConfigureFormatter<AzureStorageGatewayOptions>();
-                });
+            services.AddSingleton<IGatewayListProvider, AzureGatewayListProvider>()
+            .ConfigureFormatter<AzureStorageGatewayOptions>();
+            return builder;
         }
 
         /// <summary>
@@ -114,14 +111,13 @@ namespace Orleans.Hosting
             this IClientBuilder builder,
             Action<OptionsBuilder<AzureStorageGatewayOptions>> configureOptions)
         {
-            return builder.ConfigureServices(
-                services =>
-                {
-                    configureOptions?.Invoke(services.AddOptions<AzureStorageGatewayOptions>());
-                    services.AddTransient<IConfigurationValidator>(sp => new AzureStorageGatewayOptionsValidator(sp.GetRequiredService<IOptionsMonitor<AzureStorageGatewayOptions>>().Get(Options.DefaultName), Options.DefaultName));
-                    services.AddSingleton<IGatewayListProvider, AzureGatewayListProvider>()
-                    .ConfigureFormatter<AzureStorageGatewayOptions>();
-                });
+            ArgumentNullException.ThrowIfNull(builder);
+            var services = builder.Services;
+            configureOptions?.Invoke(services.AddOptions<AzureStorageGatewayOptions>());
+            services.AddTransient<IConfigurationValidator>(sp => new AzureStorageGatewayOptionsValidator(sp.GetRequiredService<IOptionsMonitor<AzureStorageGatewayOptions>>().Get(Options.DefaultName), Options.DefaultName));
+            services.AddSingleton<IGatewayListProvider, AzureGatewayListProvider>()
+            .ConfigureFormatter<AzureStorageGatewayOptions>();
+            return builder;
         }
     }
 }

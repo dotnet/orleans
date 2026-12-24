@@ -43,7 +43,7 @@ public static class FirestoreGrainDirectoryExtensions
         this ISiloBuilder builder,
         Action<FirestoreOptions> configureOptions)
     {
-        return builder.UseFirestoreGrainDirectoryAsDefault(ob => ob.Configure(configureOptions));
+        return builder.AddFirestoreGrainDirectory(GrainDirectoryAttribute.DEFAULT_GRAIN_DIRECTORY, configureOptions);
     }
 
     /// <summary>
@@ -56,8 +56,7 @@ public static class FirestoreGrainDirectoryExtensions
         this ISiloBuilder builder,
         Action<OptionsBuilder<FirestoreOptions>> configureOptions)
     {
-        return builder.ConfigureServices(services =>
-            services.AddFirestoreGrainDirectory(GrainDirectoryAttribute.DEFAULT_GRAIN_DIRECTORY, configureOptions));
+        return builder.AddFirestoreGrainDirectory(GrainDirectoryAttribute.DEFAULT_GRAIN_DIRECTORY, configureOptions);
     }
 
     /// <summary>
@@ -87,6 +86,9 @@ public static class FirestoreGrainDirectoryExtensions
         string name,
         Action<OptionsBuilder<FirestoreOptions>> configureOptions)
     {
-        return builder.ConfigureServices(services => services.AddFirestoreGrainDirectory(name, configureOptions));
+        ArgumentNullException.ThrowIfNull(builder);
+        ArgumentNullException.ThrowIfNull(configureOptions);
+        builder.Services.AddFirestoreGrainDirectory(name, configureOptions);
+        return builder;
     }
 }

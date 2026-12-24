@@ -30,14 +30,10 @@ public static class ActivationRebalancerExtensions
     public static ISiloBuilder AddActivationRebalancer<
         [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TProvider>(
         this ISiloBuilder builder)
-        where TProvider : class, IFailedSessionBackoffProvider =>
-        builder.ConfigureServices(service => service.AddActivationRebalancer<TProvider>());
-
-    private static IServiceCollection AddActivationRebalancer<
-        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TProvider>(
-        this IServiceCollection services)
         where TProvider : class, IFailedSessionBackoffProvider
     {
+        ArgumentNullException.ThrowIfNull(builder);
+        var services = builder.Services;
         services.AddSingleton<ActivationRebalancerMonitor>();
         services.AddFromExisting<IActivationRebalancer, ActivationRebalancerMonitor>();
         services.AddFromExisting<ILifecycleParticipant<ISiloLifecycle>, ActivationRebalancerMonitor>();
@@ -50,6 +46,6 @@ public static class ActivationRebalancerExtensions
             services.AddFromExisting(typeof(ILifecycleParticipant<ISiloLifecycle>), typeof(TProvider));
         }
 
-        return services;
+        return builder;
     }
 }

@@ -58,14 +58,13 @@ namespace Orleans.Hosting
         /// <returns>The silo builder.</returns>
         public static ISiloBuilder AddMemoryGrainStorage(this ISiloBuilder builder, string name, Action<OptionsBuilder<MemoryGrainStorageOptions>>? configureOptions = null)
         {
-            return builder
-                .ConfigureServices(services =>
-                {
-                    configureOptions?.Invoke(services.AddOptions<MemoryGrainStorageOptions>(name));
-                    services.AddTransient<IPostConfigureOptions<MemoryGrainStorageOptions>, DefaultStorageProviderSerializerOptionsConfigurator<MemoryGrainStorageOptions>>();
-                    services.ConfigureNamedOptionForLogging<MemoryGrainStorageOptions>(name);
-                    services.AddGrainStorage(name, MemoryGrainStorageFactory.Create);
-                });
+            ArgumentNullException.ThrowIfNull(builder);
+            var services = builder.Services;
+            configureOptions?.Invoke(services.AddOptions<MemoryGrainStorageOptions>(name));
+            services.AddTransient<IPostConfigureOptions<MemoryGrainStorageOptions>, DefaultStorageProviderSerializerOptionsConfigurator<MemoryGrainStorageOptions>>();
+            services.ConfigureNamedOptionForLogging<MemoryGrainStorageOptions>(name);
+            services.AddGrainStorage(name, MemoryGrainStorageFactory.Create);
+            return builder;
         }
     }
 }

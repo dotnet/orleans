@@ -91,9 +91,8 @@ public sealed class ClusterClientRedisStreamConfigurator : ClusterClientPersiste
         ArgumentNullException.ThrowIfNull(name);
         ArgumentNullException.ThrowIfNull(builder);
 
-        builder
-            .ConfigureServices(services => services.ConfigureNamedOptionForLogging<RedisStreamingOptions>(name)
-                    .ConfigureNamedOptionForLogging<HashRingStreamQueueMapperOptions>(name));
+        builder.Services.ConfigureNamedOptionForLogging<RedisStreamingOptions>(name)
+            .ConfigureNamedOptionForLogging<HashRingStreamQueueMapperOptions>(name);
     }
 
     /// <summary>
