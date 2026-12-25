@@ -30,7 +30,9 @@ public static class DynamoDBTransactionSiloBuilderExtensions
     /// <returns>The silo builder.</returns>
     public static ISiloBuilder AddDynamoDBTransactionalStateStorage(this ISiloBuilder builder, string name, Action<DynamoDBTransactionalStorageOptions> configureOptions)
     {
-        return builder.ConfigureServices(services => services.AddDynamoDBTransactionalStateStorage(name, ob => ob.Configure(configureOptions)));
+        ArgumentNullException.ThrowIfNull(builder);
+        builder.Services.AddDynamoDBTransactionalStateStorage(name, ob => ob.Configure(configureOptions));
+        return builder;
     }
 
     /// <summary>
@@ -53,6 +55,8 @@ public static class DynamoDBTransactionSiloBuilderExtensions
     /// <returns>The silo builder.</returns>
     public static ISiloBuilder AddDynamoDBTransactionalStateStorage(this ISiloBuilder builder, string name, Action<OptionsBuilder<DynamoDBTransactionalStorageOptions>>? configureOptions = null)
     {
-        return builder.ConfigureServices(services => services.AddDynamoDBTransactionalStateStorage(name, configureOptions));
+        ArgumentNullException.ThrowIfNull(builder);
+        builder.Services.AddDynamoDBTransactionalStateStorage(name, configureOptions);
+        return builder;
     }
 }

@@ -53,17 +53,16 @@ public static class FirestoreClusteringExtensions
         this ISiloBuilder builder,
         Action<OptionsBuilder<FirestoreOptions>> configureOptions)
     {
-        return builder.ConfigureServices(
-            services =>
-            {
-                configureOptions?.Invoke(services.AddOptions<FirestoreOptions>());
-                services.AddTransient<IConfigurationValidator>(sp =>
-                    new FirestoreOptionsValidator<FirestoreOptions>(
-                        sp.GetRequiredService<IOptionsMonitor<FirestoreOptions>>()
-                            .Get(Options.DefaultName)));
-                services.AddSingleton<IMembershipTable, FirestoreMembershipTable>()
-                    .ConfigureFormatter<FirestoreOptions>();
-            });
+        ArgumentNullException.ThrowIfNull(builder);
+        var services = builder.Services;
+        configureOptions?.Invoke(services.AddOptions<FirestoreOptions>());
+        services.AddTransient<IConfigurationValidator>(sp =>
+            new FirestoreOptionsValidator<FirestoreOptions>(
+                sp.GetRequiredService<IOptionsMonitor<FirestoreOptions>>()
+                    .Get(Options.DefaultName)));
+        services.AddSingleton<IMembershipTable, FirestoreMembershipTable>()
+            .ConfigureFormatter<FirestoreOptions>();
+        return builder;
     }
 
     /// <summary>
@@ -107,15 +106,14 @@ public static class FirestoreClusteringExtensions
         this IClientBuilder builder,
         Action<OptionsBuilder<FirestoreOptions>> configureOptions)
     {
-        return builder.ConfigureServices(
-            services =>
-            {
-                configureOptions?.Invoke(services.AddOptions<FirestoreOptions>());
-                services.AddTransient<IConfigurationValidator>(sp =>
-                    new FirestoreOptionsValidator<FirestoreOptions>(
-                        sp.GetRequiredService<IOptionsMonitor<FirestoreOptions>>().Get(Options.DefaultName)));
-                services.AddSingleton<IGatewayListProvider, FirestoreGatewayListProvider>()
-                    .ConfigureFormatter<FirestoreOptions>();
-            });
+        ArgumentNullException.ThrowIfNull(builder);
+        var services = builder.Services;
+        configureOptions?.Invoke(services.AddOptions<FirestoreOptions>());
+        services.AddTransient<IConfigurationValidator>(sp =>
+            new FirestoreOptionsValidator<FirestoreOptions>(
+                sp.GetRequiredService<IOptionsMonitor<FirestoreOptions>>().Get(Options.DefaultName)));
+        services.AddSingleton<IGatewayListProvider, FirestoreGatewayListProvider>()
+            .ConfigureFormatter<FirestoreOptions>();
+        return builder;
     }
 }

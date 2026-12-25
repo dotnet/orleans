@@ -23,7 +23,9 @@ namespace Orleans.Hosting
         /// </summary>
         public static ISiloBuilder AddRedisGrainStorage(this ISiloBuilder builder, string name, Action<RedisStorageOptions> configureOptions)
         {
-            return builder.ConfigureServices(services => services.AddRedisGrainStorage(name, configureOptions));
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.AddRedisGrainStorage(name, configureOptions);
+            return builder;
         }
 
         /// <summary>
@@ -51,7 +53,9 @@ namespace Orleans.Hosting
         /// </summary>
         public static ISiloBuilder AddRedisGrainStorage(this ISiloBuilder builder, string name, Action<OptionsBuilder<RedisStorageOptions>>? configureOptionsBuilder)
         {
-            return builder.ConfigureServices(services => services.AddRedisGrainStorage(name, configureOptionsBuilder));
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.AddRedisGrainStorage(name, configureOptionsBuilder);
+            return builder;
         }
     }
 }

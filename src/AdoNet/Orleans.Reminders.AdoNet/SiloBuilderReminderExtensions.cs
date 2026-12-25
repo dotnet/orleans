@@ -38,7 +38,9 @@ namespace Orleans.Hosting
             this ISiloBuilder builder,
             Action<OptionsBuilder<AdoNetReminderTableOptions>> configureOptions)
         {
-            return builder.ConfigureServices(services => services.UseAdoNetReminderService(configureOptions));
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.UseAdoNetReminderService(configureOptions);
+            return builder;
         }
 
         /// <summary>Adds reminder storage using ADO.NET. Instructions on configuring your database are available at <see href="http://aka.ms/orleans-sql-scripts"/>.</summary>

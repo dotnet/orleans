@@ -22,7 +22,9 @@ namespace Orleans.Hosting
             where TExtensionInterface : class, IGrainExtension
             where TExtension : class, TExtensionInterface
         {
-            return builder.ConfigureServices(services => services.AddKeyedTransient<IGrainExtension, TExtension>(typeof(TExtensionInterface)));
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.AddKeyedTransient<IGrainExtension, TExtension>(typeof(TExtensionInterface));
+            return builder;
         }
     }
 }

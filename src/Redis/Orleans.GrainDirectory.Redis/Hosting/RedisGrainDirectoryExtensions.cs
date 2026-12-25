@@ -24,7 +24,7 @@ namespace Orleans.Hosting
             this ISiloBuilder builder,
             Action<RedisGrainDirectoryOptions> configureOptions)
         {
-            return builder.UseRedisGrainDirectoryAsDefault(ob => ob.Configure(configureOptions));
+            return builder.AddRedisGrainDirectory(GrainDirectoryAttribute.DEFAULT_GRAIN_DIRECTORY, configureOptions);
         }
 
         /// <summary>
@@ -37,7 +37,7 @@ namespace Orleans.Hosting
             this ISiloBuilder builder,
             Action<OptionsBuilder<RedisGrainDirectoryOptions>> configureOptions)
         {
-            return builder.ConfigureServices(services => services.AddRedisGrainDirectory(GrainDirectoryAttribute.DEFAULT_GRAIN_DIRECTORY, configureOptions));
+            return builder.AddRedisGrainDirectory(GrainDirectoryAttribute.DEFAULT_GRAIN_DIRECTORY, configureOptions);
         }
 
         /// <summary>
@@ -67,21 +67,16 @@ namespace Orleans.Hosting
             string name,
             Action<OptionsBuilder<RedisGrainDirectoryOptions>> configureOptions)
         {
-            return builder.ConfigureServices(services => services.AddRedisGrainDirectory(name, configureOptions));
-        }
-
-        private static IServiceCollection AddRedisGrainDirectory(
-            this IServiceCollection services,
-            string name,
-            Action<OptionsBuilder<RedisGrainDirectoryOptions>> configureOptions)
-        {
+            ArgumentNullException.ThrowIfNull(builder);
+            ArgumentNullException.ThrowIfNull(configureOptions);
+            var services = builder.Services;
             configureOptions.Invoke(services.AddOptions<RedisGrainDirectoryOptions>(name));
             services
                 .AddTransient<IConfigurationValidator>(sp => new RedisGrainDirectoryOptionsValidator(sp.GetRequiredService<IOptionsMonitor<RedisGrainDirectoryOptions>>().Get(name), name))
                 .ConfigureNamedOptionForLogging<RedisGrainDirectoryOptions>(name)
                 .AddGrainDirectory(name, (sp, key) => ActivatorUtilities.CreateInstance<RedisGrainDirectory>(sp, sp.GetOptionsByName<RedisGrainDirectoryOptions>(key)));
 
-            return services;
+            return builder;
         }
     }
 }

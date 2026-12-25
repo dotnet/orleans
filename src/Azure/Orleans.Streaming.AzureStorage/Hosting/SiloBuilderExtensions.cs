@@ -70,17 +70,14 @@ namespace Orleans.Hosting
         /// </summary>
         public static ISiloBuilder UseAzureBlobLeaseProvider(this ISiloBuilder builder, Action<OptionsBuilder<AzureBlobLeaseProviderOptions>> configureOptions)
         {
-            builder.ConfigureServices(services => ConfigureAzureBlobLeaseProviderServices(services, configureOptions));
-            return builder;
-        }
-
-        private static void ConfigureAzureBlobLeaseProviderServices(IServiceCollection services, Action<OptionsBuilder<AzureBlobLeaseProviderOptions>> configureOptions)
-        {
+            ArgumentNullException.ThrowIfNull(builder);
+            var services = builder.Services;
             configureOptions?.Invoke(services.AddOptions<AzureBlobLeaseProviderOptions>());
             services.AddTransient<IConfigurationValidator, AzureBlobLeaseProviderOptionsValidator>();
             services.ConfigureFormatter<AzureBlobLeaseProviderOptions>();
             services.AddTransient<AzureBlobLeaseProvider>();
             services.AddFromExisting<ILeaseProvider, AzureBlobLeaseProvider>();
+            return builder;
         }
 
         /// <summary>

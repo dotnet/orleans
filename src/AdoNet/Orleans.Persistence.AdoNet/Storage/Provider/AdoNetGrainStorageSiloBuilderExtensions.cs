@@ -36,7 +36,9 @@ namespace Orleans.Hosting
         /// </remarks>
         public static ISiloBuilder AddAdoNetGrainStorage(this ISiloBuilder builder, string name, Action<AdoNetGrainStorageOptions> configureOptions)
         {
-            return builder.ConfigureServices(services => services.AddAdoNetGrainStorage(name, configureOptions));
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.AddAdoNetGrainStorage(name, configureOptions);
+            return builder;
         }
 
         /// <summary>
@@ -65,7 +67,9 @@ namespace Orleans.Hosting
         /// </remarks>
         public static ISiloBuilder AddAdoNetGrainStorage(this ISiloBuilder builder, string name, Action<OptionsBuilder<AdoNetGrainStorageOptions>>? configureOptions = null)
         {
-            return builder.ConfigureServices(services => services.AddAdoNetGrainStorage(name, configureOptions));
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.AddAdoNetGrainStorage(name, configureOptions);
+            return builder;
         }
     }
 }

@@ -21,7 +21,7 @@ namespace Orleans.Hosting
             this ISiloBuilder builder,
             Action<AzureTableGrainDirectoryOptions> configureOptions)
         {
-            return builder.UseAzureTableGrainDirectoryAsDefault(ob => ob.Configure(configureOptions));
+            return builder.AddAzureTableGrainDirectory(GrainDirectoryAttribute.DEFAULT_GRAIN_DIRECTORY, configureOptions);
         }
 
         /// <summary>
@@ -34,7 +34,7 @@ namespace Orleans.Hosting
             this ISiloBuilder builder,
             Action<OptionsBuilder<AzureTableGrainDirectoryOptions>> configureOptions)
         {
-            return builder.ConfigureServices(services => services.AddAzureTableGrainDirectory(GrainDirectoryAttribute.DEFAULT_GRAIN_DIRECTORY, configureOptions));
+            return builder.AddAzureTableGrainDirectory(GrainDirectoryAttribute.DEFAULT_GRAIN_DIRECTORY, configureOptions);
         }
 
         /// <summary>
@@ -64,7 +64,10 @@ namespace Orleans.Hosting
             string name,
             Action<OptionsBuilder<AzureTableGrainDirectoryOptions>> configureOptions)
         {
-            return builder.ConfigureServices(services => services.AddAzureTableGrainDirectory(name, configureOptions));
+            ArgumentNullException.ThrowIfNull(builder);
+            ArgumentNullException.ThrowIfNull(configureOptions);
+            builder.Services.AddAzureTableGrainDirectory(name, configureOptions);
+            return builder;
         }
     }
 }

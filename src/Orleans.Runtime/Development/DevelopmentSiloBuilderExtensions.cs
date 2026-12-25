@@ -19,12 +19,9 @@ namespace Orleans.Runtime.Development
         /// <returns>The builder.</returns>
         public static ISiloBuilder UseInMemoryLeaseProvider(this ISiloBuilder builder)
         {
-            return builder.ConfigureServices(UseInMemoryLeaseProvider);
-        }
-
-        private static void UseInMemoryLeaseProvider(IServiceCollection services)
-        {
-            services.AddTransient<ILeaseProvider, InMemoryLeaseProvider>();
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.AddTransient<ILeaseProvider, InMemoryLeaseProvider>();
+            return builder;
         }
     }
 }

@@ -83,23 +83,22 @@ public static class SiloMetadataHostingExtensions
     public static ISiloBuilder UseSiloMetadata(this ISiloBuilder builder, Dictionary<string, string> metadata)
     {
         ArgumentNullException.ThrowIfNull(metadata);
-        builder.ConfigureServices(services =>
-        {
-            services
-                .AddOptionsWithValidateOnStart<SiloMetadata>()
-                .Configure(m => m.AddMetadata(metadata));
+        ArgumentNullException.ThrowIfNull(builder);
+        var services = builder.Services;
+        services
+            .AddOptionsWithValidateOnStart<SiloMetadata>()
+            .Configure(m => m.AddMetadata(metadata));
 
-            services.AddSingleton<SiloMetadataSystemTarget>();
-            services.AddFromExisting<ILifecycleParticipant<ISiloLifecycle>, SiloMetadataSystemTarget>();
-            services.AddSingleton<SiloMetadataCache>();
-            services.AddFromExisting<ISiloMetadataCache, SiloMetadataCache>();
-            services.AddFromExisting<ILifecycleParticipant<ISiloLifecycle>, SiloMetadataCache>();
-            services.AddSingleton<ISiloMetadataClient, SiloMetadataClient>();
+        services.AddSingleton<SiloMetadataSystemTarget>();
+        services.AddFromExisting<ILifecycleParticipant<ISiloLifecycle>, SiloMetadataSystemTarget>();
+        services.AddSingleton<SiloMetadataCache>();
+        services.AddFromExisting<ISiloMetadataCache, SiloMetadataCache>();
+        services.AddFromExisting<ILifecycleParticipant<ISiloLifecycle>, SiloMetadataCache>();
+        services.AddSingleton<ISiloMetadataClient, SiloMetadataClient>();
 
-            // Placement filters
-            services.AddPlacementFilter<PreferredMatchSiloMetadataPlacementFilterStrategy, PreferredMatchSiloMetadataPlacementFilterDirector>(ServiceLifetime.Transient);
-            services.AddPlacementFilter<RequiredMatchSiloMetadataPlacementFilterStrategy, RequiredMatchSiloMetadataPlacementFilterDirector>(ServiceLifetime.Transient);
-        });
+        // Placement filters
+        services.AddPlacementFilter<PreferredMatchSiloMetadataPlacementFilterStrategy, PreferredMatchSiloMetadataPlacementFilterDirector>(ServiceLifetime.Transient);
+        services.AddPlacementFilter<RequiredMatchSiloMetadataPlacementFilterStrategy, RequiredMatchSiloMetadataPlacementFilterDirector>(ServiceLifetime.Transient);
         return builder;
     }
 }

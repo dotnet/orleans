@@ -15,7 +15,9 @@ public static class ClientBuilderGrainCallFilterExtensions
     /// <returns>The builder.</returns>
     public static IClientBuilder AddIncomingGrainCallFilter(this IClientBuilder builder, IIncomingGrainCallFilter filter)
     {
-        return builder.ConfigureServices(services => services.AddIncomingGrainCallFilter(filter));
+        ArgumentNullException.ThrowIfNull(builder);
+        builder.Services.AddIncomingGrainCallFilter(filter);
+        return builder;
     }
 
     /// <summary>
@@ -29,7 +31,9 @@ public static class ClientBuilderGrainCallFilterExtensions
         this IClientBuilder builder)
         where TImplementation : class, IIncomingGrainCallFilter
     {
-        return builder.ConfigureServices(services => services.AddIncomingGrainCallFilter<TImplementation>());
+        ArgumentNullException.ThrowIfNull(builder);
+        builder.Services.AddIncomingGrainCallFilter<TImplementation>();
+        return builder;
     }
 
     /// <summary>
@@ -40,7 +44,9 @@ public static class ClientBuilderGrainCallFilterExtensions
     /// <returns>The builder.</returns>
     public static IClientBuilder AddIncomingGrainCallFilter(this IClientBuilder builder, IncomingGrainCallFilterDelegate filter)
     {
-        return builder.ConfigureServices(services => services.AddIncomingGrainCallFilter(filter));
+        ArgumentNullException.ThrowIfNull(builder);
+        builder.Services.AddIncomingGrainCallFilter(filter);
+        return builder;
     }
 
     /// <summary>
@@ -51,7 +57,9 @@ public static class ClientBuilderGrainCallFilterExtensions
     /// <returns>The <see cref="IClientBuilder"/>.</returns>
     public static IClientBuilder AddOutgoingGrainCallFilter(this IClientBuilder builder, IOutgoingGrainCallFilter filter)
     {
-        return builder.ConfigureServices(services => services.AddOutgoingGrainCallFilter(filter));
+        ArgumentNullException.ThrowIfNull(builder);
+        builder.Services.AddOutgoingGrainCallFilter(filter);
+        return builder;
     }
 
     /// <summary>
@@ -65,7 +73,9 @@ public static class ClientBuilderGrainCallFilterExtensions
         this IClientBuilder builder)
         where TImplementation : class, IOutgoingGrainCallFilter
     {
-        return builder.ConfigureServices(services => services.AddOutgoingGrainCallFilter<TImplementation>());
+        ArgumentNullException.ThrowIfNull(builder);
+        builder.Services.AddOutgoingGrainCallFilter<TImplementation>();
+        return builder;
     }
 
     /// <summary>
@@ -76,6 +86,8 @@ public static class ClientBuilderGrainCallFilterExtensions
     /// <returns>The <see cref="IClientBuilder"/>.</returns>
     public static IClientBuilder AddOutgoingGrainCallFilter(this IClientBuilder builder, OutgoingGrainCallFilterDelegate filter)
     {
-        return builder.ConfigureServices(services => services.AddOutgoingGrainCallFilter(filter));
+        ArgumentNullException.ThrowIfNull(builder);
+        builder.Services.AddOutgoingGrainCallFilter(filter);
+        return builder;
     }
 }

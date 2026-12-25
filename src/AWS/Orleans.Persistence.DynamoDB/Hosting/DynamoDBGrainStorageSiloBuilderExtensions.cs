@@ -23,7 +23,9 @@ namespace Orleans.Hosting
         /// </summary>
         public static ISiloBuilder AddDynamoDBGrainStorage(this ISiloBuilder builder, string name, Action<DynamoDBStorageOptions> configureOptions)
         {
-            return builder.ConfigureServices(services => services.AddDynamoDBGrainStorage(name, configureOptions));
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.AddDynamoDBGrainStorage(name, configureOptions);
+            return builder;
         }
 
         /// <summary>
@@ -39,7 +41,9 @@ namespace Orleans.Hosting
         /// </summary>
         public static ISiloBuilder AddDynamoDBGrainStorage(this ISiloBuilder builder, string name, Action<OptionsBuilder<DynamoDBStorageOptions>>? configureOptions = null)
         {
-            return builder.ConfigureServices(services => services.AddDynamoDBGrainStorage(name, configureOptions));
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.AddDynamoDBGrainStorage(name, configureOptions);
+            return builder;
         }
     }
 }

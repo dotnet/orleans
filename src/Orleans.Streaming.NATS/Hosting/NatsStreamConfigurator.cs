@@ -78,14 +78,10 @@ public class ClusterClientNatsStreamConfigurator : ClusterClientPersistentStream
     public ClusterClientNatsStreamConfigurator(string name, IClientBuilder builder)
         : base(name, builder, NatsAdapterFactory.Create)
     {
-        builder
-            .ConfigureServices(services =>
-            {
-                services
-                    .ConfigureNamedOptionForLogging<NatsOptions>(name)
-                    .ConfigureNamedOptionForLogging<HashRingStreamQueueMapperOptions>(name)
-                    .AddTransient<IConfigurationValidator>(sp => new NatsStreamOptionsValidator(sp.GetRequiredService<IOptionsMonitor<NatsOptions>>().Get(name), name));
-            });
+        builder.Services
+            .ConfigureNamedOptionForLogging<NatsOptions>(name)
+            .ConfigureNamedOptionForLogging<HashRingStreamQueueMapperOptions>(name)
+            .AddTransient<IConfigurationValidator>(sp => new NatsStreamOptionsValidator(sp.GetRequiredService<IOptionsMonitor<NatsOptions>>().Get(name), name));
     }
 
     /// <summary>

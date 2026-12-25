@@ -17,17 +17,17 @@ namespace Microsoft.Extensions.Hosting
         /// </summary>
         public static IClientBuilder UseRedisClustering(this IClientBuilder builder, Action<RedisClusteringOptions> configuration)
         {
-            return builder.ConfigureServices(services =>
+            ArgumentNullException.ThrowIfNull(builder);
+            var services = builder.Services;
+            if (configuration != null)
             {
-                if (configuration != null)
-                {
-                    services.Configure(configuration);
-                }
+                services.Configure(configuration);
+            }
 
-                services
-                    .AddRedisClustering()
-                    .AddSingleton<IGatewayListProvider, RedisGatewayListProvider>();
-            });
+            services
+                .AddRedisClustering()
+                .AddSingleton<IGatewayListProvider, RedisGatewayListProvider>();
+            return builder;
         }
 
         /// <summary>
@@ -35,13 +35,10 @@ namespace Microsoft.Extensions.Hosting
         /// </summary>
         public static IClientBuilder UseRedisClustering(this IClientBuilder builder, string redisConnectionString)
         {
-            return builder.ConfigureServices(services => services
-                .Configure<RedisClusteringOptions>(opt =>
-                {
-                    opt.ConfigurationOptions = ConfigurationOptions.Parse(redisConnectionString);
-                })
-                .AddRedisClustering()
-                .AddSingleton<IGatewayListProvider, RedisGatewayListProvider>());
+            return builder.UseRedisClustering(opt =>
+            {
+                opt.ConfigurationOptions = ConfigurationOptions.Parse(redisConnectionString);
+            });
         }
 
     }

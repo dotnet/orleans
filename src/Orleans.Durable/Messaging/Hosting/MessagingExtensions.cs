@@ -26,8 +26,9 @@ public static class MessagingExtensions
     /// <returns>The silo builder.</returns>
     public static ISiloBuilder AddMessaging(this ISiloBuilder builder, Action<DurableMessagingOptions>? configureOptions = null)
     {
-        builder.AddDurableJobs();
-        return builder.ConfigureServices(services => services.AddMessaging(configureOptions));
+        ArgumentNullException.ThrowIfNull(builder);
+        builder.Services.AddMessaging(configureOptions);
+        return builder;
     }
 
     /// <summary>

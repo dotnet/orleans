@@ -31,14 +31,12 @@ namespace Orleans.Hosting
         /// <returns>The silo builder.</returns>
         public static ISiloBuilder AddLogStorageBasedLogConsistencyProvider(this ISiloBuilder builder, string name = "LogStorage")
         {
-            return builder.ConfigureServices(services => services.AddLogStorageBasedLogConsistencyProvider(name));
-        }
-
-        internal static IServiceCollection AddLogStorageBasedLogConsistencyProvider(this IServiceCollection services, string name)
-        {
+            ArgumentNullException.ThrowIfNull(builder);
+            var services = builder.Services;
             services.AddLogConsistencyProtocolServicesFactory();
             services.TryAddSingleton<ILogViewAdaptorFactory>(sp => sp.GetKeyedService<ILogViewAdaptorFactory>(ProviderConstants.DEFAULT_STORAGE_PROVIDER_NAME)!);
-            return services.AddKeyedSingleton<ILogViewAdaptorFactory, LogConsistencyProvider>(name);
+            services.AddKeyedSingleton<ILogViewAdaptorFactory, LogConsistencyProvider>(name);
+            return builder;
         }
     }
 }

@@ -19,8 +19,8 @@ namespace Orleans.Hosting
         /// <exception cref="ArgumentNullException"><paramref name="builder"/> or <paramref name="configureDelegate"/> is <see langword="null"/>.</exception>
         public static ISiloBuilder ConfigureServices(this ISiloBuilder builder, Action<IServiceCollection> configureDelegate)
         {
-            if (builder is null) throw new ArgumentNullException(nameof(builder));
-            if (configureDelegate == null) throw new ArgumentNullException(nameof(configureDelegate));
+            ArgumentNullException.ThrowIfNull(builder);
+            ArgumentNullException.ThrowIfNull(configureDelegate);
             configureDelegate(builder.Services);
             return builder;
         }
@@ -34,7 +34,9 @@ namespace Orleans.Hosting
         /// <returns>The silo builder.</returns>
         public static ISiloBuilder Configure<TOptions>(this ISiloBuilder builder, Action<TOptions> configureOptions) where TOptions : class
         {
-            return builder.ConfigureServices(services => services.Configure(configureOptions));
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.Configure(configureOptions);
+            return builder;
         }
 
         /// <summary>
@@ -46,7 +48,9 @@ namespace Orleans.Hosting
         /// <returns>The silo builder.</returns>
         public static ISiloBuilder Configure<TOptions>(this ISiloBuilder builder, IConfiguration configuration) where TOptions : class
         {
-            return builder.ConfigureServices(services => services.AddOptions<TOptions>().Bind(configuration));
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.AddOptions<TOptions>().Bind(configuration);
+            return builder;
         }
 
         /// <summary>
@@ -57,7 +61,9 @@ namespace Orleans.Hosting
         /// <returns>The same instance of the <see cref="ISiloBuilder"/> for chaining.</returns>
         public static ISiloBuilder ConfigureLogging(this ISiloBuilder builder, Action<ILoggingBuilder> configureLogging)
         {
-            return builder.ConfigureServices(collection => collection.AddLogging(configureLogging));
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.AddLogging(configureLogging);
+            return builder;
         }
     }
 }

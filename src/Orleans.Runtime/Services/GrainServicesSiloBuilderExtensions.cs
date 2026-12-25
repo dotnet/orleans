@@ -21,7 +21,9 @@ namespace Orleans.Hosting
         public static ISiloBuilder AddGrainService<T>(this ISiloBuilder builder)
             where T : GrainService
         {
-            return builder.ConfigureServices(services => services.AddGrainService<T>());
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.AddGrainService<T>();
+            return builder;
         }
 
         private static IGrainService GrainServiceFactory(Type serviceType, IServiceProvider services)

@@ -32,17 +32,16 @@ namespace Orleans.Hosting
             this ISiloBuilder builder,
             Action<AdoNetClusteringSiloOptions> configureOptions)
         {
-            return builder.ConfigureServices(
-                services =>
-                {
-                    if (configureOptions != null)
-                    {
-                        services.Configure(configureOptions);
-                    }
+            ArgumentNullException.ThrowIfNull(builder);
+            var services = builder.Services;
+            if (configureOptions != null)
+            {
+                services.Configure(configureOptions);
+            }
 
-                    services.AddSingleton<IMembershipTable, AdoNetClusteringTable>();
-                    services.AddSingleton<IConfigurationValidator, AdoNetClusteringSiloOptionsValidator>();
-                });
+            services.AddSingleton<IMembershipTable, AdoNetClusteringTable>();
+            services.AddSingleton<IConfigurationValidator, AdoNetClusteringSiloOptionsValidator>();
+            return builder;
         }
 
         /// <summary>
@@ -64,13 +63,12 @@ namespace Orleans.Hosting
             this ISiloBuilder builder,
             Action<OptionsBuilder<AdoNetClusteringSiloOptions>> configureOptions)
         {
-            return builder.ConfigureServices(
-                services =>
-                {
-                    configureOptions?.Invoke(services.AddOptions<AdoNetClusteringSiloOptions>());
-                    services.AddSingleton<IMembershipTable, AdoNetClusteringTable>();
-                    services.AddSingleton<IConfigurationValidator, AdoNetClusteringSiloOptionsValidator>();
-                });
+            ArgumentNullException.ThrowIfNull(builder);
+            var services = builder.Services;
+            configureOptions?.Invoke(services.AddOptions<AdoNetClusteringSiloOptions>());
+            services.AddSingleton<IMembershipTable, AdoNetClusteringTable>();
+            services.AddSingleton<IConfigurationValidator, AdoNetClusteringSiloOptionsValidator>();
+            return builder;
         }
 
         /// <summary>
@@ -92,17 +90,16 @@ namespace Orleans.Hosting
             this IClientBuilder builder,
             Action<AdoNetClusteringClientOptions> configureOptions)
         {
-            return builder.ConfigureServices(
-                services =>
-                {
-                    if (configureOptions != null)
-                    {
-                        services.Configure(configureOptions);
-                    }
+            ArgumentNullException.ThrowIfNull(builder);
+            var services = builder.Services;
+            if (configureOptions != null)
+            {
+                services.Configure(configureOptions);
+            }
 
-                    services.AddSingleton<IGatewayListProvider, AdoNetGatewayListProvider>();
-                    services.AddSingleton<IConfigurationValidator, AdoNetClusteringClientOptionsValidator>();
-                });
+            services.AddSingleton<IGatewayListProvider, AdoNetGatewayListProvider>();
+            services.AddSingleton<IConfigurationValidator, AdoNetClusteringClientOptionsValidator>();
+            return builder;
         }
 
         /// <summary>
@@ -124,13 +121,12 @@ namespace Orleans.Hosting
             this IClientBuilder builder,
             Action<OptionsBuilder<AdoNetClusteringClientOptions>> configureOptions)
         {
-            return builder.ConfigureServices(
-                services =>
-                {
-                    configureOptions?.Invoke(services.AddOptions<AdoNetClusteringClientOptions>());
-                    services.AddSingleton<IGatewayListProvider, AdoNetGatewayListProvider>();
-                    services.AddSingleton<IConfigurationValidator, AdoNetClusteringClientOptionsValidator>();
-                });
+            ArgumentNullException.ThrowIfNull(builder);
+            var services = builder.Services;
+            configureOptions?.Invoke(services.AddOptions<AdoNetClusteringClientOptions>());
+            services.AddSingleton<IGatewayListProvider, AdoNetGatewayListProvider>();
+            services.AddSingleton<IConfigurationValidator, AdoNetClusteringClientOptionsValidator>();
+            return builder;
         }
     }
 }

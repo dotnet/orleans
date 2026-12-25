@@ -28,7 +28,7 @@ namespace Orleans.Hosting
         /// </summary>
         public static ISiloBuilder AddAzureTableGrainStorage(this ISiloBuilder builder, string name, Action<AzureTableStorageOptions> configureOptions)
         {
-            return builder.ConfigureServices(services => services.AddAzureTableGrainStorage(name, ob => ob.Configure(configureOptions)));
+            return builder.AddAzureTableGrainStorage(name, ob => ob.Configure(configureOptions));
         }
 
         /// <summary>
@@ -44,20 +44,14 @@ namespace Orleans.Hosting
         /// </summary>
         public static ISiloBuilder AddAzureTableGrainStorage(this ISiloBuilder builder, string name, Action<OptionsBuilder<AzureTableStorageOptions>>? configureOptions = null)
         {
-            return builder.ConfigureServices(services => services.AddAzureTableGrainStorage(name, configureOptions));
-        }
-
-        internal static IServiceCollection AddAzureTableGrainStorage(
-            this IServiceCollection services,
-            string name,
-            Action<OptionsBuilder<AzureTableStorageOptions>>? configureOptions = null)
-        {
+            ArgumentNullException.ThrowIfNull(builder);
+            var services = builder.Services;
             configureOptions?.Invoke(services.AddOptions<AzureTableStorageOptions>(name));
             services.AddTransient<IConfigurationValidator>(sp => new AzureTableGrainStorageOptionsValidator(sp.GetRequiredService<IOptionsMonitor<AzureTableStorageOptions>>().Get(name), name));
             services.AddTransient<IPostConfigureOptions<AzureTableStorageOptions>, DefaultStorageProviderSerializerOptionsConfigurator<AzureTableStorageOptions>>();
             services.ConfigureNamedOptionForLogging<AzureTableStorageOptions>(name);
-            return services.AddGrainStorage(name, AzureTableGrainStorageFactory.Create);
-
+            services.AddGrainStorage(name, AzureTableGrainStorageFactory.Create);
+            return builder;
         }
     }
 }

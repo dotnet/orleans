@@ -22,7 +22,8 @@ namespace Orleans.Hosting
         /// </returns>
         public static ISiloBuilder UseDynamoDBReminderService(this ISiloBuilder builder, Action<DynamoDBReminderStorageOptions> configure)
         {
-            builder.ConfigureServices(services => services.UseDynamoDBReminderService(configure));
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.UseDynamoDBReminderService(configure);
             return builder;
         }
     }

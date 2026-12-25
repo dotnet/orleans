@@ -23,7 +23,8 @@ namespace Orleans.Hosting
         /// </returns>
         public static ISiloBuilder UseAzureTableReminderService(this ISiloBuilder builder, Action<AzureTableReminderStorageOptions> configure)
         {
-            builder.ConfigureServices(services => services.UseAzureTableReminderService(configure));
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.UseAzureTableReminderService(configure);
             return builder;
         }
 
@@ -41,7 +42,8 @@ namespace Orleans.Hosting
         /// </returns>
         public static ISiloBuilder UseAzureTableReminderService(this ISiloBuilder builder, Action<OptionsBuilder<AzureTableReminderStorageOptions>> configureOptions)
         {
-            builder.ConfigureServices(services => services.UseAzureTableReminderService(configureOptions));
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.UseAzureTableReminderService(configureOptions);
             return builder;
         }
 

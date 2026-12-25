@@ -25,7 +25,9 @@ namespace Orleans.Hosting
             where TStrategy : PlacementStrategy, new()
             where TDirector : class, IPlacementDirector
         {
-            return builder.ConfigureServices(services => services.AddPlacementDirector<TStrategy, TDirector>());
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.AddPlacementDirector<TStrategy, TDirector>();
+            return builder;
         }
 
         /// <summary>
@@ -41,7 +43,9 @@ namespace Orleans.Hosting
             Func<IServiceProvider, IPlacementDirector> createDirector)
             where TStrategy : PlacementStrategy, new()
         {
-            return builder.ConfigureServices(services => services.AddPlacementDirector<TStrategy>(createDirector));
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.AddPlacementDirector<TStrategy>(createDirector);
+            return builder;
         }
 
         /// <summary>

@@ -1,3 +1,4 @@
+using System;
 using Orleans.Transactions;
 using Orleans.Transactions.Abstractions;
 
@@ -15,8 +16,10 @@ public static class SiloBuilderExtensions
     /// <returns>The silo builder.</returns>
     public static ISiloBuilder UseTransactions(this ISiloBuilder builder)
     {
-        return builder.ConfigureServices(services => services.UseTransactionsWithSilo())
-                      .AddGrainExtension<ITransactionManagerExtension, TransactionManagerExtension>()
-                      .AddGrainExtension<ITransactionalResourceExtension, TransactionalResourceExtension>();
+        ArgumentNullException.ThrowIfNull(builder);
+        builder.Services.UseTransactionsWithSilo();
+        return builder
+            .AddGrainExtension<ITransactionManagerExtension, TransactionManagerExtension>()
+            .AddGrainExtension<ITransactionalResourceExtension, TransactionalResourceExtension>();
     }
 }

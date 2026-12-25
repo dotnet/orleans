@@ -81,12 +81,12 @@ namespace Orleans.Hosting
             Func<IServiceProvider, CancellationToken, Task> startupTask,
             int stage = ServiceLifecycleStage.Active)
         {
-            builder.ConfigureServices(services =>
-                services.AddTransient<ILifecycleParticipant<ISiloLifecycle>>(sp =>
-                    new StartupTask(
-                        sp,
-                        startupTask,
-                        stage)));
+            ArgumentNullException.ThrowIfNull(builder);
+            builder.Services.AddTransient<ILifecycleParticipant<ISiloLifecycle>>(sp =>
+                new StartupTask(
+                    sp,
+                    startupTask,
+                    stage));
             return builder;
         }
 

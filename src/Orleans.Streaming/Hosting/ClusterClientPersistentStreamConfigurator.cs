@@ -65,7 +65,7 @@ namespace Orleans.Hosting
         {
             clientBuilder.AddStreaming();
             this.ConfigureComponent(PersistentStreamProvider.Create);
-            this.ConfigureDelegate(services => services.AddSingleton(sp => PersistentStreamProvider.ParticipateIn<IClusterClientLifecycle>(sp, this.Name)));
+            clientBuilder.Services.AddSingleton(sp => PersistentStreamProvider.ParticipateIn<IClusterClientLifecycle>(sp, this.Name));
             this.ConfigureComponent(adapterFactory);
         }
     }
