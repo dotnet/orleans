@@ -20,11 +20,11 @@ namespace Orleans.Hosting
         /// <returns>The provided <see cref="ISiloBuilder"/>, for chaining.</returns>
         public static ISiloBuilder UseInMemoryReminderService(this ISiloBuilder builder)
         {
-            builder.AddReminders();
-
-            // The reminder table is a reference to a singleton IReminderTableGrain.
             ArgumentNullException.ThrowIfNull(builder);
             var services = builder.Services;
+            services.AddReminders();
+
+            // The reminder table is a reference to a singleton IReminderTableGrain.
             services.AddSingleton<InMemoryReminderTable>();
             services.AddFromExisting<IReminderTable, InMemoryReminderTable>();
             services.AddFromExisting<ILifecycleParticipant<ISiloLifecycle>, InMemoryReminderTable>();

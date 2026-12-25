@@ -53,6 +53,7 @@ public static class AdoNetGrainDirectorySiloBuilderExtensions
         Action<OptionsBuilder<AdoNetGrainDirectoryOptions>> configureOptions)
     {
         ArgumentNullException.ThrowIfNull(builder);
+        ArgumentNullException.ThrowIfNull(configureOptions);
         builder.Services.AddAdoNetGrainDirectory(name, configureOptions);
         return builder;
     }

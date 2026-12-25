@@ -151,7 +151,6 @@ namespace Orleans.Hosting
         public ClusterClientEventHubStreamConfigurator(string name, IClientBuilder builder)
            : base(name, builder, EventHubAdapterFactory.Create)
         {
-            ArgumentNullException.ThrowIfNull(builder);
             builder.Services.ConfigureNamedOptionForLogging<EventHubOptions>(name)
                 .AddTransient<IConfigurationValidator>(sp => new EventHubOptionsValidator(sp.GetOptionsByName<EventHubOptions>(name), name));
         }

@@ -78,7 +78,6 @@ public class ClusterClientNatsStreamConfigurator : ClusterClientPersistentStream
     public ClusterClientNatsStreamConfigurator(string name, IClientBuilder builder)
         : base(name, builder, NatsAdapterFactory.Create)
     {
-        ArgumentNullException.ThrowIfNull(builder);
         builder.Services
             .ConfigureNamedOptionForLogging<NatsOptions>(name)
             .ConfigureNamedOptionForLogging<HashRingStreamQueueMapperOptions>(name)
