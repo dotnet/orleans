@@ -243,7 +243,6 @@ namespace Orleans.Serialization.Cloning
             return false;
         }
 
-        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
         private static T ThrowInvalidRecordedCopyType<T>(object original, object? value) where T : class
             => throw new InvalidCastException(
                 $"The copy recorded for an object of type '{original.GetType()}' is of type "

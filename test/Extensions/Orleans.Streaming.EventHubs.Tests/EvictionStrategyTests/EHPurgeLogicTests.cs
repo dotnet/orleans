@@ -200,6 +200,164 @@ namespace ServiceBus.Tests.EvictionStrategyTests
             expectedPurgedBuffers.ForEach(buffer => Assert.Contains(buffer, newBufferAllocated));
         }
 
+        [Fact, TestCategory("BVT")]
+        public async Task EventHubQueueCache_RegistrationPin_ProtectsBatchAndCheckpointAcrossPurge()
+        {
+            var checkpointer = new RecordingCheckpointer();
+            var monitorDimensions = new EventHubReceiverMonitorDimensions
+            {
+                EventHubPartition = this.ehSettings.Partition,
+                EventHubPath = this.ehSettings.Hub.EventHubName,
+            };
+
+            EventHubQueueCacheForTesting? createdCache = null;
+            var receiver = new EventHubAdapterReceiver(
+                this.ehSettings,
+                (partition, cp, loggerFactory) =>
+                {
+                    var cacheLogger = loggerFactory.CreateLogger($"{typeof(EventHubQueueCacheForTesting)}.{partition}");
+                    var evictionStrategy = new EHEvictionStrategyForTesting(cacheLogger, null, null, this.purgePredicate);
+                    createdCache = new EventHubQueueCacheForTesting(
+                        this.bufferPool,
+                        new OffsetTrackingEventHubDataAdapter(this.serializer),
+                        evictionStrategy,
+                        cp,
+                        cacheLogger);
+                    createdCache.AddCachePressureMonitor(this.cachePressureInjectionMonitor);
+                    return createdCache;
+                },
+                _ => Task.FromResult<IStreamQueueCheckpointer<string>>(checkpointer),
+                NullLoggerFactory.Instance,
+                new DefaultEventHubReceiverMonitor(monitorDimensions, this.instruments),
+                new LoadSheddingOptions(),
+                this.environmentStatisticsProvider,
+                (_, _, _) => new NoOpEventHubReceiver());
+
+            await receiver.Initialize(this.timeOut);
+            Assert.NotNull(createdCache);
+            Assert.True(receiver.SupportsRegistrationPinning);
+
+            var now = DateTime.UtcNow;
+            var events = new List<EventData>
+            {
+                EventHubsModelFactory.EventData(new BinaryData([1]), offsetString: "100", sequenceNumber: 0, enqueuedTime: now),
+                EventHubsModelFactory.EventData(new BinaryData([2]), offsetString: "101", sequenceNumber: 1, enqueuedTime: now),
+                EventHubsModelFactory.EventData(new BinaryData([3]), offsetString: "102", sequenceNumber: 2, enqueuedTime: now),
+                EventHubsModelFactory.EventData(new BinaryData([4]), offsetString: "103", sequenceNumber: 3, enqueuedTime: now),
+            };
+            var positions = createdCache.Add(events, now);
+            var pinnedPosition = positions[2];
+
+            var pinResult = receiver.TryAcquireRegistrationPin(pinnedPosition.StreamId, pinnedPosition.SequenceToken);
+            Assert.Equal(QueueCacheCursorResultKind.Success, pinResult.Kind);
+            var pin = pinResult.Cursor!;
+
+            // Before purge threshold, no eviction or backpressure occurs.
+            this.cachePressureInjectionMonitor.isUnderPressure = false;
+            this.purgePredicate.ShouldPurge = false;
+            receiver.TryPurgeFromCache(out _);
+            Assert.Equal(4, createdCache.ItemCount);
+            Assert.False(receiver.IsUnderPressure());
+            Assert.True(receiver.GetMaxAddCount() > 0);
+            Assert.Empty(checkpointer.UpdatedOffsets);
+
+            // Once purge threshold is crossed, only messages strictly before the pin purge and checkpoint;
+            // the pinned batch remains cached and backpressure pauses further reads.
+            this.purgePredicate.ShouldPurge = true;
+            receiver.TryPurgeFromCache(out _);
+            Assert.Equal(2, createdCache.ItemCount);
+            Assert.Equal(["101"], checkpointer.UpdatedOffsets);
+            Assert.True(receiver.IsUnderPressure());
+            Assert.Equal(0, receiver.GetMaxAddCount());
+
+            var cursorResult = ((IQueueCache)receiver).TryGetCacheCursor(pinnedPosition.StreamId, pinnedPosition.SequenceToken);
+            Assert.Equal(QueueCacheCursorResultKind.Success, cursorResult.Kind);
+            using (var cursor = cursorResult.Cursor!)
+            {
+                Assert.Equal(QueueCacheCursorMoveResultKind.Success, cursor.MoveNextWithResult().Kind);
+                Assert.Equal(pinnedPosition.SequenceToken.SequenceNumber, cursor.GetCurrent(out _)!.SequenceToken.SequenceNumber);
+            }
+
+            // Releasing the registration pin clears backpressure immediately and allows subsequent purge and checkpointing.
+            pin.Dispose();
+            Assert.False(receiver.IsUnderPressure());
+            Assert.True(receiver.GetMaxAddCount() > 0);
+
+            receiver.TryPurgeFromCache(out _);
+            Assert.Equal(0, createdCache.ItemCount);
+            Assert.Equal(["101", "103"], checkpointer.UpdatedOffsets);
+        }
+
+        [Fact, TestCategory("BVT")]
+        public async Task EventHubQueueCache_CustomEvictionStrategy_DoesNotAdvertiseRegistrationPinning()
+        {
+            var monitorDimensions = new EventHubReceiverMonitorDimensions
+            {
+                EventHubPartition = this.ehSettings.Partition,
+                EventHubPath = this.ehSettings.Hub.EventHubName,
+            };
+
+            var receiver = new EventHubAdapterReceiver(
+                this.ehSettings,
+                (partition, cp, loggerFactory) =>
+                {
+                    var cacheLogger = loggerFactory.CreateLogger($"{typeof(EventHubQueueCacheForTesting)}.{partition}");
+                    return new EventHubQueueCacheForTesting(
+                        this.bufferPool,
+                        new OffsetTrackingEventHubDataAdapter(this.serializer),
+                        new CustomEvictionStrategy(),
+                        cp,
+                        cacheLogger);
+                },
+                this.CheckPointerFactory,
+                NullLoggerFactory.Instance,
+                new DefaultEventHubReceiverMonitor(monitorDimensions, this.instruments),
+                new LoadSheddingOptions(),
+                this.environmentStatisticsProvider,
+                (_, _, _) => new NoOpEventHubReceiver());
+
+            await receiver.Initialize(this.timeOut);
+            Assert.False(receiver.SupportsRegistrationPinning);
+        }
+
+        private sealed class OffsetTrackingEventHubDataAdapter(Serializer serializer) : EventHubDataAdapter(serializer)
+        {
+            public override StreamPosition GetStreamPosition(string partition, EventData queueMessage)
+            {
+                var streamId = StreamId.Create("EmptySpace", Guid.NewGuid());
+                var token = new EventHubSequenceTokenV2(queueMessage.OffsetString, queueMessage.SequenceNumber, 0);
+                return new StreamPosition(streamId, token);
+            }
+        }
+
+        private sealed class RecordingCheckpointer : IStreamQueueCheckpointer<string>
+        {
+            public List<string> UpdatedOffsets { get; } = [];
+            public bool CheckpointExists => UpdatedOffsets.Count > 0;
+
+            public Task<string> Load() => Task.FromResult(EventHubConstants.StartOfStream);
+
+            public void Update(string offset, DateTime utcNow) => UpdatedOffsets.Add(offset);
+        }
+
+        private sealed class CustomEvictionStrategy : IEvictionStrategy
+        {
+            public IPurgeObservable PurgeObservable { set { } }
+            public Action<CachedMessage?, CachedMessage?>? OnPurged { get; set; }
+            public void PerformPurge(DateTime utcNow) { }
+            public void OnBlockAllocated(FixedSizeBuffer newBlock) { }
+        }
+
+        private sealed class NoOpEventHubReceiver : IEventHubReceiver
+        {
+            [Obsolete("Legacy interface member.")]
+            public Task<IEnumerable<EventData>> ReceiveAsync(int maxCount, TimeSpan waitTime)
+                => Task.FromResult<IEnumerable<EventData>>([]);
+
+            [Obsolete("Legacy interface member.")]
+            public Task CloseAsync() => Task.CompletedTask;
+        }
+
         private void InitForTesting()
         {
             this.cacheList = new ConcurrentBag<EventHubQueueCacheForTesting>();

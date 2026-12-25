@@ -357,29 +357,33 @@ namespace Orleans.Runtime
         {
             ArgumentNullException.ThrowIfNull(target);
             ArgumentOutOfRangeException.ThrowIfNegative(count);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (count == 0)
+            {
+                return Task.CompletedTask;
+            }
+
             var migrationContext = new Dictionary<string, object>()
             {
                 [IPlacementDirector.PlacementHintKey] = target
             };
 
-            // Loop until we've migrated the desired count of activations or run out of activations to try.
-            // Note that we have a weak pseudorandom enumeration here, and lossy counting: this is not a precise
-            // or deterministic operation.
+            // Count requests, since placement and migration complete independently.
             var remainingCount = count;
             foreach (var (grainId, grainContext) in activationDirectory)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (!_migratabilityChecker.IsMigratable(grainId.Type, ImmovableKind.Rebalancer))
+                if (!_migratabilityChecker.IsMigratable(grainId.Type, ImmovableKind.Rebalancer)
+                    || !cachedVersionSelectorManager.IsSupported(grainId.Type, target))
                 {
                     continue;
                 }
 
-                if (--remainingCount <= 0)
+                grainContext.Migrate(migrationContext, cancellationToken);
+                if (--remainingCount == 0)
                 {
                     break;
                 }
-
-                grainContext.Migrate(migrationContext, cancellationToken);
             }
 
             return Task.CompletedTask;

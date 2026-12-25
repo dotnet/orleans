@@ -164,11 +164,7 @@ internal class SerializerGenerator(IGeneratorServices generatorServices)
 
     public static string GetSimpleClassName(string name) => $"Codec_{name}";
 
-    public static string GetGeneratedNamespaceName(ITypeSymbol type) => type.GetNamespaceAndNesting() switch
-    {
-        { Length: > 0 } ns => $"{GeneratedCodeUtilities.CodeGeneratorName}.{ns}",
-        _ => GeneratedCodeUtilities.CodeGeneratorName
-    };
+    public static string GetGeneratedNamespaceName(ITypeSymbol type) => GeneratedCodeUtilities.GetGeneratedNamespaceName(type);
 
     internal static string GetServiceExpression(string serviceType, string codecProvider)
         => $"OrleansGeneratedCodeHelper.GetService<{serviceType}>(this, {codecProvider})";
@@ -315,8 +311,8 @@ internal class SerializerGenerator(IGeneratorServices generatorServices)
             codecMembers.Add(member);
         }
 
-        var typeFieldNames = GeneratedFieldNames.ForTypes("_type", codecMembers);
-        var codecFieldNames = GeneratedFieldNames.ForTypes("_codec", codecMembers);
+        var typeFieldNames = GeneratedFieldNames.ForTypes("_type", codecMembers, HotReloadSafe);
+        var codecFieldNames = GeneratedFieldNames.ForTypes("_codec", codecMembers, HotReloadSafe);
         for (var i = 0; i < codecMembers.Count; i++)
         {
             var member = codecMembers[i];

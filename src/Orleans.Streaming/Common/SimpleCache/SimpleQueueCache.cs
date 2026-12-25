@@ -39,7 +39,7 @@ namespace Orleans.Providers.Streams.Common
     /// <summary>
     /// A queue cache that keeps items in memory.
     /// </summary>
-    public partial class SimpleQueueCache : IQueueCache
+    public partial class SimpleQueueCache : IQueueCache, IQueueCacheRegistrationPinning
     {
         private readonly LinkedList<SimpleQueueCacheItem> cachedMessages;
         private readonly int maxCacheSize;
@@ -88,7 +88,8 @@ namespace Orleans.Providers.Streams.Common
         /// <inheritdoc />
         public virtual bool IsUnderPressure()
         {
-            return cacheCursorHistogram.Count >= NUM_CACHE_HISTOGRAM_BUCKETS;
+            // Small caches can fill before all ten buckets are in use.
+            return cacheCursorHistogram.Count >= NUM_CACHE_HISTOGRAM_BUCKETS || Size >= maxCacheSize;
         }
 
 
@@ -180,6 +181,23 @@ namespace Orleans.Providers.Streams.Common
             {
                 cursor?.Dispose();
             }
+        }
+
+        // Derived caches can override cursor, eviction, and backpressure behavior independently.
+        bool IQueueCacheRegistrationPinning.SupportsRegistrationPinning => GetType() == typeof(SimpleQueueCache);
+
+        QueueCacheCursorResult<IDisposable> IQueueCacheRegistrationPinning.TryAcquireRegistrationPin(
+            StreamId streamId,
+            StreamSequenceToken token)
+        {
+            var result = ((IQueueCache)this).TryGetCacheCursor(streamId, token);
+            return result.Kind switch
+            {
+                QueueCacheCursorResultKind.Success => QueueCacheCursorResult<IDisposable>.FromCursor(result.Cursor!),
+                QueueCacheCursorResultKind.CacheMiss => QueueCacheCursorResult<IDisposable>.FromCacheMiss(result.CacheMiss!.Value),
+                QueueCacheCursorResultKind.NotSupported => QueueCacheCursorResult<IDisposable>.NotSupported,
+                _ => throw new InvalidOperationException("The cursor result is not initialized."),
+            };
         }
 
         QueueCacheCursorResult<IQueueCacheCursor> IQueueCache.TryGetCacheCursor(

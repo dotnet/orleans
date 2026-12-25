@@ -121,6 +121,7 @@ namespace UnitTests.General
             Assert.Equal(
                 $"{typeof(ITraceContextPropagationGrain).FullName}/{nameof(ITraceContextPropagationGrain.GetTraceContextInfo)}",
                 activity.GetTagItem("rpc.method"));
+            Assert.Equal(activity.GetTagItem("rpc.method"), activity.OperationName);
             Assert.Null(activity.GetTagItem("rpc.system"));
             Assert.Null(activity.GetTagItem("rpc.service"));
             Assert.NotNull(activity.GetTagItem("orleans.rpc.target_id"));

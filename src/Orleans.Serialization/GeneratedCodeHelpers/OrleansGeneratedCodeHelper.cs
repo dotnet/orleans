@@ -314,7 +314,6 @@ namespace Orleans.Serialization.GeneratedCodeHelpers
         /// <param name="caseId">The case identifier which was read.</param>
         /// <returns>This method does not return.</returns>
         [DoesNotReturn]
-        [MethodImpl(MethodImplOptions.NoInlining)]
         public static TField ThrowUnknownUnionCase<TField>(uint caseId) => throw new UnknownUnionCaseException(typeof(TField), caseId);
 
         /// <summary>
@@ -323,7 +322,6 @@ namespace Orleans.Serialization.GeneratedCodeHelpers
         /// <typeparam name="TField">The union type or closed base type.</typeparam>
         /// <param name="value">The value.</param>
         [DoesNotReturn]
-        [MethodImpl(MethodImplOptions.NoInlining)]
         public static void ThrowUnsupportedUnionValue<TField>(object value)
         {
             ArgumentNullExceptionPolyfill.ThrowIfNull(value);

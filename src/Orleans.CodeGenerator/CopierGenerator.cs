@@ -267,7 +267,7 @@ internal class CopierGenerator(IGeneratorServices generatorServices)
             copierMembers.Add(member);
         }
 
-        var fieldNames = GeneratedFieldNames.ForTypes("_copier", copierMembers);
+        var fieldNames = GeneratedFieldNames.ForTypes("_copier", copierMembers, HotReloadSafe);
         for (var i = 0; i < copierMembers.Count; i++)
         {
             var member = copierMembers[i];

@@ -191,7 +191,7 @@ namespace Orleans.Runtime
                         {
                             activationActivity.SetTag(ActivityTagKeys.ActivationId, act.ActivationId.ToString());
                             act.SetActivationActivity(activationActivity);
-                            activationActivity.AddEvent(new ActivityEvent("creating"));
+                            activationActivity.AddEvent(new ActivityEvent("constructing"));
                         }
                     }
 
@@ -321,7 +321,7 @@ namespace Orleans.Runtime
         /// <summary>
         /// Try to get runtime data for an activation
         /// </summary>
-        private bool TryGetGrainContext(GrainId grainId, [NotNullWhen(true)] out IGrainContext? data)
+        internal bool TryGetGrainContext(GrainId grainId, [NotNullWhen(true)] out IGrainContext? data)
         {
             data = activations.FindTarget(grainId);
             return data != null;

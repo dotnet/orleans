@@ -83,11 +83,17 @@ Moving an activation has a cost: dehydrate and rehydrate work, directory updates
 
 Valid activations continue running on their current silos across membership changes. A joining silo receives activations through later creation or opt-in migration. During graceful shutdown, ordinary activations on the departing silo deactivate; later calls create replacements on remaining compatible silos.
 
-## Experimental activation rebalancer
+<a id="experimental-activation-rebalancer"></a>
 
-<xref:Orleans.Hosting.ActivationRebalancerExtensions.AddActivationRebalancer*?displayProperty=nameWithType> enables the resource rebalancer and produces compiler warning **`ORLEANSEXP002`**. A worker observes cluster statistics in sessions, estimates imbalance using entropy, and asks source silos to migrate random activations toward underloaded silos. A monitor can wake or relocate the worker after failure.
+## Activation rebalancer
+
+<xref:Orleans.Hosting.ActivationRebalancerExtensions.AddActivationRebalancer*?displayProperty=nameWithType> enables the resource rebalancer. A worker observes cluster statistics in sessions, estimates imbalance using entropy, and asks source silos to migrate random activations toward underloaded silos. A monitor can wake or relocate the worker after failure.
 
 The protocol optimizes distribution of activation count and memory use. The activation repartitioner complements it by optimizing the communication graph and cross-silo hot paths.
+
+The worker reports cluster-wide imbalance. It calculates migration budgets and tracks progress within groups of silos with identical grain manifests, including interface versions and grain properties. During a rolling upgrade, a silo with a new manifest becomes eligible for rebalancing when another silo advertises the same manifest, even if both versions host the same grain types. The source requests up to the specified number of migrations for eligible activations whose types the destination supports.
+
+A session completes when every group with at least two silos is within its allowed entropy deviation, even if cluster-wide imbalance remains high. When scaling is enabled, each group's activation count determines its allowed deviation. A cycle with unbalanced groups counts as stagnant only when the worker observed all of them in the previous cycle and each group's normalized entropy changed by less than the entropy quantum.
 
 The most operationally significant <xref:Orleans.Configuration.ActivationRebalancerOptions> are:
 
@@ -95,28 +101,30 @@ The most operationally significant <xref:Orleans.Configuration.ActivationRebalan
 | --- | ---: | --- |
 | <xref:Orleans.Configuration.ActivationRebalancerOptions.RebalancerDueTime> | 60 seconds | Delay before the first balancing session. |
 | <xref:Orleans.Configuration.ActivationRebalancerOptions.SessionCyclePeriod> | 15 seconds | Time between cycles in a session. It must be at least twice the deployment-statistics refresh period. |
-| <xref:Orleans.Configuration.ActivationRebalancerOptions.MaxStagnantCycles> | 3 | Stop a session after consecutive cycles whose improvement remains below the entropy quantum. |
-| <xref:Orleans.Configuration.ActivationRebalancerOptions.ActivationMigrationCountLimit> | `int.MaxValue` | Maximum requested migrations per cycle. Set a finite initial limit to bound churn while evaluating the feature. |
+| <xref:Orleans.Configuration.ActivationRebalancerOptions.MaxStagnantCycles> | 3 | Number of consecutive stagnant cycles before the worker stops the session. |
+| <xref:Orleans.Configuration.ActivationRebalancerOptions.ActivationMigrationCountLimit> | `int.MaxValue` | Maximum requested migrations per silo pair per cycle. Set a finite initial limit to bound churn while evaluating the feature. |
 
 The entropy quantum, allowed deviation, and cycle and silo weights control convergence and migration rate. Keep their defaults until representative measurements justify a change. Resolve <xref:Orleans.Placement.Rebalancing.IActivationRebalancer> from silo services to suspend or resume sessions, request a <xref:Orleans.Placement.Rebalancing.RebalancingReport>, or subscribe to reports. Reports contain an approximate cluster imbalance and per-silo acquired and dispersed activation counts. Also observe migration rate, activation latency, state-transfer failures, memory, and cross-silo calls.
 
 Implementation: [`ActivationRebalancerWorker`](https://github.com/dotnet/orleans/blob/main/src/Orleans.Runtime/Placement/Rebalancing/ActivationRebalancerWorker.cs).
 
-## Experimental activation repartitioner
+<a id="experimental-activation-repartitioner"></a>
 
-<xref:Orleans.Hosting.ActivationRepartitioningExtensions.AddActivationRepartitioner*?displayProperty=nameWithType> enables communication-aware repartitioning and produces compiler warning **`ORLEANSEXP001`**. The repartitioner samples fully addressed request messages and constructs a weighted graph:
+## Activation repartitioner
+
+<xref:Orleans.Hosting.ActivationRepartitioningExtensions.AddActivationRepartitioner*?displayProperty=nameWithType> enables communication-aware repartitioning. The repartitioner samples fully addressed request messages and constructs a weighted graph:
 
 - vertices represent migratable activations;
 - edge weights represent observed calls;
 - anchored or non-migratable grains constrain possible moves.
 
-Periodically, peer repartitioners exchange graph information and negotiate activation moves which improve locality while respecting an imbalance-tolerance rule. The default `RebalancerCompatibleRule` can incorporate the resource rebalancer's cluster-imbalance report.
+Periodically, peer repartitioners exchange graph information and negotiate activation moves which improve locality while respecting an imbalance-tolerance rule. Silos with different grain manifests can exchange activations of shared types. Each silo offers activations the peer can host and checks incoming offers against its own supported types. The default `RebalancerCompatibleRule` can incorporate the resource rebalancer's cluster-imbalance report.
 
 The most operationally significant <xref:Orleans.Configuration.ActivationRepartitionerOptions> are:
 
 | Option | Default | Effect |
 | --- | ---: | --- |
-| <xref:Orleans.Configuration.ActivationRepartitionerOptions.MaxEdgeCount> | 10,000 | Bounds the probabilistic top communication edges retained for a round. |
+| <xref:Orleans.Configuration.ActivationRepartitionerOptions.MaxEdgeCount> | 10,000 | Bounds the number of frequent communication edges tracked. Each round frees space for new edges when both silos advertise their own endpoint's grain type and neither can host the other's. |
 | <xref:Orleans.Configuration.ActivationRepartitionerOptions.MaxUnprocessedEdges> | 100,000 | Bounds the pending edge buffer; the oldest entries are discarded when full. |
 | <xref:Orleans.Configuration.ActivationRepartitionerOptions.MinRoundPeriod> / <xref:Orleans.Configuration.ActivationRepartitionerOptions.MaxRoundPeriod> | 1 / 2 minutes | Defines the randomized interval between rounds. |
 | <xref:Orleans.Configuration.ActivationRepartitionerOptions.RecoveryPeriod> | 1 minute | Prevents a silo from immediately entering another round. |
@@ -135,4 +143,4 @@ Implementation: [`ActivationRepartitioner`](https://github.com/dotnet/orleans/bl
 | Activation repartitioner | Opt-in exchange rounds | Grain call graph and tolerance rule | Communication-aware activations |
 | Load shedding | CPU or memory threshold exceeded | Local CPU and memory use | Rejects gateway requests, controls stream queue reads using CPU, and marks the silo overloaded |
 
-Resource-optimized placement is the default and is usually the first mechanism to tune. Add the activation rebalancer for persistent count or memory skew and the repartitioner for call-locality problems after measuring the workload. Enable load shedding for overload protection. The experimental movement protocols use [activation migration](activation-lifecycle.md). Apply capacity planning, admission control, and deployment health monitoring alongside these runtime mechanisms. Operational guidance belongs in the [deployment section](../deployment/index.md).
+Resource-optimized placement is the default and is usually the first mechanism to tune. Add the activation rebalancer for persistent count or memory skew and the repartitioner for call-locality problems after measuring the workload. Enable load shedding for overload protection. The movement protocols use [activation migration](activation-lifecycle.md). Apply capacity planning, admission control, and deployment health monitoring alongside these runtime mechanisms. Operational guidance belongs in the [deployment section](../deployment/index.md).
