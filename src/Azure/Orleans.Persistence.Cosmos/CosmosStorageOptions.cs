@@ -38,6 +38,23 @@ public class CosmosGrainStorageOptions : CosmosOptions
     public string PartitionKeyPath { get; set; } = DEFAULT_PARTITION_KEY_PATH;
 
     /// <summary>
+    /// Gets or sets the ordered partition key paths for a container which uses Cosmos DB
+    /// hierarchical partition keys. When set, this takes precedence over <see cref="PartitionKeyPath"/>.
+    /// Configure two or three paths matching the stored document fields, in level order:
+    /// <c>/PartitionKey</c>, <c>/PartitionKey2</c> and optionally <c>/PartitionKey3</c>, and return the
+    /// same number of components from
+    /// <see cref="IDocumentIdProvider.GetHierarchicalDocumentIdentifiers"/>.
+    /// Leave unset for the existing single-level partition key behaviour.
+    /// </summary>
+    public List<string>? PartitionKeyPaths { get; set; }
+
+    /// <summary>
+    /// Gets the effective ordered partition key paths for the container.
+    /// </summary>
+    internal IReadOnlyList<string> EffectivePartitionKeyPaths =>
+        PartitionKeyPaths is { Count: > 0 } ? PartitionKeyPaths : new[] { PartitionKeyPath };
+
+    /// <summary>
     /// Initializes a new <see cref="CosmosGrainStorageOptions"/> instance.
     /// </summary>
     public CosmosGrainStorageOptions()

@@ -1,9 +1,9 @@
+using System.Diagnostics;
 using System.Net;
 using System.Threading;
-using System.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
-using Orleans.Storage;
 using Orleans.Serialization.Serializers;
+using Orleans.Storage;
 
 namespace Orleans.Persistence.Cosmos;
 
@@ -59,7 +59,8 @@ public sealed partial class CosmosGrainStorage : IGrainStorage, ILifecyclePartic
         _documentIdProvider = documentIdProvider;
         _activatorProvider = activatorProvider;
         _executor = options.OperationExecutor;
-        _partitionKeyPath = _options.PartitionKeyPath;
+        CosmosPartitionKey.ValidatePaths(_options.EffectivePartitionKeyPaths);
+        _partitionKeyPath = _options.EffectivePartitionKeyPaths[0];
     }
 
     /// <inheritdoc/>
@@ -72,14 +73,15 @@ public sealed partial class CosmosGrainStorage : IGrainStorage, ILifecyclePartic
         ArgumentNullException.ThrowIfNull(grainState);
         cancellationToken.ThrowIfCancellationRequested();
 
-        var (id, partitionKey) = await _documentIdProvider.GetDocumentIdentifiers(grainType, grainId);
+        var (id, partitionKeyComponents) = await _documentIdProvider.GetHierarchicalDocumentIdentifiers(grainType, grainId);
+        var partitionKey = string.Join("/", partitionKeyComponents);
         cancellationToken.ThrowIfCancellationRequested();
 
         LogTraceReadingState(grainType, id, grainId, _options.ContainerName, partitionKey);
 
         try
         {
-            var pk = new PartitionKey(partitionKey);
+            var pk = BuildPartitionKey(partitionKeyComponents);
             var entity = await _executor.ExecuteOperation(static args =>
             {
                 var (self, id, pk, cancellationToken) = args;
@@ -131,12 +133,15 @@ public sealed partial class CosmosGrainStorage : IGrainStorage, ILifecyclePartic
         ArgumentNullException.ThrowIfNull(grainState);
         cancellationToken.ThrowIfCancellationRequested();
 
-        var (id, partitionKey) = await _documentIdProvider.GetDocumentIdentifiers(grainType, grainId);
+        var (id, partitionKeyComponents) = await _documentIdProvider.GetHierarchicalDocumentIdentifiers(grainType, grainId);
+        var partitionKey = string.Join("/", partitionKeyComponents);
         cancellationToken.ThrowIfCancellationRequested();
 
         LogTraceWritingState(grainType, id, grainId, grainState.ETag, _options.ContainerName, partitionKey);
 
         ItemResponse<GrainStateEntity<T>>? response = null;
+
+        var pk = BuildPartitionKey(partitionKeyComponents);
 
         try
         {
@@ -146,10 +151,11 @@ public sealed partial class CosmosGrainStorage : IGrainStorage, ILifecyclePartic
                 Id = id,
                 GrainType = grainType,
                 State = grainState.State,
-                PartitionKey = partitionKey
+                PartitionKey = partitionKeyComponents[0],
+                PartitionKey2 = partitionKeyComponents.Count > 1 ? partitionKeyComponents[1] : null,
+                PartitionKey3 = partitionKeyComponents.Count > 2 ? partitionKeyComponents[2] : null
             };
 
-            var pk = new PartitionKey(partitionKey);
             if (string.IsNullOrWhiteSpace(grainState.ETag))
             {
                 response = await _executor.ExecuteOperation(
@@ -208,12 +214,13 @@ public sealed partial class CosmosGrainStorage : IGrainStorage, ILifecyclePartic
         ArgumentNullException.ThrowIfNull(grainState);
         cancellationToken.ThrowIfCancellationRequested();
 
-        var (id, partitionKey) = await _documentIdProvider.GetDocumentIdentifiers(grainType, grainId);
+        var (id, partitionKeyComponents) = await _documentIdProvider.GetHierarchicalDocumentIdentifiers(grainType, grainId);
+        var partitionKey = string.Join("/", partitionKeyComponents);
         cancellationToken.ThrowIfCancellationRequested();
 
         LogTraceClearingState(grainType, id, grainId, grainState.ETag, _options.DeleteStateOnClear, _options.ContainerName, partitionKey);
 
-        var pk = new PartitionKey(partitionKey);
+        var pk = BuildPartitionKey(partitionKeyComponents);
         var requestOptions = new ItemRequestOptions { IfMatchEtag = grainState.ETag };
         try
         {
@@ -260,7 +267,9 @@ public sealed partial class CosmosGrainStorage : IGrainStorage, ILifecyclePartic
                     Id = id,
                     GrainType = grainType,
                     State = default,
-                    PartitionKey = partitionKey
+                    PartitionKey = partitionKeyComponents[0],
+                    PartitionKey2 = partitionKeyComponents.Count > 1 ? partitionKeyComponents[1] : null,
+                    PartitionKey3 = partitionKeyComponents.Count > 2 ? partitionKeyComponents[2] : null
                 };
 
                 var response = await _executor.ExecuteOperation(static args =>
@@ -351,11 +360,17 @@ public sealed partial class CosmosGrainStorage : IGrainStorage, ILifecyclePartic
         var dbResponse = await _client.CreateDatabaseIfNotExistsAsync(_options.DatabaseName, _options.DatabaseThroughput);
         var db = dbResponse.Database;
 
-        var stateContainer = new ContainerProperties(_options.ContainerName, _options.PartitionKeyPath);
+        var partitionKeyPaths = _options.EffectivePartitionKeyPaths;
+        var stateContainer = partitionKeyPaths.Count == 1
+            ? new ContainerProperties(_options.ContainerName, partitionKeyPaths[0])
+            : new ContainerProperties(_options.ContainerName, partitionKeyPaths.ToList());
         stateContainer.IndexingPolicy.IndexingMode = IndexingMode.Consistent;
         stateContainer.IndexingPolicy.ExcludedPaths.Add(new ExcludedPath { Path = "/*" });
         stateContainer.IndexingPolicy.IncludedPaths.Add(new IncludedPath { Path = $"/{nameof(GrainStateEntity<object>.GrainType)}/?" });
-        stateContainer.IndexingPolicy.IncludedPaths.Add(new IncludedPath { Path = ToScalarIndexPath(_options.PartitionKeyPath) });
+        foreach (var partitionKeyPath in partitionKeyPaths)
+        {
+            stateContainer.IndexingPolicy.IncludedPaths.Add(new IncludedPath { Path = ToScalarIndexPath(partitionKeyPath) });
+        }
 
         if (_options.StateFieldsToIndex != null)
         {
@@ -375,6 +390,13 @@ public sealed partial class CosmosGrainStorage : IGrainStorage, ILifecyclePartic
             {
                 var container = containerResponse.Resource;
                 _partitionKeyPath = container.PartitionKeyPath;
+                var containerPaths = container.PartitionKeyPaths;
+                if (containerPaths is not null && !containerPaths.SequenceEqual(_options.EffectivePartitionKeyPaths))
+                {
+                    throw new OrleansConfigurationException(
+                        $"Cosmos DB container '{_options.ContainerName}' has partition key paths [{string.Join(", ", containerPaths)}] " +
+                        $"which do not match the configured paths [{string.Join(", ", _options.EffectivePartitionKeyPaths)}].");
+                }
                 if (_partitionKeyPath == GRAINTYPE_PARTITION_KEY_PATH &&
                     (_documentIdProvider is not DefaultDocumentIdProvider defaultProvider || defaultProvider.HasCustomPartitionKeyProvider))
                     throw new OrleansConfigurationException("Custom document id or partition key providers are not compatible with partition key path set to /GrainType");
@@ -414,6 +436,19 @@ public sealed partial class CosmosGrainStorage : IGrainStorage, ILifecyclePartic
         }
 
         return path.EndsWith("/", StringComparison.Ordinal) ? $"{path}?" : $"{path}/?";
+    }
+
+    private PartitionKey BuildPartitionKey(IReadOnlyList<string> partitionKeyComponents)
+    {
+        var configuredLevels = _options.EffectivePartitionKeyPaths.Count;
+        if (partitionKeyComponents.Count != configuredLevels)
+        {
+            throw new OrleansConfigurationException(
+                $"The document id provider returned {partitionKeyComponents.Count} partition key component(s), but {configuredLevels} level(s) are configured. " +
+                "Configure CosmosGrainStorageOptions.PartitionKeyPaths to match the components returned by IDocumentIdProvider.GetHierarchicalDocumentIdentifiers.");
+        }
+
+        return CosmosPartitionKey.Build(partitionKeyComponents);
     }
 
     private void ResetGrainState<T>(IGrainState<T> grainState)
