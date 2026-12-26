@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.IO;
 using Azure;
 using Azure.Core;
 using Azure.Data.Tables;
@@ -5,6 +7,7 @@ using Azure.Data.Tables.Models;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Logging.Testing;
+using Microsoft.Extensions.Options;
 using Orleans.Configuration;
 using Orleans.Streams;
 using Xunit;
@@ -187,7 +190,7 @@ public sealed class AzureTableCheckpointConcurrencyTests
     [Theory, TestCategory("BVT")]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task OpaqueConflictWarnsAndAFreshLoadAllowsProgress(bool existingRow)
+    public async Task OpaqueConflictRequiresProducerRestartFromLoadedCheckpoint(bool existingRow)
     {
         var token = TestContext.Current.CancellationToken;
         var table = new CheckpointTable();
@@ -196,24 +199,28 @@ public sealed class AzureTableCheckpointConcurrencyTests
         var first = await Create(table, useNumericComparer: false, loggerFactory: factory);
         if (existingRow)
         {
-            first.Update("initial", Now, token);
+            first.Update("100", Now, token);
             await first.FlushAsync(token);
         }
 
         var second = await Create(table, useNumericComparer: false);
         await first.Load(token);
         await second.Load(token);
-        second.Update("newer", Now, token);
+        second.Update("200", Now, token);
         await second.FlushAsync(token);
-        first.Update("older", Now.AddMinutes(1), token);
+        first.Update("110", Now.AddMinutes(1), token);
         await Assert.ThrowsAsync<RequestFailedException>(() => first.FlushAsync(token));
         Assert.Contains(logger.Collector.GetSnapshot(), record => record.Level == LogLevel.Warning
-            && record.Message.Contains("reload", StringComparison.OrdinalIgnoreCase));
-        Assert.Equal("newer", await second.Load(token));
-        Assert.Equal("newer", await first.Load(token));
-        first.Update("next", Now.AddMinutes(2), token);
+            && record.Exception is RequestFailedException);
+        Assert.Equal("200", await second.Load(token));
+        // Stop the old producer and restart from the loaded checkpoint, rather
+        // than submitting its next value (120) with the refreshed ETag.
+        var restartCheckpoint = await first.Load(token);
+        Assert.Equal("200", restartCheckpoint);
+        var resumedCheckpoint = (long.Parse(restartCheckpoint, CultureInfo.InvariantCulture) + 10).ToString(CultureInfo.InvariantCulture);
+        first.Update(resumedCheckpoint, Now.AddMinutes(2), token);
         await first.FlushAsync(token);
-        Assert.Equal("next", await second.Load(token));
+        Assert.Equal("210", await second.Load(token));
     }
 
     [Theory, TestCategory("BVT")]
@@ -278,9 +285,9 @@ public sealed class AzureTableCheckpointConcurrencyTests
                 .WaitAsync(TimeSpan.FromSeconds(10), token));
             Assert.Equal(412, exception.Status);
             // The initial save and FlushAsync's retry each allow at most four writes.
-            Assert.InRange(table.ConditionalWrites, 1, 8);
+            Assert.Equal(8, table.ConditionalWrites);
             Assert.Contains(logger.Collector.GetSnapshot(), record => record.Level == LogLevel.Warning
-                && record.Message.Contains("conflicting write attempts", StringComparison.Ordinal));
+                && record.Exception is RequestFailedException { Status: 412 });
         }
         finally
         {
@@ -289,6 +296,148 @@ public sealed class AzureTableCheckpointConcurrencyTests
 
         await checkpointer.FlushAsync(token);
         Assert.Equal("200", await checkpointer.Load(token));
+    }
+
+    [Theory, TestCategory("BVT")]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task MalformedStoredCheckpointIsRejectedBeforeItBecomesTheBaseline(bool loadFirst)
+    {
+        var token = TestContext.Current.CancellationToken;
+        var table = new CheckpointTable();
+        var writer = await Create(table, useNumericComparer: false);
+        writer.Update("bad", Now, token);
+        await writer.FlushAsync(token);
+        var numeric = await Create(table);
+        if (loadFirst)
+        {
+            await Assert.ThrowsAsync<InvalidDataException>(() => numeric.Load(token));
+        }
+        else
+        {
+            numeric.Update("200", Now, token);
+            await Assert.ThrowsAsync<InvalidDataException>(() => numeric.FlushAsync(token));
+        }
+
+        Assert.Equal("bad", await writer.Load(token));
+        // Repairing storage must allow the valid pending checkpoint to progress.
+        writer.Update("100", Now.AddMinutes(1), token);
+        await writer.FlushAsync(token);
+        numeric.Update("200", Now.AddMinutes(1), token);
+        await numeric.FlushAsync(token);
+        Assert.Equal("200", await writer.Load(token));
+    }
+
+    [Fact, TestCategory("BVT")]
+    public async Task InvalidNumericCandidateDoesNotCreateACheckpoint()
+    {
+        var token = TestContext.Current.CancellationToken;
+        var table = new CheckpointTable();
+        var numeric = await Create(table);
+        numeric.Update("bad", Now, token);
+        await numeric.FlushAsync(token);
+        var reader = await Create(table, useNumericComparer: false);
+        Assert.Equal(string.Empty, await reader.Load(token));
+        Assert.False(numeric.CheckpointExists);
+    }
+
+    [Fact, TestCategory("BVT")]
+    public async Task ReceiverFactoryRequiresACheckpointComparer()
+    {
+        IStreamQueueCheckpointerFactory factory = new AzureTableStreamQueueCheckpointerFactory(
+            "provider", new AzureTableStreamCheckpointerOptions { TableServiceClient = new CheckpointService(new CheckpointTable()) },
+            Options.Create(new ClusterOptions { ServiceId = "service" }), NullLoggerFactory.Instance);
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => factory.Create("partition", TestContext.Current.CancellationToken));
+        Assert.Contains(nameof(AzureTableStreamCheckpointerOptions.CheckpointComparer), exception.Message);
+    }
+
+    [Theory, TestCategory("BVT")]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReceiverFactoryRecoversWithoutReloadingItsProducer(bool ambiguousCommit)
+    {
+        var token = TestContext.Current.CancellationToken;
+        var table = new CheckpointTable();
+        IStreamQueueCheckpointerFactory factory = new AzureTableStreamQueueCheckpointerFactory(
+            "provider", new AzureTableStreamCheckpointerOptions
+            {
+                TableServiceClient = new CheckpointService(table),
+                CheckpointComparer = StringComparer.Ordinal
+            }, Options.Create(new ClusterOptions { ServiceId = "service" }), NullLoggerFactory.Instance);
+        var first = await factory.Create("partition", token);
+        var second = await factory.Create("partition", token);
+        await first.Load(token);
+        await second.Load(token);
+        if (ambiguousCommit)
+        {
+            table.AfterWrite = () => Task.FromException(new RequestFailedException(500, "Committed but response lost"));
+            first.Update("b", Now, token);
+        }
+        else
+        {
+            second.Update("b", Now, token);
+            await second.FlushAsync(token);
+            first.Update("a", Now, token);
+        }
+
+        await first.FlushAsync(token);
+        first.Update("c", Now.AddMinutes(1), token);
+        await first.FlushAsync(token);
+        Assert.Equal("c", await second.Load(token));
+    }
+
+    [Theory, TestCategory("BVT")]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DelayedSaveResponseCannotReplaceALaterLoad(bool useNumericComparer)
+    {
+        var token = TestContext.Current.CancellationToken;
+        var table = new CheckpointTable();
+        var first = await Create(table, useNumericComparer);
+        var second = await Create(table, useNumericComparer);
+        var committed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseResponse = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        table.AfterWrite = async () =>
+        {
+            committed.TrySetResult();
+            await releaseResponse.Task.WaitAsync(token);
+        };
+        first.Update("100", Now, token);
+        try
+        {
+            await committed.Task.WaitAsync(TimeSpan.FromSeconds(10), token);
+            Assert.Equal("100", await second.Load(token));
+            second.Update("200", Now, token);
+            await second.FlushAsync(token);
+            Assert.Equal("200", await first.Load(token));
+            first.Update("300", Now.AddMinutes(1), token);
+        }
+        finally
+        {
+            releaseResponse.TrySetResult();
+        }
+
+        await first.FlushAsync(token);
+        Assert.Equal("300", await second.Load(token));
+    }
+
+    [Theory, TestCategory("BVT")]
+    [InlineData(404, "TableNotFound")]
+    [InlineData(409, "TableBeingDeleted")]
+    public async Task TerminalBackgroundWriteFailureIsLoggedBeforeFlushing(int status, string errorCode)
+    {
+        var token = TestContext.Current.CancellationToken;
+        var table = new CheckpointTable();
+        var logger = new FakeLogger();
+        using var factory = new TestLoggerFactory(logger);
+        var checkpointer = await Create(table, loggerFactory: factory);
+        checkpointer.Update("100", Now, token);
+        await checkpointer.FlushAsync(token);
+        table.WriteFailure = new RequestFailedException(status, "Storage unavailable", errorCode, null);
+        checkpointer.Update("200", Now.AddMinutes(1), token);
+        Assert.Contains(logger.Collector.GetSnapshot(), record => record.Level >= LogLevel.Warning
+            && ReferenceEquals(record.Exception, table.WriteFailure));
+        await Assert.ThrowsAsync<RequestFailedException>(() => checkpointer.FlushAsync(token));
     }
 
     private static Task<IStreamQueueCheckpointer<string>> Create(CheckpointTable table, bool useNumericComparer = true,
@@ -320,6 +469,7 @@ public sealed class AzureTableCheckpointConcurrencyTests
         private int _version;
         public RequestFailedException? WriteFailure { get; set; }
         public Func<Task>? BeforeWrite { get; set; }
+        public Func<Task>? AfterWrite { get; set; }
         public bool TableExists { get; set; } = true;
         public string MissingRowCode { get; set; } = "ResourceNotFound";
         public int ConflictsRemaining { get; set; }
@@ -361,14 +511,18 @@ public sealed class AzureTableCheckpointConcurrencyTests
         {
             var candidate = Copy(Assert.IsType<StreamQueueCheckpointEntity>(entity));
             Func<Task>? beforeWrite;
+            Func<Task>? afterWrite;
             lock (_lock)
             {
                 beforeWrite = BeforeWrite;
                 BeforeWrite = null;
+                afterWrite = AfterWrite;
+                AfterWrite = null;
             }
 
             if (beforeWrite is not null) await beforeWrite();
             cancellationToken.ThrowIfCancellationRequested();
+            Response response;
             lock (_lock)
             {
                 if (!TableExists) throw new RequestFailedException(404, "Table not found", "TableNotFound", null);
@@ -390,8 +544,11 @@ public sealed class AzureTableCheckpointConcurrencyTests
 
                 _row = candidate;
                 _row.ETag = new ETag($"\"{++_version}\"");
-                return new TableResponse(204, _row.ETag);
+                response = new TableResponse(204, _row.ETag);
             }
+
+            if (afterWrite is not null) await afterWrite();
+            return response;
         }
 
         private static StreamQueueCheckpointEntity Copy(StreamQueueCheckpointEntity entity) => new()

@@ -39,10 +39,15 @@ namespace Orleans.Configuration
         /// <remarks>
         /// When this property is <see langword="null"/>, checkpoints are assumed to arrive in increasing order.
         /// Use <see cref="StreamCheckpointComparers.Numeric"/> for numeric checkpoint values of arbitrary size.
+        /// With that comparer, malformed updates are ignored and malformed stored values fail loading or conflict recovery
+        /// with <see cref="System.IO.InvalidDataException"/> until the stored value is repaired.
         /// A comparer is required to resolve concurrent writes of different checkpoints. Without one,
         /// conflicting writes fail instead of replacing a checkpoint whose ordering is unknown.
-        /// Call <see cref="AzureTableStreamQueueCheckpointer.Load()"/> to refresh the checkpoint before submitting
-        /// further updates after such a conflict. Retrying <c>FlushAsync</c> alone does not resolve it.
+        /// The built-in <see cref="AzureTableStreamQueueCheckpointerFactory"/> requires a comparer for receiver recovery.
+        /// When using a checkpointer directly without a comparer, stop the producer and further updates after a conflict.
+        /// Call <see cref="IStreamQueueCheckpointer{TCheckpoint}.Load(System.Threading.CancellationToken)"/> to refresh its state,
+        /// then restart the producer from the returned checkpoint before resuming updates.
+        /// Retrying <c>FlushAsync</c> alone does not resolve the conflict.
         /// </remarks>
         public IComparer<string>? CheckpointComparer { get; set; }
     }

@@ -50,6 +50,11 @@ namespace Orleans.Streams
         /// <inheritdoc />
         public Task<IStreamQueueCheckpointer<string>> Create(string partition)
         {
+            if (_options.CheckpointComparer is null)
+            {
+                throw new InvalidOperationException($"{nameof(AzureTableStreamCheckpointerOptions.CheckpointComparer)} is required for receiver checkpoint recovery.");
+            }
+
             return AzureTableStreamQueueCheckpointer.Create(
                 _options,
                 _providerName,

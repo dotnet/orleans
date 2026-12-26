@@ -1,5 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Numerics;
 using System.Threading;
 using System.Threading.Tasks;
 using Azure;
@@ -26,6 +29,7 @@ namespace Orleans.Streams
         private DateTime? _throttleSavesUntilUtc;
         private string _latestCheckpoint = string.Empty;
         private string _persistedCheckpoint = string.Empty;
+        private long _loadVersion;
 
         private AzureTableStreamQueueCheckpointer(
             AzureTableStreamCheckpointerOptions options,
@@ -117,8 +121,10 @@ namespace Orleans.Streams
         {
             var result = await _dataManager.ReadSingleTableEntryAsync(_entity.PartitionKey, _entity.RowKey);
             var checkpoint = result.Entity?.Offset ?? string.Empty;
+            ValidateStoredCheckpoint(checkpoint);
             lock (_lock)
             {
+                _loadVersion++;
                 _entity = result.Entity ?? new StreamQueueCheckpointEntity
                 {
                     PartitionKey = _entity.PartitionKey,
@@ -136,6 +142,7 @@ namespace Orleans.Streams
         public void Update(string offset, DateTime utcNow)
         {
             ArgumentNullException.ThrowIfNull(offset);
+            if (!IsValidCheckpoint(offset)) return;
 
             lock (_lock)
             {
@@ -213,81 +220,101 @@ namespace Orleans.Streams
             // Saves are serialized by _inProgressSave. Keep the entity local since
             // Load can replace _entity while this save is awaiting storage.
             var entity = _entity;
+            var loadVersion = _loadVersion;
             entity.Offset = checkpoint;
-            // A caller can cancel its FlushAsync wait independently of this save.
-            // Bound conflict recovery so background writes cannot retry indefinitely.
-            for (var attempt = 0; ; attempt++)
+            var attempts = 0;
+            try
             {
-                try
+                // A caller can cancel its FlushAsync wait independently of this save.
+                // Bound conflict recovery so background writes cannot retry indefinitely.
+                for (var attempt = 0; ; attempt++)
                 {
-                    var eTag = entity.ETag == default
-                        ? await _dataManager.CreateTableEntryAsync(entity)
-                        : await _dataManager.UpdateTableEntryAsync(entity, entity.ETag);
-                    entity.ETag = new ETag(eTag);
-                    break;
-                }
-                catch (RequestFailedException exception) when (
-                    exception.Status == 412
-                    || (exception.Status == 409 && exception.ErrorCode == "EntityAlreadyExists")
-                    || (entity.ETag != default && exception.Status == 404
-                        && exception.ErrorCode is "ResourceNotFound" or "EntityNotFound"))
-                {
-                    if (attempt == MaxConflictRetries)
+                    try
                     {
-                        LogConflictRetriesExhausted(_logger, exception, entity.PartitionKey, entity.RowKey, attempt + 1);
-                        throw;
+                        attempts++;
+                        var eTag = entity.ETag == default
+                            ? await _dataManager.CreateTableEntryAsync(entity)
+                            : await _dataManager.UpdateTableEntryAsync(entity, entity.ETag);
+                        entity.ETag = new ETag(eTag);
+                        break;
                     }
-
-                    var result = await _dataManager.ReadSingleTableEntryAsync(entity.PartitionKey, entity.RowKey);
-                    var stored = result.Entity;
-                    if (stored is not null && !string.IsNullOrEmpty(stored.Offset))
+                    catch (RequestFailedException exception) when (
+                        exception.Status == 412
+                        || (exception.Status == 409 && exception.ErrorCode == "EntityAlreadyExists")
+                        || (entity.ETag != default && exception.Status == 404
+                            && exception.ErrorCode is "ResourceNotFound" or "EntityNotFound"))
                     {
-                        if (string.Equals(stored.Offset, checkpoint, StringComparison.Ordinal)
-                            || (_checkpointComparer is { } comparer && comparer.Compare(stored.Offset, checkpoint) >= 0))
+                        if (attempt == MaxConflictRetries)
                         {
-                            entity = stored;
-                            checkpoint = stored.Offset;
-                            break;
-                        }
-
-                        // Without an ordering, refreshing the ETag and retrying could
-                        // overwrite a newer opaque checkpoint. Leave the conflict visible.
-                        if (_checkpointComparer is null)
-                        {
-                            LogUnresolvedCheckpointConflict(_logger, exception, entity.PartitionKey, entity.RowKey);
                             throw;
                         }
-                    }
 
-                    entity = stored ?? new StreamQueueCheckpointEntity
+                        var result = await _dataManager.ReadSingleTableEntryAsync(entity.PartitionKey, entity.RowKey);
+                        var stored = result.Entity;
+                        if (stored is not null && !string.IsNullOrEmpty(stored.Offset))
+                        {
+                            ValidateStoredCheckpoint(stored.Offset);
+                            if (string.Equals(stored.Offset, checkpoint, StringComparison.Ordinal)
+                                || (_checkpointComparer is { } comparer && comparer.Compare(stored.Offset, checkpoint) >= 0))
+                            {
+                                entity = stored;
+                                checkpoint = stored.Offset;
+                                break;
+                            }
+
+                            // Without an ordering, refreshing the ETag and retrying could
+                            // overwrite a newer opaque checkpoint. Leave the conflict visible.
+                            if (_checkpointComparer is null)
+                            {
+                                throw;
+                            }
+                        }
+
+                        entity = stored ?? new StreamQueueCheckpointEntity
+                        {
+                            PartitionKey = entity.PartitionKey,
+                            RowKey = entity.RowKey
+                        };
+                        entity.Offset = checkpoint;
+                    }
+                }
+
+                lock (_lock)
+                {
+                    // A later Load owns the cached ETag and checkpoint. A delayed save
+                    // response must not replace them or discard updates made after that Load.
+                    if (_loadVersion != loadVersion) return;
+                    _entity = entity;
+                    _persistedCheckpoint = checkpoint;
+                    if (_checkpointComparer is { } comparer && comparer.Compare(checkpoint, _latestCheckpoint) >= 0)
                     {
-                        PartitionKey = entity.PartitionKey,
-                        RowKey = entity.RowKey
-                    };
-                    entity.Offset = checkpoint;
+                        _latestCheckpoint = checkpoint;
+                    }
                 }
             }
-
-            lock (_lock)
+            catch (Exception exception)
             {
-                _entity = entity;
-                _persistedCheckpoint = checkpoint;
-                if (_checkpointComparer is { } comparer && comparer.Compare(checkpoint, _latestCheckpoint) >= 0)
-                {
-                    _latestCheckpoint = checkpoint;
-                }
+                LogCheckpointPersistenceFailed(_logger, exception, entity.PartitionKey, entity.RowKey, attempts);
+                throw;
+            }
+        }
+
+        private bool IsValidCheckpoint(string checkpoint) =>
+            !ReferenceEquals(_checkpointComparer, StreamCheckpointComparers.Numeric)
+            || BigInteger.TryParse(checkpoint, NumberStyles.Integer, CultureInfo.InvariantCulture, out _);
+
+        private void ValidateStoredCheckpoint(string checkpoint)
+        {
+            if (!string.IsNullOrEmpty(checkpoint) && !IsValidCheckpoint(checkpoint))
+            {
+                throw new InvalidDataException("The stored checkpoint is not a valid numeric checkpoint.");
             }
         }
 
         [LoggerMessage(
             Level = LogLevel.Warning,
-            Message = "Cannot order conflicting checkpoints for partition {PartitionKey}, row {RowKey}. Configure a comparer or reload the checkpointer before retrying; FlushAsync alone cannot resolve this conflict.")]
-        private static partial void LogUnresolvedCheckpointConflict(ILogger logger, Exception exception, string partitionKey, string rowKey);
-
-        [LoggerMessage(
-            Level = LogLevel.Warning,
-            Message = "Checkpoint write for partition {PartitionKey}, row {RowKey} stopped after {Attempts} conflicting write attempts. The latest checkpoint remains pending.")]
-        private static partial void LogConflictRetriesExhausted(ILogger logger, Exception exception, string partitionKey, string rowKey, int attempts);
+            Message = "Checkpoint persistence failed for partition {PartitionKey}, row {RowKey} after {Attempts} write attempts. The latest checkpoint remains pending.")]
+        private static partial void LogCheckpointPersistenceFailed(ILogger logger, Exception exception, string partitionKey, string rowKey, int attempts);
 
         [LoggerMessage(
             Level = LogLevel.Information,
