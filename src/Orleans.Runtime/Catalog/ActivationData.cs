@@ -298,6 +298,25 @@ internal sealed partial class ActivationData :
         }
     }
 
+    /// <summary>
+    /// Waits until this activation holds its directory registration or reaches a terminal state.
+    /// Migration can hand off ownership at this point without waiting for user activation callbacks.
+    /// </summary>
+    internal ValueTask WaitForRegistrationAsync(CancellationToken cancellationToken)
+    {
+        lock (_lock)
+        {
+            if (IsRegistrationSettled(State))
+            {
+                return ValueTask.CompletedTask;
+            }
+
+            _extras ??= new();
+            var completion = _extras.RegistrationReady ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
+            return new ValueTask(completion.Task.WaitAsync(cancellationToken));
+        }
+    }
+
     public IWorkItemScheduler Scheduler => _workItemGroup;
     public Task Deactivated => GetDeactivationCompletionSource().Task;
 
@@ -547,6 +566,11 @@ internal sealed partial class ActivationData :
             forced ? state is ActivationState.Disposing && State < ActivationState.Disposing : ActivationStateExtensions.IsValidTransition(State, state),
             $"Invalid activation state transition from {State} to {state} (forced: {forced}).");
         Volatile.Write(ref _state, (byte)state);
+        if (state is ActivationState.Rehydrating or ActivationState.Destroyed)
+        {
+            CompleteRegistrationReadyLocked();
+        }
+
         if (IsSetupSettled(state))
         {
             CompleteActivationReadyLocked();
@@ -562,6 +586,21 @@ internal sealed partial class ActivationData :
             activationReady.TrySetResult();
         }
     }
+
+    private void CompleteRegistrationReadyLocked()
+    {
+        var registrationReady = _extras?.RegistrationReady;
+        if (registrationReady is not null)
+        {
+            _extras!.RegistrationReady = null;
+            registrationReady.TrySetResult();
+        }
+    }
+
+    // Failed or canceled registration uses the same terminal boundary as activation
+    // readiness. Successful registration precedes rehydration and user code.
+    private static bool IsRegistrationSettled(ActivationState state) =>
+        state is >= ActivationState.Rehydrating and <= ActivationState.Active or ActivationState.Destroyed;
 
     /// <summary>
     /// Gets whether an activation in <paramref name="state"/> has either completed setup or finished tearing down and left the catalog.
@@ -1953,6 +1992,7 @@ internal sealed partial class ActivationData :
             ForwardingAddress = null;
             UnregisterMessageTarget();
             _shared.InternalRuntime.GrainLocator.Unregister(Address, UnregistrationCause.Force).Ignore();
+            CompleteRegistrationReadyLocked();
             CompleteActivationReadyLocked();
             GetDeactivationCompletionSource().TrySetResult(true);
         }
@@ -3890,6 +3930,8 @@ internal sealed partial class ActivationData :
         public TaskCompletionSource<bool>? DeactivationTask { get => GetDeactivationInfoOrDefault()?.DeactivationTask; set => EnsureDeactivationInfo().DeactivationTask = value; }
 
         public TaskCompletionSource? ActivationReady { get => GetValueOrDefault<TaskCompletionSource>(nameof(ActivationReady)); set => SetOrRemoveValue(nameof(ActivationReady), value); }
+
+        public TaskCompletionSource? RegistrationReady { get => GetValueOrDefault<TaskCompletionSource>(nameof(RegistrationReady)); set => SetOrRemoveValue(nameof(RegistrationReady), value); }
 
         /// <summary>
         /// A <see cref="TaskCompletionSource"/> created on contention when another caller awaits an in-flight <see cref="DisposeResourcesAsync"/>.
