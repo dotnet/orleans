@@ -38,6 +38,7 @@ internal interface IActivationMigrationManagerSystemTarget : ISystemTarget
     /// <remarks>
     /// This silo takes ownership of the requests when it accepts the call. The activation receives them through ordinary FIFO admission.
     /// A new activation receives the requests before it registers in the grain directory.
+    /// Acceptance waits for directory registration or abandonment, rather than completion of user activation callbacks.
     /// </remarks>
     [Alias("29E9E63F")]
     ValueTask AcceptMigratingGrains(
@@ -430,14 +431,15 @@ internal sealed partial class ActivationMigrationManager : SystemTarget, IActiva
                 Activity.Current = currentActivity;
             }
 
-            // Wait for all activations to become active or reach a terminal state.
-            // This ensures that the activation has completed registration in the directory (or is abandoned) before we return.
+            // Wait for directory registration (or abandonment) before handing off ownership.
             // Otherwise, there could be a race where the original silo removes the activation from its catalog, receives a new message for that activation,
             // and re-activates it before the new activation on this silo has been registered with the directory.
+            // Do not wait for user activation callbacks: they can call grains whose
+            // migration is queued behind this batch in the source's per-target pump.
             using var waitActivity = ActivitySources.LifecycleGrainSource.StartActivity(ActivityNames.WaitMigration);
             foreach (var activation in activations)
             {
-                await activation.WaitForActivationReadyAsync(cancellationToken);
+                await activation.WaitForRegistrationAsync(cancellationToken);
             }
         }
         finally
