@@ -37,7 +37,9 @@ internal static class CosmosPartitionKey
     }
 
     /// <summary>
-    /// Validates that the components form a legal partition key: one to three non-empty values.
+    /// Validates that the components form a legal partition key. A single empty-string component is
+    /// preserved for compatibility with existing single-level providers, since it is a valid Cosmos DB
+    /// partition key; hierarchical components must be non-empty.
     /// </summary>
     internal static void ValidateComponents(IReadOnlyList<string> components)
     {
@@ -50,11 +52,34 @@ internal static class CosmosPartitionKey
 
         foreach (var component in components)
         {
-            if (string.IsNullOrEmpty(component))
+            if (component is null || (components.Count > 1 && component.Length == 0))
             {
-                throw new OrleansConfigurationException("Cosmos DB partition key components must not be null or empty.");
+                throw new OrleansConfigurationException("Hierarchical Cosmos DB partition key components must not be null or empty.");
             }
         }
+    }
+
+    /// <summary>
+    /// Validates that an existing container's partition key paths match the configured paths and
+    /// returns the first path. Callers must read <see cref="ContainerProperties.PartitionKeyPaths"/>
+    /// rather than <see cref="ContainerProperties.PartitionKeyPath"/>, which the Cosmos DB SDK only
+    /// supports for single-level keys.
+    /// </summary>
+    internal static string ValidateContainerPaths(
+        string containerName,
+        IReadOnlyList<string> containerPaths,
+        IReadOnlyList<string> configuredPaths)
+    {
+        ArgumentNullException.ThrowIfNull(containerPaths);
+        ArgumentNullException.ThrowIfNull(configuredPaths);
+        if (!containerPaths.SequenceEqual(configuredPaths))
+        {
+            throw new OrleansConfigurationException(
+                $"Cosmos DB container '{containerName}' has partition key paths [{string.Join(", ", containerPaths)}] " +
+                $"which do not match the configured paths [{string.Join(", ", configuredPaths)}].");
+        }
+
+        return containerPaths[0];
     }
 
     /// <summary>

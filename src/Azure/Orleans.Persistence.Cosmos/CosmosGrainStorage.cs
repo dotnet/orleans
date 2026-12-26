@@ -79,9 +79,9 @@ public sealed partial class CosmosGrainStorage : IGrainStorage, ILifecyclePartic
 
         LogTraceReadingState(grainType, id, grainId, _options.ContainerName, partitionKey);
 
+        var pk = BuildPartitionKey(partitionKeyComponents);
         try
         {
-            var pk = BuildPartitionKey(partitionKeyComponents);
             var entity = await _executor.ExecuteOperation(static args =>
             {
                 var (self, id, pk, cancellationToken) = args;
@@ -328,6 +328,13 @@ public sealed partial class CosmosGrainStorage : IGrainStorage, ILifecyclePartic
             }
 
             _container = _client.GetContainer(_options.DatabaseName, _options.ContainerName);
+            if (!_options.IsResourceCreationEnabled)
+            {
+                // Validate pre-provisioned containers too, so a partition key mismatch fails at
+                // startup instead of surfacing as missing-state reads or failed writes.
+                var containerResponse = await _container.ReadContainerAsync(cancellationToken: ct).ConfigureAwait(false);
+                ValidateContainer(containerResponse.Resource);
+            }
 
             stopWatch.Stop();
             LogDebugInitializingProvider(_name, GetType().Name, _options.InitStage, stopWatch.ElapsedMilliseconds);
@@ -388,18 +395,7 @@ public sealed partial class CosmosGrainStorage : IGrainStorage, ILifecyclePartic
 
             if (containerResponse.StatusCode == HttpStatusCode.OK || containerResponse.StatusCode == HttpStatusCode.Created)
             {
-                var container = containerResponse.Resource;
-                _partitionKeyPath = container.PartitionKeyPath;
-                var containerPaths = container.PartitionKeyPaths;
-                if (containerPaths is not null && !containerPaths.SequenceEqual(_options.EffectivePartitionKeyPaths))
-                {
-                    throw new OrleansConfigurationException(
-                        $"Cosmos DB container '{_options.ContainerName}' has partition key paths [{string.Join(", ", containerPaths)}] " +
-                        $"which do not match the configured paths [{string.Join(", ", _options.EffectivePartitionKeyPaths)}].");
-                }
-                if (_partitionKeyPath == GRAINTYPE_PARTITION_KEY_PATH &&
-                    (_documentIdProvider is not DefaultDocumentIdProvider defaultProvider || defaultProvider.HasCustomPartitionKeyProvider))
-                    throw new OrleansConfigurationException("Custom document id or partition key providers are not compatible with partition key path set to /GrainType");
+                ValidateContainer(containerResponse.Resource);
             }
 
             if (retry == maxRetries || dbResponse.StatusCode != HttpStatusCode.Created || containerResponse.StatusCode == HttpStatusCode.Created)
@@ -426,6 +422,25 @@ public sealed partial class CosmosGrainStorage : IGrainStorage, ILifecyclePartic
             WrappedException.CreateAndRethrow(ex);
             throw;
         }
+    }
+
+    private void ValidateContainer(ContainerProperties container)
+    {
+        // PartitionKeyPath throws for hierarchical containers, so always read PartitionKeyPaths first.
+        // It can be empty for a single-level container, in which case PartitionKeyPath is safe to read.
+        var containerPaths = container.PartitionKeyPaths;
+        if (containerPaths is null or { Count: 0 })
+        {
+            containerPaths = _options.EffectivePartitionKeyPaths.Count == 1
+                ? new[] { container.PartitionKeyPath }
+                : Array.Empty<string>();
+        }
+
+        _partitionKeyPath = CosmosPartitionKey.ValidateContainerPaths(
+            _options.ContainerName, containerPaths, _options.EffectivePartitionKeyPaths);
+        if (_partitionKeyPath == GRAINTYPE_PARTITION_KEY_PATH &&
+            (_documentIdProvider is not DefaultDocumentIdProvider defaultProvider || defaultProvider.HasCustomPartitionKeyProvider))
+            throw new OrleansConfigurationException("Custom document id or partition key providers are not compatible with partition key path set to /GrainType");
     }
 
     private static string ToScalarIndexPath(string path)
