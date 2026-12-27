@@ -83,6 +83,18 @@ public sealed class CosmosHierarchicalPartitionKeyTests
         Assert.Equal(new PartitionKey(""), CosmosPartitionKey.Build(new[] { "" }));
     }
 
+    [Fact]
+    public void LegacyNullPartitionKeyIsPreserved()
+    {
+        Assert.Equal(PartitionKey.Null, CosmosPartitionKey.Build(new string[] { null! }));
+    }
+
+    [Fact]
+    public void NullHierarchicalComponentsAreRejected()
+    {
+        Assert.Throws<OrleansConfigurationException>(() => CosmosPartitionKey.Build(new string[] { "tenant-1", null! }));
+    }
+
     [Theory]
     [InlineData("/PartitionKey")]
     [InlineData("/GrainType")]
@@ -241,14 +253,17 @@ public sealed class CosmosHierarchicalPartitionKeyTests
         Assert.Empty(harness.Container.ReceivedCalls());
     }
 
-    [Fact]
-    public async Task LegacyEmptyStringKeyStillReadsAndWrites()
+    [Theory]
+    [InlineData("")]
+    [InlineData(null)]
+    public async Task LegacyEmptyOrNullKeyStillReadsAndWrites(string? legacyKey)
     {
         using var harness = new StorageHarness(
             configuredLevels: 1,
-            components: new[] { "" },
+            components: new string[] { legacyKey! },
             deleteOnClear: false,
-            legacyProvider: true);
+            legacyProvider: true,
+            legacyValue: legacyKey);
         var state = new GrainState<TestState>
         {
             State = new TestState { Value = "original" },
@@ -261,16 +276,21 @@ public sealed class CosmosHierarchicalPartitionKeyTests
 
         var calls = harness.Container.ReceivedCalls().ToArray();
         Assert.Equal(2, calls.Length);
+        var expectedKey = legacyKey is null ? PartitionKey.Null : new PartitionKey(legacyKey);
         foreach (var call in calls)
         {
             var arguments = call.GetArguments();
-            Assert.Equal(new PartitionKey(""), Assert.IsType<PartitionKey>(arguments[1]));
+            Assert.Equal(expectedKey, Assert.IsType<PartitionKey>(arguments[1]));
         }
 
         var entity = Assert.IsType<GrainStateEntity<TestState>>(calls[0].GetArguments()[0]);
-        Assert.Equal("", entity.PartitionKey);
+        Assert.Equal(legacyKey, entity.PartitionKey);
         Assert.Null(entity.PartitionKey2);
         Assert.Null(entity.PartitionKey3);
+        if (legacyKey is null)
+        {
+            Assert.Contains("\"PartitionKey\":null", JsonConvert.SerializeObject(entity));
+        }
     }
 
     [Theory]
@@ -346,6 +366,70 @@ public sealed class CosmosHierarchicalPartitionKeyTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
+    public async Task HierarchicalContainerProvisioningUsesConfiguredPaths(bool matching)
+    {
+        var configuredPaths = new List<string> { "/PartitionKey", "/PartitionKey2", "/PartitionKey3" };
+        var existingPaths = matching ? configuredPaths : configuredPaths.Take(2).ToList();
+        ContainerProperties? requestedContainer = null;
+        var containerResponse = Substitute.For<ContainerResponse>();
+        containerResponse.StatusCode.Returns(System.Net.HttpStatusCode.OK);
+        containerResponse.Resource.Returns(new ContainerProperties("OrleansStorage", existingPaths));
+        var database = Substitute.For<Database>();
+        database.CreateContainerIfNotExistsAsync(
+                Arg.Do<ContainerProperties>(properties => requestedContainer = properties),
+                Arg.Any<ThroughputProperties>(),
+                Arg.Any<RequestOptions>(),
+                Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(containerResponse));
+        var databaseResponse = Substitute.For<DatabaseResponse>();
+        databaseResponse.StatusCode.Returns(System.Net.HttpStatusCode.OK);
+        databaseResponse.Database.Returns(database);
+        var client = Substitute.For<CosmosClient>();
+        client.CreateDatabaseIfNotExistsAsync(
+                Arg.Any<string>(),
+                Arg.Any<int?>(),
+                Arg.Any<RequestOptions>(),
+                Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(databaseResponse));
+        client.GetContainer(Arg.Any<string>(), Arg.Any<string>()).Returns(Substitute.For<Container>());
+        var options = new CosmosGrainStorageOptions
+        {
+            IsResourceCreationEnabled = true,
+            PartitionKeyPaths = configuredPaths,
+        };
+        options.ConfigureCosmosClient(_ => new ValueTask<CosmosClient>(client));
+        using var services = new ServiceCollection().BuildServiceProvider();
+        var storage = new CosmosGrainStorage(
+            "storage",
+            options,
+            NullLoggerFactory.Instance,
+            services,
+            Options.Create(new ClusterOptions { ServiceId = "service" }),
+            new HierarchicalDocumentIdProvider(new[] { "tenant-1", "TestGrain", "westus" }),
+            new ActivatorProvider());
+        var init = typeof(CosmosGrainStorage).GetMethod("Init", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var task = Assert.IsAssignableFrom<Task>(init.Invoke(storage, new object[] { CancellationToken.None }));
+
+        if (matching)
+        {
+            await task;
+        }
+        else
+        {
+            var exception = await Assert.ThrowsAsync<WrappedException>(() => task);
+            Assert.Contains("do not match the configured paths", exception.Message);
+        }
+
+        Assert.NotNull(requestedContainer);
+        Assert.Equal(configuredPaths, requestedContainer.PartitionKeyPaths);
+        Assert.Equal(PartitionKeyDefinitionVersion.V2, requestedContainer.PartitionKeyDefinitionVersion);
+        Assert.Contains(requestedContainer.IndexingPolicy.IncludedPaths, path => path.Path == "/PartitionKey2/?");
+        Assert.Contains(requestedContainer.IndexingPolicy.IncludedPaths, path => path.Path == "/PartitionKey3/?");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
     public async Task LegacyGrainTypeContainerIsAdoptedWhenPathsAreUnset(bool useDefaultProvider)
     {
         var container = Substitute.For<Container>();
@@ -407,7 +491,7 @@ public sealed class CosmosHierarchicalPartitionKeyTests
     {
         private readonly ServiceProvider _services = new ServiceCollection().BuildServiceProvider();
 
-        public StorageHarness(int configuredLevels, string[] components, bool deleteOnClear, bool legacyProvider = false)
+        public StorageHarness(int configuredLevels, string[] components, bool deleteOnClear, bool legacyProvider = false, string? legacyValue = "")
         {
             var entity = new GrainStateEntity<TestState>
             {
@@ -417,7 +501,7 @@ public sealed class CosmosHierarchicalPartitionKeyTests
             Container.ReturnsForAll<Task<ItemResponse<GrainStateEntity<TestState>>>>(
                 Task.FromResult<ItemResponse<GrainStateEntity<TestState>>>(new StateResponse(entity)));
             IDocumentIdProvider provider = legacyProvider
-                ? new EmptyLegacyDocumentIdProvider()
+                ? new LegacyValueDocumentIdProvider(legacyValue)
                 : new HierarchicalDocumentIdProvider(components);
             Storage = new CosmosGrainStorage(
                 "storage",
@@ -459,10 +543,10 @@ public sealed class CosmosHierarchicalPartitionKeyTests
             => new(("document-id", components));
     }
 
-    private sealed class EmptyLegacyDocumentIdProvider : IDocumentIdProvider
+    private sealed class LegacyValueDocumentIdProvider(string? value) : IDocumentIdProvider
     {
         public ValueTask<(string DocumentId, string PartitionKey)> GetDocumentIdentifiers(string grainType, GrainId grainId)
-            => new(("document-id", ""));
+            => new(("document-id", value!));
     }
 
     private sealed class ActivatorProvider : IActivatorProvider

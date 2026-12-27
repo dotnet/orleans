@@ -24,7 +24,9 @@ internal static class CosmosPartitionKey
 
         if (components.Count == 1)
         {
-            return new PartitionKey(components[0]);
+            // A null component is the legacy null partition key value (PartitionKey.Null),
+            // which existing single-level providers may already have stored documents under.
+            return components[0] is null ? PartitionKey.Null : new PartitionKey(components[0]);
         }
 
         var builder = new PartitionKeyBuilder();
@@ -37,9 +39,9 @@ internal static class CosmosPartitionKey
     }
 
     /// <summary>
-    /// Validates that the components form a legal partition key. A single empty-string component is
-    /// preserved for compatibility with existing single-level providers, since it is a valid Cosmos DB
-    /// partition key; hierarchical components must be non-empty.
+    /// Validates that the components form a legal partition key. A single empty-string or null
+    /// component is preserved for compatibility with existing single-level providers, since both are
+    /// valid Cosmos DB partition key values; hierarchical components must be non-empty.
     /// </summary>
     internal static void ValidateComponents(IReadOnlyList<string> components)
     {
@@ -50,11 +52,14 @@ internal static class CosmosPartitionKey
                 $"A Cosmos DB partition key must have between 1 and {MaxLevels} components, but {components.Count} were provided.");
         }
 
-        foreach (var component in components)
+        if (components.Count > 1)
         {
-            if (component is null || (components.Count > 1 && component.Length == 0))
+            foreach (var component in components)
             {
-                throw new OrleansConfigurationException("Hierarchical Cosmos DB partition key components must not be null or empty.");
+                if (string.IsNullOrEmpty(component))
+                {
+                    throw new OrleansConfigurationException("Hierarchical Cosmos DB partition key components must not be null or empty.");
+                }
             }
         }
     }
