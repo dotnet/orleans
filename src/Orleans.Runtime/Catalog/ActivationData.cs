@@ -43,6 +43,15 @@ internal sealed partial class ActivationData :
 {
     internal const string GrainAddressMigrationContextKey = "sys.addr";
     private readonly Lock _lock = new();
+    private TaskCompletionSource? _registrationReady;
+    private static readonly TaskCompletionSource s_registrationCompleted = CreateCompletedRegistration();
+
+    private static TaskCompletionSource CreateCompletedRegistration()
+    {
+        var result = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        result.SetResult();
+        return result;
+    }
     private readonly GrainTypeSharedContext _shared;
     private readonly IServiceScope _serviceScope;
     private readonly WorkItemGroup _workItemGroup;
@@ -298,6 +307,24 @@ internal sealed partial class ActivationData :
         }
     }
 
+    /// <summary>
+    /// Waits until this activation holds its directory registration or reaches a terminal state.
+    /// Migration can hand off ownership at this point without waiting for user activation callbacks.
+    /// </summary>
+    internal ValueTask WaitForRegistrationAsync(CancellationToken cancellationToken)
+    {
+        // Rehydration invokes user code under _lock. Registration readiness must
+        // remain observable independently, including after registered teardown starts.
+        var completion = Volatile.Read(ref _registrationReady);
+        if (completion is null)
+        {
+            var candidate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            completion = Interlocked.CompareExchange(ref _registrationReady, candidate, null) ?? candidate;
+        }
+
+        return new ValueTask(completion.Task.WaitAsync(cancellationToken));
+    }
+
     public IWorkItemScheduler Scheduler => _workItemGroup;
     public Task Deactivated => GetDeactivationCompletionSource().Task;
 
@@ -547,6 +574,11 @@ internal sealed partial class ActivationData :
             forced ? state is ActivationState.Disposing && State < ActivationState.Disposing : ActivationStateExtensions.IsValidTransition(State, state),
             $"Invalid activation state transition from {State} to {state} (forced: {forced}).");
         Volatile.Write(ref _state, (byte)state);
+        if (state is ActivationState.Rehydrating or ActivationState.Destroyed)
+        {
+            CompleteRegistrationReadyLocked();
+        }
+
         if (IsSetupSettled(state))
         {
             CompleteActivationReadyLocked();
@@ -561,6 +593,13 @@ internal sealed partial class ActivationData :
             _extras!.ActivationReady = null;
             activationReady.TrySetResult();
         }
+    }
+
+    private void CompleteRegistrationReadyLocked()
+    {
+        // Retain the completed sentinel for late waiters instead of deriving
+        // registration success from a state which may already be tearing down.
+        Interlocked.Exchange(ref _registrationReady, s_registrationCompleted)?.TrySetResult();
     }
 
     /// <summary>
@@ -1953,6 +1992,7 @@ internal sealed partial class ActivationData :
             ForwardingAddress = null;
             UnregisterMessageTarget();
             _shared.InternalRuntime.GrainLocator.Unregister(Address, UnregistrationCause.Force).Ignore();
+            CompleteRegistrationReadyLocked();
             CompleteActivationReadyLocked();
             GetDeactivationCompletionSource().TrySetResult(true);
         }

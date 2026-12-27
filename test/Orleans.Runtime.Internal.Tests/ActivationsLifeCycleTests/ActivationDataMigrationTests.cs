@@ -793,6 +793,58 @@ public class ActivationDataMigrationTestsRuntimeMetrics
     }
 
     /// <summary>
+    /// Registration remains observable while rehydration or registered teardown holds user callbacks open.
+    /// </summary>
+    [Theory]
+    [InlineData("rehydration")]
+    [InlineData("deactivation")]
+    [InlineData("stopping")]
+    [InlineData("dehydration")]
+    public async Task RegistrationReady_LateWaiterDoesNotWaitForUserCallbacks(string phase)
+    {
+        await using var fixture = new MetricsFixture("directory-rehydrate-hold-" + phase, siloCount: 2);
+        await fixture.InitializeAsync();
+        var services = fixture.PrimaryServices;
+        var control = services.GetRequiredService<LifecycleControl>();
+        var id = GetCall(fixture.GrainFactory, "ordinary", 1701).Reference.GrainId;
+        var context = new MigrationContext(services.GetRequiredService<SerializerSessionPool>());
+        var activation = Assert.IsType<ActivationData>(services.GetRequiredService<Catalog>()
+            .GetOrCreateActivation(id, null, new GrainMigrationPackage { GrainId = id, MigrationContext = context }));
+        Task? waiter = null;
+        try
+        {
+            var registration = await control.DirectoryEntered.Task.WaitAsync(Timeout, TestCancellation);
+            control.DirectoryResponse.TrySetResult(registration);
+            if (phase != "rehydration")
+            {
+                await activation.WaitForActivationReadyAsync(TestCancellation).AsTask().WaitAsync(Timeout, TestCancellation);
+                if (phase == "dehydration")
+                {
+                    activation.ForwardingAddress = Assert.Single(fixture.HostedCluster.SecondarySilos).SiloAddress;
+                    Assert.True(activation.TryStartMigration(null, TestCancellation));
+                }
+                else
+                {
+                    activation.Deactivate(new(DeactivationReasonCode.ApplicationRequested, "Hold registered teardown"), TestCancellation);
+                }
+            }
+
+            await control.ActivationEntered.Task.WaitAsync(Timeout, TestCancellation);
+            // OnRehydrate holds the activation lock. Use a separate thread so a
+            // lock-taking waiter fails this deadline instead of blocking the test.
+            waiter = Task.Run(async () => await activation.WaitForRegistrationAsync(TestCancellation), TestCancellation);
+            await waiter.WaitAsync(Timeout, TestCancellation);
+        }
+        finally
+        {
+            control.ActivationRelease.TrySetResult();
+            control.DirectoryResponse.TrySetResult(null);
+            if (waiter is not null) await waiter.WaitAsync(Timeout, TestCancellation);
+            await activation.DisposeAsync();
+        }
+    }
+
+    /// <summary>
     /// A migrating activation reads its previous registration while it is constructed, so registration replaces that registration.
     /// Migration participants rehydrate only once the activation is registered.
     /// </summary>
@@ -801,7 +853,7 @@ public class ActivationDataMigrationTestsRuntimeMetrics
     [InlineData(false)]
     public async Task Runtime_RehydratesOnlyAfterRegistration(bool registered)
     {
-        await using var fixture = new MetricsFixture("directory-rehydrate", siloCount: registered ? (short)1 : (short)2);
+        await using var fixture = new MetricsFixture(registered ? "directory-rehydrate-held-start" : "directory-rehydrate-held-disposal", siloCount: registered ? (short)1 : (short)2);
         await fixture.InitializeAsync();
         var services = fixture.PrimaryServices;
         var control = services.GetRequiredService<LifecycleControl>();
@@ -824,10 +876,23 @@ public class ActivationDataMigrationTestsRuntimeMetrics
             Assert.Equal(previous, activation.PreviousRegistration);
             Assert.Equal(ActivationState.Registering, activation.State);
             Assert.Equal(["register"], control.Events);
+            var registrationReady = activation.WaitForRegistrationAsync(TestCancellation).AsTask();
+            Assert.False(registrationReady.IsCompleted);
+            using var canceledWait = new CancellationTokenSource();
+            var canceledRegistration = activation.WaitForRegistrationAsync(canceledWait.Token).AsTask();
+            canceledWait.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceledRegistration);
+            Assert.False(registrationReady.IsCompleted);
 
             if (registered)
             {
                 control.DirectoryResponse.TrySetResult(registration);
+                await control.ActivationEntered.Task.WaitAsync(Timeout, TestCancellation);
+                await registrationReady.WaitAsync(Timeout, TestCancellation);
+                var activationReady = activation.WaitForActivationReadyAsync(TestCancellation).AsTask();
+                Assert.False(activationReady.IsCompleted);
+                Assert.Equal(ActivationState.Starting, activation.State);
+                control.ActivationRelease.TrySetResult();
                 await activation.WaitForActivationReadyAsync(TestCancellation).AsTask().WaitAsync(Timeout, TestCancellation);
                 Assert.Equal(ActivationState.Active, activation.State);
                 Assert.Equal(["register", "rehydrate", "start", "activate"], control.Events);
@@ -844,15 +909,22 @@ public class ActivationDataMigrationTestsRuntimeMetrics
                     SiloAddress = Assert.Single(fixture.HostedCluster.SecondarySilos).SiloAddress,
                     MembershipVersion = registration.MembershipVersion,
                 });
+                await control.DisposalEntered.Task.WaitAsync(Timeout, TestCancellation);
+                Assert.False(registrationReady.IsCompleted);
+                control.DisposalRelease.TrySetResult();
                 await activation.Deactivated.WaitAsync(Timeout, TestCancellation);
                 Assert.Equal(["register"], control.Events);
             }
 
             Assert.Equal(ActivationState.Destroyed, activation.State);
             Assert.Equal(1, control.ScopeDisposed);
+            await registrationReady.WaitAsync(Timeout, TestCancellation);
+            Assert.True(activation.WaitForRegistrationAsync(TestCancellation).IsCompletedSuccessfully);
         }
         finally
         {
+            control.DisposalRelease.TrySetResult();
+            control.ActivationRelease.TrySetResult();
             control.DirectoryResponse.TrySetResult(null);
             await activation.DisposeAsync();
         }
@@ -2443,7 +2515,7 @@ public class ActivationDataMigrationTestsRuntimeMetrics
         public async ValueTask DisposeInstance(IGrainContext context, object instance)
         {
             Interlocked.Increment(ref control.DisposeInvocations);
-            if (control.Mode.StartsWith("dispose-", StringComparison.Ordinal))
+            if (control.Mode.StartsWith("dispose-", StringComparison.Ordinal) || control.Mode == "directory-rehydrate-held-disposal")
             {
                 control.DisposalEntered.TrySetResult();
                 await control.DisposalRelease.Task;
@@ -2509,6 +2581,11 @@ public class ActivationDataMigrationTestsRuntimeMetrics
                 _ =>
                 {
                     control.Events.Enqueue("start");
+                    if (control.Mode == "directory-rehydrate-held-start")
+                    {
+                        control.ActivationEntered.TrySetResult();
+                        return control.ActivationRelease.Task;
+                    }
                     if (control.Mode == "directory-rehydrate-migrate-during-start")
                     {
                         var activation = (ActivationData)context;
@@ -2521,6 +2598,11 @@ public class ActivationDataMigrationTestsRuntimeMetrics
                 _ =>
                 {
                     control.Events.Enqueue("stop");
+                    if (control.Mode == "directory-rehydrate-hold-stopping")
+                    {
+                        control.ActivationEntered.TrySetResult();
+                        return control.ActivationRelease.Task;
+                    }
                     if (control.Mode == "directory-rehydrate-migrate-during-failed-stop")
                     {
                         var activation = (ActivationData)context;
@@ -2575,6 +2657,11 @@ public class ActivationDataMigrationTestsRuntimeMetrics
         public Task OnDeactivateAsync(DeactivationReason reason, CancellationToken token)
         {
             control.Events.Enqueue("deactivate");
+            if (control.Mode == "directory-rehydrate-hold-deactivation")
+            {
+                control.ActivationEntered.TrySetResult();
+                return control.ActivationRelease.Task;
+            }
             if (control.Mode == "directory-rehydrate-deactivate-error")
             {
                 throw control.Failure;
@@ -2593,6 +2680,11 @@ public class ActivationDataMigrationTestsRuntimeMetrics
         public void OnRehydrate(IRehydrationContext rehydrationContext)
         {
             control.Events.Enqueue("rehydrate");
+            if (control.Mode == "directory-rehydrate-hold-rehydration")
+            {
+                control.ActivationEntered.TrySetResult();
+                control.ActivationRelease.Task.GetAwaiter().GetResult();
+            }
             if (control.Mode == "directory-rehydrate-deactivate")
             {
                 context.Deactivate(new(DeactivationReasonCode.ApplicationRequested, "Deactivated while rehydrating."));
@@ -2602,6 +2694,11 @@ public class ActivationDataMigrationTestsRuntimeMetrics
         public void OnDehydrate(IDehydrationContext dehydrationContext)
         {
             control.Events.Enqueue("dehydrate");
+            if (control.Mode == "directory-rehydrate-hold-dehydration")
+            {
+                control.ActivationEntered.TrySetResult();
+                control.ActivationRelease.Task.GetAwaiter().GetResult();
+            }
             if (control.Mode == "directory-rehydrate-dehydrate-dispose")
             {
                 control.Disposal = ((ActivationData)context).DisposeAsync().AsTask();

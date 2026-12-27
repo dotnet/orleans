@@ -95,7 +95,7 @@ A deactivation reason distinguishes normal collection, application-requested dea
 
 ## Activation migration
 
-Migration moves an activation while preserving its grain identity. `ActivationMigrationManager` starts migration by creating a `MigrationContext`, asking registered migration participants to dehydrate state, and deactivating with the `Migrating` reason. The target creates the activation, registers it, rehydrates participants, runs activation, and waits until the activation reaches a stable state.
+Migration moves an activation while preserving its grain identity. `ActivationMigrationManager` starts migration by creating a `MigrationContext`, asking registered migration participants to dehydrate state, and deactivating with the `Migrating` reason. The target creates the activation and acknowledges migration once directory registration completes, or once an unsuccessful activation reaches terminal abandonment. Rehydration, lifecycle startup, and activation callbacks continue independently. Acknowledgement lets the source send later migration batches which those callbacks can depend on.
 
 The migration package also carries the requests which are queued for the source activation. The catalog delivers them through the activation's ordinary request admission, with per-request overload checks and FIFO queueing. A new activation receives them before directory registration and rehydration. An existing activation receives them before the catalog disposes the unused migration context. Requests already queued at the destination retain their place. Once the target accepts the migration, the source retargets their callers' pending calls to the target on a best-effort basis, so the calls survive the source silo's departure. The package serializes its request list using the same message framing as silo connections, preserving received requests' serialized bodies. The target decodes each body when it invokes the request and drops requests whose remaining lifetime has elapsed before admission. A source sends queued requests only to silos whose manifest lists version 1 or later of `IActivationMigrationManagerSystemTarget`. The source activation remains in the catalog until the migration completes, so requests which reach the source silo for the grain reach it. A caller which cancels its call before the call is retargeted signals the cancellation to the target as well, once the call is retargeted. When the migration fails or its outcome is unknown, the source rejects the requests which it carried, so their callers can retry them. It forwards the requests which arrived meanwhile.
 
@@ -123,12 +123,15 @@ sequenceDiagram
     Manager->>Target: AcceptMigratingGrains
     Target->>Target: Create and admit requests
     Target->>Directory: Replace the source's registration
-    Target->>Target: OnRehydrate(MigrationContext)
-    Target->>Target: OnActivateAsync
-    Target-->>Manager: Stable activation, requests accepted
+    Target-->>Manager: Registration complete, requests accepted
+    par Destination setup
+        Target->>Target: OnRehydrate(MigrationContext)
+        Target->>Target: OnActivateAsync
+    and Source handoff
     Manager->>Manager: Retarget callers' pending calls (best-effort)
     Manager->>Source: Migration complete
     Source->>Source: Leave the catalog and forward later requests
+    end
 ```
 
 Migration state is not the same as persisted grain state. <xref:Orleans.Runtime.IGrainMigrationParticipant> is intended for runtime or application components whose in-memory state must accompany a live move. Participants write versionable data to the migration context and must tolerate rehydration on another silo.
