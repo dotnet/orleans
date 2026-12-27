@@ -43,6 +43,15 @@ internal sealed partial class ActivationData :
 {
     internal const string GrainAddressMigrationContextKey = "sys.addr";
     private readonly Lock _lock = new();
+    private TaskCompletionSource? _registrationReady;
+    private static readonly TaskCompletionSource s_registrationCompleted = CreateCompletedRegistration();
+
+    private static TaskCompletionSource CreateCompletedRegistration()
+    {
+        var result = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        result.SetResult();
+        return result;
+    }
     private readonly GrainTypeSharedContext _shared;
     private readonly IServiceScope _serviceScope;
     private readonly WorkItemGroup _workItemGroup;
@@ -304,17 +313,16 @@ internal sealed partial class ActivationData :
     /// </summary>
     internal ValueTask WaitForRegistrationAsync(CancellationToken cancellationToken)
     {
-        lock (_lock)
+        // Rehydration invokes user code under _lock. Registration readiness must
+        // remain observable independently, including after registered teardown starts.
+        var completion = Volatile.Read(ref _registrationReady);
+        if (completion is null)
         {
-            if (IsRegistrationSettled(State))
-            {
-                return ValueTask.CompletedTask;
-            }
-
-            _extras ??= new();
-            var completion = _extras.RegistrationReady ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
-            return new ValueTask(completion.Task.WaitAsync(cancellationToken));
+            var candidate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            completion = Interlocked.CompareExchange(ref _registrationReady, candidate, null) ?? candidate;
         }
+
+        return new ValueTask(completion.Task.WaitAsync(cancellationToken));
     }
 
     public IWorkItemScheduler Scheduler => _workItemGroup;
@@ -589,18 +597,10 @@ internal sealed partial class ActivationData :
 
     private void CompleteRegistrationReadyLocked()
     {
-        var registrationReady = _extras?.RegistrationReady;
-        if (registrationReady is not null)
-        {
-            _extras!.RegistrationReady = null;
-            registrationReady.TrySetResult();
-        }
+        // Retain the completed sentinel for late waiters instead of deriving
+        // registration success from a state which may already be tearing down.
+        Interlocked.Exchange(ref _registrationReady, s_registrationCompleted)?.TrySetResult();
     }
-
-    // Failed or canceled registration uses the same terminal boundary as activation
-    // readiness. Successful registration precedes rehydration and user code.
-    private static bool IsRegistrationSettled(ActivationState state) =>
-        state is >= ActivationState.Rehydrating and <= ActivationState.Active or ActivationState.Destroyed;
 
     /// <summary>
     /// Gets whether an activation in <paramref name="state"/> has either completed setup or finished tearing down and left the catalog.
@@ -3930,8 +3930,6 @@ internal sealed partial class ActivationData :
         public TaskCompletionSource<bool>? DeactivationTask { get => GetDeactivationInfoOrDefault()?.DeactivationTask; set => EnsureDeactivationInfo().DeactivationTask = value; }
 
         public TaskCompletionSource? ActivationReady { get => GetValueOrDefault<TaskCompletionSource>(nameof(ActivationReady)); set => SetOrRemoveValue(nameof(ActivationReady), value); }
-
-        public TaskCompletionSource? RegistrationReady { get => GetValueOrDefault<TaskCompletionSource>(nameof(RegistrationReady)); set => SetOrRemoveValue(nameof(RegistrationReady), value); }
 
         /// <summary>
         /// A <see cref="TaskCompletionSource"/> created on contention when another caller awaits an in-flight <see cref="DisposeResourcesAsync"/>.
