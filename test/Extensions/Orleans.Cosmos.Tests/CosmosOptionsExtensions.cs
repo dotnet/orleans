@@ -51,6 +51,18 @@ public static class CosmosOptionsExtensions
         options.IsResourceCreationEnabled = true;
     }
 
+    public static CosmosClient CreateTestCosmosClient()
+    {
+        if (TestDefaultConfiguration.UseAadAuthentication)
+        {
+            return new CosmosClient(
+                TestDefaultConfiguration.CosmosDBAccountEndpoint!,
+                TestDefaultConfiguration.TokenCredential);
+        }
+
+        return GetCosmosClientUsingAccountKey()(null!).AsTask().GetAwaiter().GetResult();
+    }
+
     private static Func<IServiceProvider, ValueTask<CosmosClient>> GetCosmosClientUsingAccountKey()
     {
         return _ =>

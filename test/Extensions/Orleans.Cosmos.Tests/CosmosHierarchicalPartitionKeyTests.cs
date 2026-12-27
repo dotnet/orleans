@@ -475,6 +475,77 @@ public sealed class CosmosHierarchicalPartitionKeyTests
         }
     }
 
+    [Theory]
+    [InlineData("/PartitionKey")]
+    [InlineData("/id")]
+    [InlineData("/TenantId")]
+    public async Task LegacySingleLevelContainerPathIsAdoptedWhenPathsAreUnset(string containerPath)
+    {
+        var container = Substitute.For<Container>();
+        var containerResponse = Substitute.For<ContainerResponse>();
+        containerResponse.Resource.Returns(new ContainerProperties("OrleansStorage", containerPath));
+        container.ReadContainerAsync(Arg.Any<ContainerRequestOptions>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(containerResponse));
+        var client = Substitute.For<CosmosClient>();
+        client.GetContainer(Arg.Any<string>(), Arg.Any<string>()).Returns(container);
+        var options = new CosmosGrainStorageOptions
+        {
+            IsResourceCreationEnabled = false,
+            PartitionKeyPath = "/GrainType",
+        };
+        options.ConfigureCosmosClient(_ => new ValueTask<CosmosClient>(client));
+        using var services = new ServiceCollection().BuildServiceProvider();
+        var storage = new CosmosGrainStorage(
+            "storage",
+            options,
+            NullLoggerFactory.Instance,
+            services,
+            Options.Create(new ClusterOptions { ServiceId = "service" }),
+            new LegacyDocumentIdProvider(),
+            new ActivatorProvider());
+        var init = typeof(CosmosGrainStorage).GetMethod("Init", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var task = Assert.IsAssignableFrom<Task>(init.Invoke(storage, new object[] { CancellationToken.None }));
+
+        await task;
+
+        var partitionKeyPath = typeof(CosmosGrainStorage)
+            .GetField("_partitionKeyPath", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(storage);
+        Assert.Equal(containerPath, partitionKeyPath);
+    }
+
+    [Fact]
+    public async Task ExplicitSingleLevelPathMismatchIsRejectedOnInit()
+    {
+        var container = Substitute.For<Container>();
+        var containerResponse = Substitute.For<ContainerResponse>();
+        containerResponse.Resource.Returns(new ContainerProperties("OrleansStorage", "/TenantId"));
+        container.ReadContainerAsync(Arg.Any<ContainerRequestOptions>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult(containerResponse));
+        var client = Substitute.For<CosmosClient>();
+        client.GetContainer(Arg.Any<string>(), Arg.Any<string>()).Returns(container);
+        var options = new CosmosGrainStorageOptions
+        {
+            IsResourceCreationEnabled = false,
+            PartitionKeyPaths = new List<string> { "/PartitionKey" },
+        };
+        options.ConfigureCosmosClient(_ => new ValueTask<CosmosClient>(client));
+        using var services = new ServiceCollection().BuildServiceProvider();
+        var storage = new CosmosGrainStorage(
+            "storage",
+            options,
+            NullLoggerFactory.Instance,
+            services,
+            Options.Create(new ClusterOptions { ServiceId = "service" }),
+            new LegacyDocumentIdProvider(),
+            new ActivatorProvider());
+        var init = typeof(CosmosGrainStorage).GetMethod("Init", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var task = Assert.IsAssignableFrom<Task>(init.Invoke(storage, new object[] { CancellationToken.None }));
+
+        var exception = await Assert.ThrowsAsync<WrappedException>(() => task);
+        Assert.Contains("do not match the configured paths", exception.Message);
+    }
+
     private static Task Invoke(CosmosGrainStorage storage, string operation, GrainState<TestState> state)
     {
         Orleans.Storage.IGrainStorage provider = storage;
