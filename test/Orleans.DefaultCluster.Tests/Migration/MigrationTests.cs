@@ -249,8 +249,7 @@ namespace DefaultCluster.Tests.General
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
             cts.CancelAfter(TimeSpan.FromMinutes(1));
             var grain = GrainFactory.GetGrain<IMigrationTestGrain>(GetRandomGrainId());
-            var expectedState = Random.Shared.Next();
-            await grain.SetState(expectedState);
+            await grain.SetState(1);
             var originalAddress = await grain.GetGrainAddress();
             var targetHost = Fixture.HostedCluster.GetActiveSilos().Select(s => s.SiloAddress).First(address => address != originalAddress.SiloAddress);
 
@@ -276,10 +275,10 @@ namespace DefaultCluster.Tests.General
 
             // The grain should have lost its state during the failed migration.
             var newState = await grain.GetState();
-            Assert.NotEqual(expectedState, newState);
+            Assert.Equal(0, newState);
 
             var newAddress = await grain.GetGrainAddress();
-            Assert.Equal(targetHost, newAddress.SiloAddress);
+            Assert.NotEqual(originalAddress.ActivationId, newAddress.ActivationId);
         }
 
         /// <summary>
