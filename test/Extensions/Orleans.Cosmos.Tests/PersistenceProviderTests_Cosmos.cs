@@ -48,15 +48,25 @@ public class PersistenceProviderTests_Cosmos
         _serviceId = Guid.NewGuid().ToString("N");
     }
 
-    private async Task<CosmosGrainStorage> InitializeStorage(bool deleteStateOnClear = false)
+    private async Task<CosmosGrainStorage> InitializeStorage(
+        bool deleteStateOnClear = false,
+        string? containerName = null,
+        List<string>? partitionKeyPaths = null,
+        IDocumentIdProvider? documentIdProvider = null)
     {
         var options = new CosmosGrainStorageOptions();
 
         options.ConfigureTestDefaults();
         options.DeleteStateOnClear = deleteStateOnClear;
+        if (containerName is not null)
+        {
+            options.ContainerName = containerName;
+        }
+
+        options.PartitionKeyPaths = partitionKeyPaths;
 
         var clusterOptions = Options.Create(new ClusterOptions { ClusterId = _clusterId, ServiceId = _serviceId });
-        var idProvider = new DefaultDocumentIdProvider(clusterOptions);
+        var idProvider = documentIdProvider ?? new DefaultDocumentIdProvider(clusterOptions);
 
         var store = ActivatorUtilities.CreateInstance<CosmosGrainStorage>(providerRuntime.ServiceProvider, options, clusterOptions, "TestStorage", idProvider);
         var lifecycle = ActivatorUtilities.CreateInstance<SiloLifecycleSubject>(providerRuntime.ServiceProvider);
@@ -124,6 +134,89 @@ public class PersistenceProviderTests_Cosmos
         var store = await InitializeStorage();
 
         await Test_PersistenceProvider_WriteClearRead(testName, store, grainState);
+    }
+
+    [Theory, TestCategory("Functional")]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task PersistenceProvider_Azure_HierarchicalPartitionKey_WriteReadClear(int levels)
+    {
+        var containerName = $"OrleansStorageHierarchical{levels}-{Guid.NewGuid():N}";
+        var partitionKeyPaths = new[] { "/PartitionKey", "/PartitionKey2", "/PartitionKey3" }
+            .Take(levels)
+            .ToList();
+        var components = new[] { $"tenant-{Guid.NewGuid():N}", nameof(PersistenceProvider_Azure_HierarchicalPartitionKey_WriteReadClear), "westus" }
+            .Take(levels)
+            .ToArray();
+        using var client = CosmosOptionsExtensions.CreateTestCosmosClient();
+        try
+        {
+            var store = await InitializeStorage(
+                deleteStateOnClear: true,
+                containerName: containerName,
+                partitionKeyPaths: partitionKeyPaths,
+                documentIdProvider: new HierarchicalDocumentIdProvider(components));
+            var grainId = GrainId.Create("testgrain", Guid.NewGuid().ToString());
+            var grainState = TestStoreGrainState.NewRandomState();
+
+            var storedState = await Test_PersistenceProvider_WriteRead(
+                nameof(PersistenceProvider_Azure_HierarchicalPartitionKey_WriteReadClear),
+                store,
+                grainState,
+                grainId);
+
+            var container = client.GetContainer(new CosmosGrainStorageOptions().DatabaseName, containerName);
+            var containerProperties = (await container.ReadContainerAsync(cancellationToken: TestContext.Current.CancellationToken)).Resource;
+            Assert.Equal(partitionKeyPaths, containerProperties.PartitionKeyPaths);
+
+            var partitionKeyBuilder = new Microsoft.Azure.Cosmos.PartitionKeyBuilder();
+            foreach (var component in components)
+            {
+                partitionKeyBuilder.Add(component);
+            }
+
+            var document = await container.ReadItemAsync<GrainStateEntity<TestStoreGrainState>>(
+                HierarchicalDocumentIdProvider.DocumentId,
+                partitionKeyBuilder.Build(), cancellationToken: TestContext.Current.CancellationToken);
+            Assert.Equal(components[0], document.Resource.PartitionKey);
+            Assert.Equal(components[1], document.Resource.PartitionKey2);
+            Assert.Equal(levels == 3 ? components[2] : null, document.Resource.PartitionKey3);
+
+            await store.ClearStateAsync(
+                nameof(PersistenceProvider_Azure_HierarchicalPartitionKey_WriteReadClear),
+                grainId,
+                storedState, TestContext.Current.CancellationToken);
+            var clearedState = new GrainState<TestStoreGrainState> { State = new TestStoreGrainState() };
+            await store.ReadStateAsync(
+                nameof(PersistenceProvider_Azure_HierarchicalPartitionKey_WriteReadClear),
+                grainId,
+                clearedState, TestContext.Current.CancellationToken);
+            Assert.Equal(default, clearedState.State.A);
+            Assert.Equal(default, clearedState.State.B);
+            Assert.Equal(default, clearedState.State.C);
+        }
+        finally
+        {
+            try
+            {
+                await client.GetContainer(new CosmosGrainStorageOptions().DatabaseName, containerName).DeleteContainerAsync(cancellationToken: CancellationToken.None);
+            }
+            catch (Microsoft.Azure.Cosmos.CosmosException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+            {
+            }
+        }
+    }
+
+    private sealed class HierarchicalDocumentIdProvider(string[] components) : IDocumentIdProvider
+    {
+        public const string DocumentId = "hierarchical-test-document";
+
+        public ValueTask<(string DocumentId, string PartitionKey)> GetDocumentIdentifiers(string grainType, GrainId grainId)
+            => new((DocumentId, components[0]));
+
+        public ValueTask<(string DocumentId, IReadOnlyList<string> PartitionKeyComponents)> GetHierarchicalDocumentIdentifiers(
+            string grainType, GrainId grainId)
+            => new((DocumentId, components));
     }
 
     [Theory, TestCategory("Functional")]

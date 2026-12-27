@@ -71,6 +71,21 @@ public class MyGrain : Grain, IMyGrain, IGrainWithStringKey
 }
 ```
 
+## Hierarchical partition keys
+
+By default, grain state uses a single-level partition key and existing configurations are unchanged.
+To use Cosmos DB hierarchical partition keys, configure two or three ordered paths and return the same
+number of components from a custom `IDocumentIdProvider`:
+
+```csharp
+options.PartitionKeyPaths = new List<string> { "/PartitionKey", "/PartitionKey2" };
+```
+
+Override `GetHierarchicalDocumentIdentifiers` to return the components in level order, for example
+tenant id first and grain type second. The components are stored in the `PartitionKey`, `PartitionKey2`
+and `PartitionKey3` document fields, so the configured paths must use those field names in order.
+Existing providers which only implement `GetDocumentIdentifiers` continue to work unchanged.
+
 ## Documentation
 For more comprehensive documentation, please refer to:
 - [Microsoft Orleans Documentation](https://dotnet.github.io/orleans/docs/)

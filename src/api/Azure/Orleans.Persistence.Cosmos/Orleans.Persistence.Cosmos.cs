@@ -107,6 +107,8 @@ namespace Orleans.Persistence.Cosmos
 
         public string PartitionKeyPath { get { throw null; } set { } }
 
+        public System.Collections.Generic.List<string>? PartitionKeyPaths { get { throw null; } set { } }
+
         public System.Collections.Generic.List<string> StateFieldsToIndex { get { throw null; } set { } }
     }
 
@@ -171,6 +173,7 @@ namespace Orleans.Persistence.Cosmos
     public partial interface IDocumentIdProvider
     {
         System.Threading.Tasks.ValueTask<(string DocumentId, string PartitionKey)> GetDocumentIdentifiers(string grainType, Runtime.GrainId grainId);
+        System.Threading.Tasks.ValueTask<(string DocumentId, System.Collections.Generic.IReadOnlyList<string> PartitionKeyComponents)> GetHierarchicalDocumentIdentifiers(string grainType, Runtime.GrainId grainId);
     }
 
     [System.Obsolete("Use IDocumentIdProvider instead.")]
