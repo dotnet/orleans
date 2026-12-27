@@ -52,7 +52,7 @@ public class CosmosGrainStorageOptions : CosmosOptions
     /// Gets the effective ordered partition key paths for the container.
     /// </summary>
     internal IReadOnlyList<string> EffectivePartitionKeyPaths =>
-        PartitionKeyPaths is { Count: > 0 } ? PartitionKeyPaths : new[] { PartitionKeyPath };
+        (IReadOnlyList<string>?)PartitionKeyPaths ?? new[] { PartitionKeyPath };
 
     /// <summary>
     /// Initializes a new <see cref="CosmosGrainStorageOptions"/> instance.

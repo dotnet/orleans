@@ -436,8 +436,15 @@ public sealed partial class CosmosGrainStorage : IGrainStorage, ILifecyclePartic
                 : Array.Empty<string>();
         }
 
-        _partitionKeyPath = CosmosPartitionKey.ValidateContainerPaths(
-            _options.ContainerName, containerPaths, _options.EffectivePartitionKeyPaths);
+        // Containers created by older versions may use /GrainType even though the current
+        // default is /PartitionKey. Preserve that adoption only when hierarchical paths
+        // were not configured; explicit configurations remain strictly validated.
+        _partitionKeyPath = _options.PartitionKeyPaths is null &&
+            containerPaths.Count == 1 &&
+            containerPaths[0] == GRAINTYPE_PARTITION_KEY_PATH
+                ? GRAINTYPE_PARTITION_KEY_PATH
+                : CosmosPartitionKey.ValidateContainerPaths(
+                    _options.ContainerName, containerPaths, _options.EffectivePartitionKeyPaths);
         if (_partitionKeyPath == GRAINTYPE_PARTITION_KEY_PATH &&
             (_documentIdProvider is not DefaultDocumentIdProvider defaultProvider || defaultProvider.HasCustomPartitionKeyProvider))
             throw new OrleansConfigurationException("Custom document id or partition key providers are not compatible with partition key path set to /GrainType");
