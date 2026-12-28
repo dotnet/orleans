@@ -12,7 +12,8 @@ internal partial class ActivationDataActivatorProvider(
     GrainTypeSharedContextResolver sharedComponentsResolver,
     IOptions<SchedulingOptions> schedulingOptions,
     SchedulerInstruments schedulerInstruments,
-    IOptions<StatelessWorkerOptions> statelessWorkerOptions) : IGrainContextActivatorProvider
+    IOptions<StatelessWorkerOptions> statelessWorkerOptions,
+    GrainInterfaceTypeResolver interfaceTypeResolver) : IGrainContextActivatorProvider
 {
     public bool TryGet(GrainType grainType, [NotNullWhen(true)] out IGrainContextActivator? activator)
     {
@@ -38,7 +39,7 @@ internal partial class ActivationDataActivatorProvider(
 
         if (sharedContext.PlacementStrategy is StatelessWorkerPlacement)
         {
-            var statelessWorkerSharedContext = new StatelessWorkerGrainTypeSharedContext(sharedContext, statelessWorkerOptions);
+            var statelessWorkerSharedContext = new StatelessWorkerGrainTypeSharedContext(sharedContext, statelessWorkerOptions, interfaceTypeResolver);
             activator = new StatelessWorkerActivator(statelessWorkerSharedContext, innerActivator);
         }
         else

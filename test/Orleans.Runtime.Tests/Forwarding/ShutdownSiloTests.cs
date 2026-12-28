@@ -1,5 +1,3 @@
-using Azure.Data.Tables;
-using Azure.Identity;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Orleans.Configuration;
@@ -46,7 +44,6 @@ namespace Tester.Forwarding
                     {
                         options.ShutdownTimeout = ShutdownTimeout;
                     })
-                    .UseAzureStorageClustering(options => options.TableServiceClient = GetTableServiceClient())
                     .ConfigureServices(services => services.AddSingleton<PlacementStrategy, ActivationCountBasedPlacement>())
                     .Configure<ClusterMembershipOptions>(options =>
                     {
@@ -54,30 +51,12 @@ namespace Tester.Forwarding
                         options.NumVotesForDeathDeclaration = 1;
                     });
             }
-
-            private static TableServiceClient GetTableServiceClient()
-            {
-                return TestDefaultConfiguration.UseAadAuthentication
-                    ? new(TestDefaultConfiguration.TableEndpoint, TestDefaultConfiguration.TokenCredential)
-                    : new(TestDefaultConfiguration.DataConnectionString);
-            }
-        }
-
-        protected override void CheckPreconditionsOrThrow()
-        {
-            base.CheckPreconditionsOrThrow();
-            TestUtils.CheckForAzureStorage();
         }
 
         protected override void ConfigureTestCluster(TestClusterBuilder builder)
         {
             builder.Options.InitialSilosCount = NumberOfSilos;
             builder.AddSiloBuilderConfigurator<SiloBuilderConfigurator>();
-        }
-
-        public ShutdownSiloTests()
-        {
-            this.EnsurePreconditionsMet();
         }
 
         [Fact(Skip = "https://github.com/dotnet/orleans/issues/6423"), TestCategory("Forward"), TestCategory("Functional")]

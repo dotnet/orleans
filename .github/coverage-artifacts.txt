@@ -10,6 +10,7 @@ test_output_test-dynamodb_net11.0
 test_output_test-google_net11.0
 test_output_test-kinesis_net11.0
 test_output_test-mariadb_net11.0
+test_output_test-mysql_net11.0
 test_output_test-nats_net11.0
 test_output_test-postgres_net11.0
 test_output_test-redis_net11.0

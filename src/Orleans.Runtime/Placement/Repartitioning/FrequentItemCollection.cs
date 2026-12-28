@@ -148,11 +148,17 @@ internal abstract class FrequentItemCollection<TKey, TElement>(int capacity) whe
         var newSize = --_heapSize;
         if (index < newSize)
         {
-            // We're removing an element from the middle of the heap.
-            // Pop the last element in the collection and sift downward from the removed index.
+            // The last node can come from a different branch and be smaller than its new parent.
             var lastNode = nodes[newSize];
-
-            MoveDownHeap(lastNode, index, GetKey(lastNode.Element));
+            var lastKey = GetKey(lastNode.Element);
+            if (index > 0 && lastNode.CompareTo(nodes[GetParentIndex(index)]) < 0)
+            {
+                MoveUpHeap(lastNode, index, lastKey);
+            }
+            else
+            {
+                MoveDownHeap(lastNode, index, lastKey);
+            }
         }
 
         nodes[newSize] = default;

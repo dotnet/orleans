@@ -23,9 +23,9 @@ a `TableServiceClient` and `TableName`; Blob configuration accepts a
 service, including a separate standard account when journal storage uses a
 premium BlockBlobStorage account.
 
-The [Durable Jobs journaling playground](../../../playground/DurableJobsJournaling/README.md)
+The [Durable Jobs journaling playground](../../../../playground/DurableJobsJournaling/README.md)
 provides runnable Blob/Table backend selection. The
-[Azure provider benchmarks](../../../test/Benchmarks/Journaling/Azure/README.md)
+[Azure provider benchmarks](../../../../test/Benchmarks/Journaling/Azure/README.md)
 measure append, checkpoint, recovery, and catalog workloads with bounded work
 and explicit resource ownership.
 
@@ -93,10 +93,10 @@ including unrecognized entries, before removing A. Retirement combines these
 live observations with independent evidence of completed cluster-wide writer
 cutover.
 
-The [migration sample](../../../samples/DurableJobsMigration/README.md)
+The [migration sample](../../../../samples/DurableJobsMigration/README.md)
 uses disk-backed Azurite, two Blob namespaces, separate prepare/drain processes,
 and local inventory reporting. See the
-[core migration guidance](../../Orleans.DurableJobs/README.md#cut-over-and-retire-a-provider)
+[core migration guidance](../../../Orleans.Durable/DurableJobs/README.md#cut-over-and-retire-a-provider)
 for rollback and retirement criteria.
 
 #### Using Connection String
@@ -589,7 +589,7 @@ var blobServiceClient = new BlobServiceClient(storageAccountUri, credential);
 For more comprehensive documentation, please refer to:
 - [Microsoft Orleans Documentation](https://dotnet.github.io/orleans/docs/)
 - [Azure Blob Storage Documentation](https://learn.microsoft.com/azure/storage/blobs/)
-- [Orleans Durable Jobs Core Package](../../Orleans.DurableJobs/README.md)
+- [Orleans Durable Jobs Core Package](../../../Orleans.Durable/DurableJobs/README.md)
 
 ## Feedback & Contributing
 - If you have any issues or would like to provide feedback, please [open an issue on GitHub](https://github.com/dotnet/orleans/issues)

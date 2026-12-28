@@ -1,5 +1,11 @@
+-- Creates or upgrades MySQL/MariaDB clustering tables, procedures, and queries. Run MySQL-Main.sql first.
+-- Stop all silos using this membership database and save procedure-specific grants before running the script.
+-- Procedure replacement commits through separate DDL statements. If interrupted, rerun the complete script.
+-- After all required scripts succeed, restore and verify the saved grants before restarting silos.
+-- Existing membership rows and versions are preserved.
+
 -- For each deployment, there will be only one (active) membership version table version column which will be updated periodically.
-CREATE TABLE OrleansMembershipVersionTable
+CREATE TABLE IF NOT EXISTS OrleansMembershipVersionTable
 (
     DeploymentId NVARCHAR(150) NOT NULL,
     Timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -9,7 +15,7 @@ CREATE TABLE OrleansMembershipVersionTable
 );
 
 -- Every silo instance has a row in the membership table.
-CREATE TABLE OrleansMembershipTable
+CREATE TABLE IF NOT EXISTS OrleansMembershipTable
 (
     DeploymentId NVARCHAR(150) NOT NULL,
     Address VARCHAR(45) NOT NULL,
@@ -41,7 +47,8 @@ VALUES
         AND Address = @Address
         AND Port = @Port
         AND Generation = @Generation;
-');
+')
+ON DUPLICATE KEY UPDATE QueryText = VALUES(QueryText);
 
 INSERT INTO OrleansQuery(QueryKey, QueryText)
 VALUES
@@ -62,7 +69,8 @@ VALUES
     );
 
     SELECT ROW_COUNT();
-');
+')
+ON DUPLICATE KEY UPDATE QueryText = VALUES(QueryText);
 
 INSERT INTO OrleansQuery(QueryKey, QueryText)
 VALUES
@@ -70,7 +78,10 @@ VALUES
     'InsertMembershipKey','
     call InsertMembershipKey(@DeploymentId, @Address, @Port, @Generation,
     @Version, @SiloName, @HostName, @Status, @ProxyPort, @StartTime, @IAmAliveTime);'
-);
+)
+ON DUPLICATE KEY UPDATE QueryText = VALUES(QueryText);
+
+DROP PROCEDURE IF EXISTS InsertMembershipKey;
 
 DELIMITER $$
 
@@ -89,6 +100,7 @@ CREATE PROCEDURE InsertMembershipKey(
 )
 BEGIN
     DECLARE _ROWCOUNT INT;
+    DECLARE _INSERTED INT;
     DECLARE EXIT HANDLER FOR SQLEXCEPTION
     BEGIN
         ROLLBACK;
@@ -133,11 +145,14 @@ BEGIN
         AND Generation = _Generation AND _Generation IS NOT NULL
     );
 
+    -- MySQL 8.4 does not evaluate ROW_COUNT() in a WHERE clause as the count of the preceding statement.
+    SET _INSERTED = ROW_COUNT();
+
     UPDATE OrleansMembershipVersionTable
     SET Version = Version + 1
     WHERE DeploymentId = _DeploymentId AND _DeploymentId IS NOT NULL
         AND Version = _Version AND _Version IS NOT NULL
-        AND ROW_COUNT() > 0;
+        AND _INSERTED > 0;
 
     SET _ROWCOUNT = ROW_COUNT();
 
@@ -169,7 +184,8 @@ VALUES
         AND m.Generation = @Generation AND @Generation IS NOT NULL;
 
     SELECT ROW_COUNT() > 0;
-');
+')
+ON DUPLICATE KEY UPDATE QueryText = VALUES(QueryText);
 
 INSERT INTO OrleansQuery(QueryKey, QueryText)
 VALUES
@@ -185,7 +201,8 @@ VALUES
         DeploymentId = @DeploymentId AND @DeploymentId IS NOT NULL
         AND Status = @Status AND @Status IS NOT NULL
         AND ProxyPort > 0;
-');
+')
+ON DUPLICATE KEY UPDATE QueryText = VALUES(QueryText);
 
 INSERT INTO OrleansQuery(QueryKey, QueryText)
 VALUES
@@ -213,7 +230,8 @@ VALUES
         AND Generation = @Generation AND @Generation IS NOT NULL
     WHERE
         v.DeploymentId = @DeploymentId AND @DeploymentId IS NOT NULL;
-');
+')
+ON DUPLICATE KEY UPDATE QueryText = VALUES(QueryText);
 
 INSERT INTO OrleansQuery(QueryKey, QueryText)
 VALUES
@@ -237,7 +255,8 @@ VALUES
         ON v.DeploymentId = m.DeploymentId
     WHERE
         v.DeploymentId = @DeploymentId AND @DeploymentId IS NOT NULL;
-');
+')
+ON DUPLICATE KEY UPDATE QueryText = VALUES(QueryText);
 
 INSERT INTO OrleansQuery(QueryKey, QueryText)
 VALUES
@@ -247,7 +266,8 @@ VALUES
     WHERE DeploymentId = @DeploymentId AND @DeploymentId IS NOT NULL;
     DELETE FROM OrleansMembershipVersionTable
     WHERE DeploymentId = @DeploymentId AND @DeploymentId IS NOT NULL;
-');
+')
+ON DUPLICATE KEY UPDATE QueryText = VALUES(QueryText);
 
 INSERT INTO OrleansQuery(QueryKey, QueryText)
 VALUES
@@ -260,7 +280,8 @@ VALUES
         AND StartTime < @IAmAliveTime
         AND COALESCE(SuspectTimes, '''') = ''''
         AND Status = 6;
-');
+')
+ON DUPLICATE KEY UPDATE QueryText = VALUES(QueryText);
 
 INSERT INTO OrleansQuery(QueryKey, QueryText)
 VALUES
@@ -271,4 +292,5 @@ VALUES
         AND Address = @Address AND Port = @Port AND Generation = @Generation
         AND IAmAliveTime = @IAmAliveTime AND StartTime = @StartTime
         AND CAST(COALESCE(SuspectTimes, '''') AS BINARY) = CAST(COALESCE(@SuspectTimes, '''') AS BINARY);
-');
+')
+ON DUPLICATE KEY UPDATE QueryText = VALUES(QueryText);

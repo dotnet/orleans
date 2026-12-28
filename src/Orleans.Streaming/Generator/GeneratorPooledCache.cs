@@ -12,7 +12,7 @@ namespace Orleans.Providers.Streams.Generator
     /// <summary>
     /// Pooled cache for generator stream provider.
     /// </summary>
-    public class GeneratorPooledCache : IQueueCache, ICacheDataAdapter
+    public class GeneratorPooledCache : IQueueCache, ICacheDataAdapter, IQueueCacheRegistrationPinning
     {
         private readonly IObjectPool<FixedSizeBuffer> bufferPool;
         private readonly Serialization.Serializer serializer;
@@ -260,10 +260,17 @@ namespace Orleans.Providers.Streams.Generator
                 _ => throw new InvalidOperationException("The cursor result is not initialized."),
             };
 
+        QueueCacheCursorResult<IDisposable> IQueueCacheRegistrationPinning.TryAcquireRegistrationPin(
+            StreamId streamId,
+            StreamSequenceToken token)
+        {
+            return cache.TryAcquireRegistrationPin(streamId, token);
+        }
+
         /// <inheritdoc />
         public bool IsUnderPressure()
         {
-            return false;
+            return cache.IsEvictionBlockedByPin;
         }
     }
 }

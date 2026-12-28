@@ -13,6 +13,8 @@ Orleans 7 and later use a version-tolerant serializer, and Orleans grain version
 
 For a major-version upgrade, use a parallel or blue-green cluster by default. Treat a mixed-major rolling upgrade as unsupported until the exact runtime versions, providers, application contracts, and traffic patterns have passed your own qualification suite.
 
+For release-specific prerequisites, see [Upgrade Orleans 10.x to 11](10-to-11.md) or [Upgrade Orleans 9.x to 10.x](9-to-10.md). Orleans 11 includes a default grain-directory transition and transport API changes; qualify those alongside provider data and application contracts.
+
 ## Rolling-upgrade prerequisites
 
 Before any rolling deployment, including an internally qualified cross-major deployment:
@@ -39,6 +41,19 @@ Use the compatibility and selector strategies described in [Deploy new versions 
 1. Keep the old deployment and recovery point until the rollback window expires.
 
 Don't run two independent clusters against the same grain storage or reminder tables unless the provider and application have been designed for that topology.
+
+## Upgrade MySQL and MariaDB clustering and streaming
+
+The Orleans 11 ADO.NET scripts support MySQL 8.4 and MariaDB. Membership insertion advances the version only when a new silo row is inserted. Streaming procedures lock message batches and apply the configured retry limit, eviction batch size, and dead-letter retention.
+
+Use the same scripts for new and existing databases. The scripts create missing tables and refresh procedures and query catalog entries while preserving membership rows and versions, queued messages, sequence numbers, eviction schedules, and dead letters.
+
+1. Schedule a maintenance window and back up the affected databases. Pause client-side stream publishers and let in-flight publishes finish, then stop all silos using those databases. Clients can call `QueueStreamMessage` directly while silos are stopped.
+1. Before running the scripts, save the procedure-specific grants for each affected account and role, including `EXECUTE` grants for silos and publishers. Use `SHOW GRANTS` for each grantee. Dropping a procedure can remove its grants, so keep this record through any retries.
+1. Use a MySQL-compatible client that supports `DELIMITER`. Run `src/AdoNet/Shared/MySQL-Main.sql` first, then `src/AdoNet/Orleans.Clustering.AdoNet/MySQL-Clustering.sql` for clustering and `src/AdoNet/Orleans.Streaming.AdoNet/MySQL-Streaming.sql` for streaming, as applicable. Use scripts from the same release.
+1. If a script fails or is interrupted, correct the problem and rerun the complete script while traffic remains paused. The database commits `DROP PROCEDURE` and `CREATE PROCEDURE` separately.
+1. After every required script succeeds, restore the recorded grants on the recreated procedures. Verify that the silo and publisher identities have `EXECUTE` access to the procedures they use.
+1. Restart the silos, verify cluster membership and stream delivery, then resume client publishers.
 
 ## Rollback prerequisites
 

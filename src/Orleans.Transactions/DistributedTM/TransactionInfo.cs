@@ -195,9 +195,19 @@ namespace Orleans.Transactions
                 }
                 catch (Exception)
                 {
-                    // The transaction must still abort when its cause cannot be serialized.
+                    // A custom Message getter can also throw while recording the abort.
+                    string message;
+                    try
+                    {
+                        message = e.Message;
+                    }
+                    catch (Exception)
+                    {
+                        message = "<message unavailable>";
+                    }
+
                     OriginalException = sm.SerializeToArray(
-                        new OrleansTransactionAbortedException(TransactionId.ToString(), $"{e.GetType()}: {e.Message}"));
+                        new OrleansTransactionAbortedException(TransactionId.ToString(), $"{e.GetType()}: {message}"));
                 }
             }
         }

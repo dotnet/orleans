@@ -91,12 +91,17 @@ namespace Orleans.Providers.Streams.Common
 
         private void PerformPurgeInternal(DateTime nowUtc)
         {
+            var pooledCache = this.PurgeObservable as PooledQueueCache;
             //if the cache is empty, then nothing to purge, return
             if (this.PurgeObservable.IsEmpty)
+            {
+                pooledCache?.SetEvictionBlockedByPin(false);
                 return;
+            }
             int itemsPurged = 0;
             CachedMessage neweswtMessageInCache = this.PurgeObservable.Newest!.Value; // Not empty (checked above), so Newest is non-null.
             CachedMessage? lastMessagePurged = null;
+            var evictionBlockedByPin = false;
             while (!this.PurgeObservable.IsEmpty)
             {
                 var oldestMessageInCache = this.PurgeObservable.Oldest!.Value; // Not empty (checked in the while condition), so Oldest is non-null.
@@ -104,10 +109,16 @@ namespace Orleans.Providers.Streams.Common
                 {
                     break;
                 }
+                if (pooledCache?.IsOldestMessagePinned is true)
+                {
+                    evictionBlockedByPin = true;
+                    break;
+                }
                 lastMessagePurged = oldestMessageInCache;
                 itemsPurged++;
                 this.PurgeObservable.RemoveOldestMessage();
             }
+            pooledCache?.SetEvictionBlockedByPin(evictionBlockedByPin);
             //if nothing got purged, return
             if (itemsPurged == 0)
                 return;

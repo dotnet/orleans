@@ -10,11 +10,13 @@ ms.topic: how-to
 <a id="local-to-distributed-directory-upgrade"></a>
 <a id="legacy-to-distributed-directory-upgrade"></a>
 
-Orleans 11.0.0-preview.1 uses the distributed grain directory by default. For an Orleans 10 cluster using `LegacyGrainDirectory`, separate the runtime upgrade from the directory migration: first upgrade every runtime while retaining the legacy directory, then migrate the directory in a second rollout.
+Orleans 11 uses the distributed grain directory by default. For an Orleans 10 cluster using `LegacyGrainDirectory`, separate the runtime upgrade from the directory migration: first upgrade every runtime while retaining the legacy directory, then migrate the directory in a second rollout.
 
 For clusters already using the distributed directory, follow [Upgrade existing distributed-directory clusters](#upgrade-existing-distributed-directory-clusters) to retain their partition configuration.
 
 Qualify the exact runtime and application versions using the [deployment compatibility guidance](deployment-and-rollback.md#compatibility-boundary) before choosing a rolling runtime upgrade.
+
+For the complete set of application and provider upgrade requirements, see [Upgrade Orleans 10.x to 11](10-to-11.md).
 
 ## Prepare and defer migration
 

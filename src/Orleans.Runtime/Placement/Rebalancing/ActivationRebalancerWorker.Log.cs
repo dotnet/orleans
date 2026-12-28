@@ -36,7 +36,7 @@ internal partial class ActivationRebalancerWorker
     private partial void LogMaxStagnantCyclesReached(int stagnantCycles);
 
     [LoggerMessage(Level = LogLevel.Trace, Message =
-        "The current rebalancing session has stopped due to a {EntropyDeviation} " +
+        "A compatible silo group has reached a {EntropyDeviation} " +
         "entropy deviation between the current {CurrentEntropy} and maximum possible {MaximumEntropy}. " +
         "The difference is less than the required {AllowedEntropyDeviation} deviation.")]
     private partial void LogMaxEntropyDeviationReached(double entropyDeviation, double currentEntropy, double maximumEntropy, double allowedEntropyDeviation);

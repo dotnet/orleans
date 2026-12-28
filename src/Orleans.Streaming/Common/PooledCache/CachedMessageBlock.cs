@@ -21,6 +21,7 @@ namespace Orleans.Providers.Streams.Common
         private int writeIndex;
         private int readIndex;
         private long generation;
+        internal long BasePosition { get; set; }
 
         /// <summary>
         /// Linked list node, so this message block can be kept in a linked list.
@@ -261,6 +262,7 @@ namespace Orleans.Providers.Streams.Common
             Array.Clear(cachedMessages, 0, writeIndex);
             writeIndex = 0;
             readIndex = 0;
+            BasePosition = 0;
             generation++;
         }
     }
