@@ -49,6 +49,8 @@ internal sealed partial class ActivationData :
     private readonly List<(Message Message, CoarseStopwatch QueuedTime)> _waitingRequests = new();
     private readonly Dictionary<Message, CoarseStopwatch> _runningRequests = new();
     private readonly SingleWaiterAutoResetEvent _workSignal = new() { RunContinuationsAsynchronously = true };
+    private List<IActivationFilter>? _activationFilters;
+    private static readonly List<IActivationFilter> _emptyActivationFilters = [];
     private GrainLifecycle? _lifecycle;
     private Queue<object>? _pendingOperations;
     private Message? _blockingRequest;
@@ -191,6 +193,25 @@ internal sealed partial class ActivationData :
     public PlacementStrategy PlacementStrategy => _shared.PlacementStrategy;
 
     public IServiceProvider ActivationServices => _serviceScope.ServiceProvider;
+
+    /// <summary>
+    /// Gets the registered <see cref="IActivationFilter"/> instances, resolved once from the activation's service provider.
+    /// </summary>
+    private List<IActivationFilter> ActivationFilters
+        => _activationFilters ??= GetActivationFilters();
+
+    private List<IActivationFilter> GetActivationFilters()
+    {
+        // Most activations have no filters registered; avoid retaining an
+        // empty list for the activation's lifetime in that case.
+        var services = ActivationServices.GetServices<IActivationFilter>();
+        if (services is ICollection<IActivationFilter> { Count: 0 })
+        {
+            return _emptyActivationFilters;
+        }
+
+        return [.. services];
+    }
     public ActivationId ActivationId => Address.ActivationId;
     public IGrainLifecycle ObservableLifecycle
     {
@@ -3168,7 +3189,7 @@ internal sealed partial class ActivationData :
 
         try
         {
-            await grainBase.OnActivateAsync(cancellationToken);
+            await InvokeOnActivateAsync(grainBase, cancellationToken);
 
             // Activation fails if its token was canceled, even if OnActivateAsync returned normally.
             cancellationToken.ThrowIfCancellationRequested();
@@ -3212,6 +3233,52 @@ internal sealed partial class ActivationData :
     #endregion
 
     #region Deactivation
+
+    /// <summary>
+    /// Invokes <see cref="IGrainBase.OnActivateAsync"/> through the registered <see cref="IActivationFilter"/> pipeline,
+    /// or directly when no filters are registered.
+    /// </summary>
+    private async Task InvokeOnActivateAsync(IGrainBase grainBase, CancellationToken cancellationToken)
+    {
+        var filters = ActivationFilters;
+        if (filters is { Count: > 0 } || grainBase is IActivationFilter)
+        {
+            var invoker = new ActivationFilterInvoker(
+                this,
+                filters,
+                ActivationStage.Activating,
+                default,
+                cancellationToken,
+                token => grainBase.OnActivateAsync(token));
+            await invoker.Invoke();
+            return;
+        }
+
+        await grainBase.OnActivateAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// Invokes <see cref="IGrainBase.OnDeactivateAsync"/> through the registered <see cref="IActivationFilter"/> pipeline,
+    /// or directly when no filters are registered.
+    /// </summary>
+    private async Task InvokeOnDeactivateAsync(IGrainBase grainBase, CancellationToken cancellationToken)
+    {
+        var filters = ActivationFilters;
+        if (filters is { Count: > 0 } || grainBase is IActivationFilter)
+        {
+            var invoker = new ActivationFilterInvoker(
+                this,
+                filters,
+                ActivationStage.Deactivating,
+                DeactivationReason,
+                cancellationToken,
+                token => grainBase.OnDeactivateAsync(DeactivationReason, token));
+            await invoker.Invoke();
+            return;
+        }
+
+        await grainBase.OnDeactivateAsync(DeactivationReason, cancellationToken);
+    }
 
     /// <summary>
     /// Runs teardown, from the phase where it starts through <see cref="ActivationState.Destroyed"/>.
@@ -3410,7 +3477,7 @@ internal sealed partial class ActivationData :
 
             // The deactivation timeout cancels this token. The runtime awaits user code to completion before it
             // unregisters the activation or disposes its services.
-            await grainBase.OnDeactivateAsync(DeactivationReason, cancellationToken);
+            await InvokeOnDeactivateAsync(grainBase, cancellationToken);
 
             LogAfterOnDeactivateAsync(_shared.Logger, this);
             return true;
