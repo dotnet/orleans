@@ -182,23 +182,7 @@ namespace Orleans.Runtime
         /// <param name="charsWritten">When this method returns, contains the number of characters written to <paramref name="destination"/>.</param>
         /// <returns><see langword="true"/> if the destination was large enough; otherwise, <see langword="false"/>.</returns>
         public bool TryFormat(Span<char> destination, out int charsWritten)
-        {
-            if (_value is null)
-            {
-                charsWritten = 0;
-                return true;
-            }
-
-            var len = Encoding.UTF8.GetCharCount(_value);
-            if (destination.Length < len)
-            {
-                charsWritten = 0;
-                return false;
-            }
-
-            charsWritten = Encoding.UTF8.GetChars(_value, destination);
-            return true;
-        }
+            => Encoding.UTF8.TryGetChars(_value, destination, out charsWritten);
 
         string IFormattable.ToString(string? format, IFormatProvider? formatProvider) => ToString();
 

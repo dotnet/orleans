@@ -149,7 +149,7 @@ namespace Orleans.Runtime
             // This must be the "inverse" of FromParsableString, and must be the same across all silos in a deployment.
             // Basically, this should never change unless the data content of SiloAddress changes
             if (utf8 != null) return Encoding.UTF8.GetString(utf8);
-            return $"{new SpanFormattableIPAddress(Endpoint.Address)}:{Endpoint.Port}@{Generation}";
+            return $"{Endpoint.Address}:{Endpoint.Port}@{Generation}";
         }
 
         /// <summary>
@@ -160,26 +160,19 @@ namespace Orleans.Runtime
         {
             if (utf8 is null)
             {
-                Span<char> chars = stackalloc char[45];
-                var addr = Endpoint.Address.TryFormat(chars, out var len) ? chars[..len] : Endpoint.Address.ToString().AsSpan();
-                var size = Encoding.UTF8.GetByteCount(addr);
-
                 // Allocate sufficient room for: address + ':' + port + '@' + generation
-                Span<byte> buf = stackalloc byte[size + 1 + 11 + 1 + 11];
-                size = Encoding.UTF8.GetBytes(addr, buf);
+                Span<byte> buf = stackalloc byte[65 + 1 + 5 + 1 + 11];
+                var success = Endpoint.Address.TryFormat(buf, out var size);
+                Debug.Assert(success && size > 0 && size <= 65);
 
                 buf[size++] = (byte)':';
-                var success = Utf8Formatter.TryFormat(Endpoint.Port, buf[size..], out len);
-                Debug.Assert(success);
-                Debug.Assert(len > 0);
-                Debug.Assert(len <= 11);
+                success = Utf8Formatter.TryFormat(Endpoint.Port & ushort.MaxValue, buf[size..], out var len);
+                Debug.Assert(success && len > 0 && len <= 5);
                 size += len;
 
                 buf[size++] = (byte)SEPARATOR;
                 success = Utf8Formatter.TryFormat(Generation, buf[size..], out len);
-                Debug.Assert(success);
-                Debug.Assert(len > 0);
-                Debug.Assert(len <= 11);
+                Debug.Assert(success && len > 0 && len <= 11);
                 size += len;
 
                 utf8 = buf[..size].ToArray();
@@ -266,8 +259,7 @@ namespace Orleans.Runtime
             var lastColon = endpoint.LastIndexOf(':');
             if (lastColon < 0
                 || !IPAddress.TryParse(endpoint[..lastColon], out var host)
-                || !int.TryParse(endpoint[(lastColon + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out var port)
-                || port is < IPEndPoint.MinPort or > IPEndPoint.MaxPort
+                || !ushort.TryParse(endpoint[(lastColon + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out var port)
                 || !int.TryParse(addr[(atSign + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out var gen))
             {
                 result = null;
@@ -348,21 +340,15 @@ namespace Orleans.Runtime
                 return false;
             }
 
-            var ipSlice = endpointSlice[..lastColon];
-            Span<char> buf = stackalloc char[45];
-            var hostString = Encoding.UTF8.GetCharCount(ipSlice) is int len && len <= buf.Length
-                ? buf[..Encoding.UTF8.GetChars(ipSlice, buf)]
-                : Encoding.UTF8.GetString(ipSlice).AsSpan();
-            if (!IPAddress.TryParse(hostString, out var host))
+            if (!IPAddress.TryParse(endpointSlice[..lastColon], out var host))
             {
                 result = null;
                 return false;
             }
 
             var portSlice = endpointSlice[(lastColon + 1)..];
-            if (!Utf8Parser.TryParse(portSlice, out int port, out len)
-                || len != portSlice.Length
-                || port is < IPEndPoint.MinPort or > IPEndPoint.MaxPort)
+            if (!Utf8Parser.TryParse(portSlice, out ushort port, out var len)
+                || len != portSlice.Length)
             {
                 result = null;
                 return false;

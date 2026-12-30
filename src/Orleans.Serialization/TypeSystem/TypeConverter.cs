@@ -333,15 +333,10 @@ public class TypeConverter
     /// <param name="formatted">The formatted type name.</param>
     /// <returns>The parsed type.</returns>
     /// <exception cref="TypeLoadException">Unable to load the resulting type.</exception>
-    public Type Parse(string formatted)
-    {
-        if (ParseInternal(formatted, out var type))
-        {
-            return type;
-        }
+    public Type Parse(string formatted) => Parse(formatted.AsSpan());
 
-        throw new TypeLoadException($"Unable to parse or load type \"{formatted}\"");
-    }
+    internal Type Parse(ReadOnlySpan<char> formatted)
+        => TryParse(formatted, out var type) ? type : throw new TypeLoadException($"Unable to parse or load type \"{formatted.ToString()}\"");
 
     /// <summary>
     /// Parses the provided type string.
@@ -349,10 +344,10 @@ public class TypeConverter
     /// <param name="formatted">The formatted type name.</param>
     /// <param name="result">The result.</param>
     /// <returns><see langword="true"/> if the type was parsed and loaded; otherwise <see langword="false"/>.</returns>
-    public bool TryParse(string formatted, [NotNullWhen(true)] out Type result)
-    {
-        return ParseInternal(formatted, out result);
-    }
+    public bool TryParse(string formatted, [NotNullWhen(true)] out Type result) => TryParse(formatted.AsSpan(), out result);
+
+    internal bool TryParse(ReadOnlySpan<char> formatted, [NotNullWhen(true)] out Type result)
+        => ParseInternal(RuntimeTypeNameParser.Parse(formatted), out result);
 
     private string FormatInternal(Type type, Func<TypeSpec, TypeSpec>? rewriter = null)
     {
@@ -392,12 +387,6 @@ public class TypeConverter
         }
 
         return formatted;
-    }
-
-    private bool ParseInternal(string formatted, out Type type)
-    {
-        var parsed = RuntimeTypeNameParser.Parse(formatted);
-        return ParseInternal(parsed, out type);
     }
 
     private bool ParseInternal(TypeSpec parsed, out Type type)
