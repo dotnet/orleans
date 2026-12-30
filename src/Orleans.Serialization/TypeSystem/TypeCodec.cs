@@ -67,7 +67,7 @@ namespace Orleans.Serialization.TypeSystem
         /// <typeparam name="TInput">The reader input type.</typeparam>
         /// <param name="reader">The reader.</param>
         /// <returns>The type if it was successfully read, <see langword="null" /> otherwise.</returns>
-        public unsafe Type? TryRead<TInput>(ref Reader<TInput> reader)
+        public Type? TryRead<TInput>(ref Reader<TInput> reader)
         {
             var version = reader.ReadByte();
             if (version != Version1)
@@ -102,17 +102,9 @@ namespace Orleans.Serialization.TypeSystem
                 ++candidateHashCode;
             }
 
-            // Allocate a string for the type name.
-            string typeNameString;
-            fixed (byte* typeNameBytes = typeName)
+            var type = TryParseType(typeName);
+            if (type is not null)
             {
-                typeNameString = Encoding.UTF8.GetString(typeNameBytes, typeName.Length);
-            }
-
-            Type? type = null;
-            if (_typeConverter.TryParse(typeNameString, out var parsedType))
-            {
-                type = parsedType;
                 var key = new TypeKey(hashCode, typeName.ToArray());
                 while (!_typeKeyCache.TryAdd(candidateHashCode++, (key, type)))
                 {
@@ -123,13 +115,28 @@ namespace Orleans.Serialization.TypeSystem
             return type;
         }
 
+        private Type? TryParseType(ReadOnlySpan<byte> typeName)
+        {
+            Type? type;
+            var buf = ArrayPool<char>.Shared.Rent(typeName.Length);
+            try
+            {
+                _ = _typeConverter.TryParse(buf.AsSpan(0, Encoding.UTF8.GetChars(typeName, buf)), out type);
+            }
+            finally
+            {
+                ArrayPool<char>.Shared.Return(buf);
+            }
+            return type;
+        }
+
         /// <summary>
         /// Reads a length-prefixed type.
         /// </summary>
         /// <typeparam name="TInput">The reader input type.</typeparam>
         /// <param name="reader">The reader.</param>
         /// <returns>Type.</returns>
-        public unsafe Type ReadLengthPrefixed<TInput>(ref Reader<TInput> reader)
+        public Type ReadLengthPrefixed<TInput>(ref Reader<TInput> reader)
         {
             var count = (int)reader.ReadVarUInt32();
 
@@ -138,15 +145,15 @@ namespace Orleans.Serialization.TypeSystem
                 typeName = reader.ReadBytes((uint)count);
             }
 
-            // Allocate a string for the type name.
-            string typeNameString;
-            fixed (byte* typeNameBytes = typeName)
+            var buf = ArrayPool<char>.Shared.Rent(typeName.Length);
+            try
             {
-                typeNameString = Encoding.UTF8.GetString(typeNameBytes, typeName.Length);
+                return _typeConverter.Parse(buf.AsSpan(0, Encoding.UTF8.GetChars(typeName, buf)));
             }
-
-            var type = _typeConverter.Parse(typeNameString);
-            return type;
+            finally
+            {
+                ArrayPool<char>.Shared.Return(buf);
+            }
         }
 
         /// <summary>
@@ -168,14 +175,7 @@ namespace Orleans.Serialization.TypeSystem
                 typeName = reader.ReadBytes((uint)count);
             }
 
-            // Allocate a string for the type name.
-            string typeNameString;
-            fixed (byte* typeNameBytes = typeName)
-            {
-                typeNameString = Encoding.UTF8.GetString(typeNameBytes, count);
-            }
-
-            _ = _typeConverter.TryParse(typeNameString, out type);
+            type = TryParseType(typeName);
             var key = new TypeKey(hashCode, typeName.ToArray());
             typeString = key.ToString();
             return type is not null;

@@ -21,20 +21,12 @@ internal readonly struct SpanFormattableIPEndPoint : ISpanFormattable
             return true;
         }
 
+#if NET11_0_OR_GREATER
+        return _value.TryFormat(destination, out charsWritten);
+#else
         return _value.Address.AddressFamily == AddressFamily.InterNetworkV6
-            ? destination.TryWrite($"[{new SpanFormattableIPAddress(_value.Address)}]:{_value.Port}", out charsWritten)
-            : destination.TryWrite($"{new SpanFormattableIPAddress(_value.Address)}:{_value.Port}", out charsWritten);
+            ? destination.TryWrite($"[{_value.Address}]:{_value.Port}", out charsWritten)
+            : destination.TryWrite($"{_value.Address}:{_value.Port}", out charsWritten);
+#endif
     }
-}
-
-internal readonly struct SpanFormattableIPAddress : ISpanFormattable
-{
-    private readonly IPAddress _value;
-
-    public SpanFormattableIPAddress(IPAddress value) => _value = value;
-
-    public override string ToString() => _value.ToString();
-    public string ToString(string? format, IFormatProvider? formatProvider) => ToString();
-
-    public bool TryFormat(Span<char> destination, out int charsWritten, ReadOnlySpan<char> format, IFormatProvider? provider) => _value.TryFormat(destination, out charsWritten);
 }
