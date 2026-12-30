@@ -21,6 +21,10 @@ namespace Orleans.Serialization.Codecs
     [Alias("StringComparer")]
     public sealed class WellKnownStringComparerCodec : IGeneralizedCodec
     {
+        // LOCALE_CUSTOM_DEFAULT and LOCALE_CUSTOM_UNSPECIFIED are shared by cultures without an LCID of their own, such as "en-DE", and cannot be used to look up a culture.
+        private const int CustomDefaultLcid = 0x0C00;
+        private const int CustomUnspecifiedLcid = 0x1000;
+
         private static readonly Type CodecType = typeof(WellKnownStringComparerCodec);
         private readonly StringComparer _ordinalComparer;
         private readonly StringComparer _ordinalIgnoreCaseComparer;
@@ -72,6 +76,7 @@ namespace Orleans.Serialization.Codecs
             uint type = default;
             CompareOptions options = default;
             int lcid = default;
+            string? cultureName = null;
             uint fieldId = 0;
             while (true)
             {
@@ -92,6 +97,9 @@ namespace Orleans.Serialization.Codecs
                         break;
                     case 2:
                         lcid = Int32Codec.ReadValue(ref reader, header);
+                        break;
+                    case 3:
+                        cultureName = StringCodec.ReadValue(ref reader, header);
                         break;
                     default:
                         reader.ConsumeUnknownField(header);
@@ -130,7 +138,7 @@ namespace Orleans.Serialization.Codecs
                     // Otherwise, perhaps some other options were specified, in which case we fall-through to create a new comparer.
                 }
 
-                var cultureInfo = CultureInfo.GetCultureInfo(lcid);
+                var cultureInfo = cultureName is null ? CultureInfo.GetCultureInfo(lcid) : CultureInfo.GetCultureInfo(cultureName);
                 var result = StringComparer.Create(cultureInfo, options);
                 return result;
             }
@@ -207,7 +215,12 @@ namespace Orleans.Serialization.Codecs
 
             if (compareInfo is not null)
             {
-                Int32Codec.WriteField(ref writer, 1, compareInfo.LCID);
+                var lcid = compareInfo.LCID;
+                Int32Codec.WriteField(ref writer, 1, lcid);
+                if (lcid is CustomDefaultLcid or CustomUnspecifiedLcid)
+                {
+                    StringCodec.WriteField(ref writer, 1, compareInfo.Name);
+                }
             }
 
             writer.WriteEndObject();

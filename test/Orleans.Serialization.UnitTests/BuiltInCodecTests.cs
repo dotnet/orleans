@@ -2943,6 +2943,23 @@ namespace Orleans.Serialization.UnitTests
 
         protected override bool Equals(Dictionary<string, int>? left, Dictionary<string, int>? right) => ReferenceEquals(left, right) || left!.SequenceEqual(right!);
 
+        [Theory]
+        [InlineData("en-US")]
+        [InlineData("en-DE")]
+        [InlineData("de-DE_phoneb")]
+        public void PreservesCultureComparer(string cultureName)
+        {
+            // Cultures such as "en-DE" have no LCID of their own.
+            var comparer = StringComparer.Create(CultureInfo.GetCultureInfo(cultureName), ignoreCase: true);
+            var original = new Dictionary<string, int>(comparer) { [cultureName] = 1 };
+
+            var result = RoundTripThroughCodec(original);
+
+            Assert.NotNull(result);
+            Assert.Equal(comparer, result.Comparer);
+            Assert.Equal(1, result[cultureName.ToUpperInvariant()]);
+        }
+
         [GenerateSerializer]
         public class CaseInsensitiveEqualityComparer : IEqualityComparer<string>
         {
