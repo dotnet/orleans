@@ -421,6 +421,7 @@ public class TypeConverter
             return true;
         }
 
+        type = null!;
         return false;
     }
 
