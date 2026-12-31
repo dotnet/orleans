@@ -1094,26 +1094,20 @@ namespace Orleans.Serialization.UnitTests
             foreach (var value in values)
             {
                 var payload = System.Text.Encoding.UTF8.GetBytes(value);
-                var expected = new ArrayBufferWriter<byte>();
-                var expectedWriter = Writer.Create(expected, session: null!);
-                expectedWriter.WriteFieldHeaderExpected(0, Orleans.Serialization.WireProtocol.WireType.LengthPrefixed);
-                expectedWriter.WriteVarUInt32((uint)payload.Length);
-                expectedWriter.Write(payload);
-                expectedWriter.Commit();
 
                 var contiguous = new ArrayBufferWriter<byte>();
                 using var contiguousSession = SessionPool.GetSession();
                 var contiguousWriter = Writer.Create(contiguous, contiguousSession);
                 StringCodec.WriteField(ref contiguousWriter, 0, value);
                 contiguousWriter.Commit();
-                Assert.Equal(expected.WrittenSpan.ToArray(), contiguous.WrittenSpan.ToArray());
+                AssertField(payload, contiguous.WrittenSpan);
 
                 var small = new ArrayBufferWriter<byte>(1);
                 using var smallSession = SessionPool.GetSession();
                 var smallWriter = Writer.Create(small, smallSession);
                 StringCodec.WriteField(ref smallWriter, 0, value);
                 smallWriter.Commit();
-                Assert.Equal(expected.WrittenSpan.ToArray(), small.WrittenSpan.ToArray());
+                AssertField(payload, small.WrittenSpan);
 
                 var fieldOutput = new ArrayBufferWriter<byte>();
                 using var fieldSession = SessionPool.GetSession();
@@ -1121,7 +1115,15 @@ namespace Orleans.Serialization.UnitTests
                 IFieldCodec<string> codec = new StringCodec();
                 codec.WriteField(ref fieldWriter, 0, typeof(string), value);
                 fieldWriter.Commit();
-                Assert.Equal(expected.WrittenSpan.ToArray(), fieldOutput.WrittenSpan.ToArray());
+                AssertField(payload, fieldOutput.WrittenSpan);
+            }
+
+            static void AssertField(ReadOnlySpan<byte> payload, ReadOnlySpan<byte> field)
+            {
+                var reader = Reader.Create(field, session: null!);
+                Assert.Equal((byte)WireProtocol.WireType.LengthPrefixed, reader.ReadByte());
+                Assert.Equal((uint)payload.Length, reader.ReadVarUInt32());
+                Assert.Equal(payload, field[(int)reader.Position..]);
             }
         }
 

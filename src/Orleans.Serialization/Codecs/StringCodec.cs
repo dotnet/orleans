@@ -1,9 +1,12 @@
-using System;
 using System.Buffers;
 using System.Diagnostics;
+using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Unicode;
 using Orleans.Serialization.Buffers;
+using Orleans.Serialization.Utilities;
 using Orleans.Serialization.WireProtocol;
 
 namespace Orleans.Serialization.Codecs
@@ -105,22 +108,64 @@ namespace Orleans.Serialization.Codecs
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static void WriteLengthPrefixed<TBufferWriter>(ref Writer<TBufferWriter> writer, string value) where TBufferWriter : IBufferWriter<byte>
         {
-            // At most three UTF-8 bytes per UTF-16 code unit means 42 units always fit a one-byte length prefix.
-            if (value.Length <= 42)
+            if (value.Length < (uint.MaxValue >> 4) / 3)
             {
                 var destination = writer.WritableSpan;
-                if (destination.Length > value.Length * 3)
+                if (destination.Length > value.Length * 3 + 3)
                 {
-                    var numBytes = Encoding.UTF8.GetBytes(value, destination[1..]);
-                    destination[0] = (byte)(((uint)numBytes << 1) | 1);
-                    writer.AdvanceSpan(numBytes + 1);
+                    var shift = (int)((uint)BitOperations.Log2((uint)value.Length * 3) / 7);
+                    Unsafe.As<byte, uint>(ref MemoryMarshal.GetReference(destination)) = 0;
+                    var numBytes = Encoding.UTF8.GetBytes(value, destination[(shift + 1)..]);
+                    Unsafe.As<byte, uint>(ref MemoryMarshal.GetReference(destination)) |= (((uint)numBytes << 1) + 1) << shift;
+                    writer.AdvanceSpan(numBytes + 1 + shift);
                     return;
                 }
             }
 
+            WriteLengthPrefixedSlow(ref writer, value);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void WriteLengthPrefixedSlow<TBufferWriter>(ref Writer<TBufferWriter> writer, string value) where TBufferWriter : IBufferWriter<byte>
+        {
+#if NET
+            var prefix = (int)((uint)BitOperations.Log2((uint)value.Length * 3) / 7) + 1;
+            var minLength = Math.Max(sizeof(ulong), Math.Min(prefix + value.Length, Writer<TBufferWriter>.MaxMultiSegmentSizeHint));
+            if (writer.WritableSpan.Length < minLength)
+                writer.Allocate(minLength);
+
+            var destination = writer.WritableSpan;
+            MemoryMarshal.Write(destination, 0ul);
+            if (Utf8.FromUtf16(value, destination[prefix..], out var charsRead, out var numBytes) == OperationStatus.Done)
+            {
+                Unsafe.As<byte, ulong>(ref MemoryMarshal.GetReference(destination)) |= (ulong)(((uint)numBytes << 1) + 1) << (prefix - 1);
+                writer.AdvanceSpan(prefix + numBytes);
+                return;
+            }
+
+            // If the current buffer was too small, then the rest of the string must be scanned to get an exact byte length.
+            var input = value.AsSpan(charsRead);
+            var remainingBytes = Encoding.UTF8.GetByteCount(input);
+            Unsafe.As<byte, ulong>(ref MemoryMarshal.GetReference(destination)) |= (((ulong)(uint)(numBytes + remainingBytes) << 1) + 1) << (prefix - 1);
+            writer.AdvanceSpan(prefix + numBytes);
+
+            while (true)
+            {
+                writer.Allocate(Math.Min(remainingBytes, Writer<TBufferWriter>.MaxMultiSegmentSizeHint));
+                var status = Utf8.FromUtf16(input, writer.WritableSpan, out var charsUsed, out var bytesWritten);
+                writer.AdvanceSpan(bytesWritten);
+
+                if (status == OperationStatus.Done)
+                    break;
+
+                remainingBytes -= bytesWritten;
+                input = input[charsUsed..];
+            }
+#else
             var byteCount = Encoding.UTF8.GetByteCount(value);
             writer.WriteVarUInt32((uint)byteCount);
             WriteRaw(ref writer, value, byteCount);
+#endif
         }
 
         /// <summary>
