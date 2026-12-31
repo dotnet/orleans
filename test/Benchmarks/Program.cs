@@ -378,6 +378,14 @@ internal class Program
                 Environment.ExitCode = 1;
             }
         },
+        ["Serialization.AsciiStrings"] = args =>
+        {
+            var summaries = BenchmarkSwitcher.FromTypes([typeof(Serialization.AsciiStringEncodingBenchmark)]).Run(args).ToArray();
+            if (summaries.Length == 0 || summaries.Any(summary => summary.HasCriticalValidationErrors || summary.Reports.Any(report => !report.Success)))
+            {
+                Environment.ExitCode = 1;
+            }
+        },
         ["suite"] = args =>
         {
             _ = BenchmarkSwitcher.FromAssembly(typeof(Program).Assembly).Run(args);
